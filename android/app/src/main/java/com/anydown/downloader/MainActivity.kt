@@ -1,6 +1,7 @@
 package com.anydown.downloader
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
 import android.os.Build
@@ -9,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.WindowInsets
@@ -20,12 +22,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.lifecycleScope
+import com.anydown.downloader.data.GoogleDriveClient
+import com.anydown.downloader.domain.GoogleDrive
 import com.anydown.downloader.service.DownloadBus
 import com.anydown.downloader.service.DownloadService
 import com.anydown.downloader.ui.AcknowledgementScreen
 import com.anydown.downloader.ui.AnyDownTheme
 import com.anydown.downloader.ui.DownloaderViewModel
 import com.anydown.downloader.ui.HomeScreen
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -35,6 +41,25 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
             // Declined just means no progress notification. Downloads still run,
             // so there's nothing to recover from here.
+        }
+
+    private val driveConsentLauncher =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            if (result.resultCode != Activity.RESULT_OK) {
+                viewModel.onDriveAuthFailed(
+                    GoogleDrive.DriveError(
+                        GoogleDrive.ErrorKind.CANCELLED,
+                        "Google Drive sign-in cancelled.",
+                    )
+                )
+                return@registerForActivityResult
+            }
+            try {
+                val token = GoogleDriveClient.extractAccessToken(this, result.data)
+                viewModel.onDriveAuthorized(token)
+            } catch (e: GoogleDriveClient.DriveException) {
+                viewModel.onDriveAuthFailed(e.error)
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -82,10 +107,17 @@ class MainActivity : ComponentActivity() {
                             onCancelJob = { jobId ->
                                 DownloadService.cancel(this@MainActivity, jobId)
                             },
+                            onUploadJobToDrive = viewModel::uploadJobToDrive,
                             onClearFinished = viewModel::clearFinishedJobs,
                             onToggleAdvanced = viewModel::toggleAdvanced,
                             onProxyChange = viewModel::onProxyChange,
                             onFindProxy = viewModel::findProxy,
+                            onToggleDrivePanel = viewModel::toggleDrivePanel,
+                            onConnectDrive = ::startDriveConnect,
+                            onDisconnectDrive = viewModel::onDriveDisconnect,
+                            onDriveEnabledChange = viewModel::onDriveEnabledChange,
+                            onDriveDeleteLocalChange = viewModel::onDriveDeleteLocalChange,
+                            onDriveFolderChange = viewModel::onDriveFolderChange,
                         )
                     }
                 }
@@ -96,6 +128,27 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleShareIntent(intent)
+    }
+
+    private fun startDriveConnect() {
+        viewModel.onDriveAuthBusy(true)
+        lifecycleScope.launch {
+            try {
+                when (val outcome = GoogleDriveClient.authorize(this@MainActivity)) {
+                    is GoogleDriveClient.AuthOutcome.Authorized -> {
+                        viewModel.onDriveAuthorized(outcome.accessToken)
+                    }
+
+                    is GoogleDriveClient.AuthOutcome.NeedsConsent -> {
+                        driveConsentLauncher.launch(
+                            IntentSenderRequest.Builder(outcome.pendingIntent.intentSender).build()
+                        )
+                    }
+                }
+            } catch (e: GoogleDriveClient.DriveException) {
+                viewModel.onDriveAuthFailed(e.error)
+            }
+        }
     }
 
     /**

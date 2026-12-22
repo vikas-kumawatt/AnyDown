@@ -16,6 +16,8 @@ object DownloadBus {
 
     enum class Status { QUEUED, RUNNING, DONE, FAILED, CANCELLED }
 
+    enum class DriveState { NONE, UPLOADING, UPLOADED, FAILED }
+
     data class Job(
         val id: String,
         val title: String,
@@ -25,6 +27,7 @@ object DownloadBus {
         val etaSeconds: Long = -1,
         val message: String? = null,
         val filePath: String? = null,
+        val driveState: DriveState = DriveState.NONE,
     )
 
     private val _jobs = MutableStateFlow<List<Job>>(emptyList())

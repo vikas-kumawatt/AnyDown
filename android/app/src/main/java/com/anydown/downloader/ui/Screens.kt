@@ -48,6 +48,7 @@ import coil.compose.SubcomposeAsyncImage
 import com.anydown.downloader.data.YtDlpSource
 import com.anydown.downloader.domain.Filenames
 import com.anydown.downloader.domain.FormatPlanner
+import com.anydown.downloader.domain.GoogleDrive
 import com.anydown.downloader.domain.Platforms
 import com.anydown.downloader.service.DownloadBus
 
@@ -131,10 +132,17 @@ fun HomeScreen(
     onUpdateEngine: () -> Unit,
     onDismissMessages: () -> Unit,
     onCancelJob: (String) -> Unit,
+    onUploadJobToDrive: (DownloadBus.Job) -> Unit,
     onClearFinished: () -> Unit,
     onToggleAdvanced: () -> Unit,
     onProxyChange: (String) -> Unit,
     onFindProxy: () -> Unit,
+    onToggleDrivePanel: () -> Unit,
+    onConnectDrive: () -> Unit,
+    onDisconnectDrive: () -> Unit,
+    onDriveEnabledChange: (Boolean) -> Unit,
+    onDriveDeleteLocalChange: (Boolean) -> Unit,
+    onDriveFolderChange: (String) -> Unit,
 ) {
     val busy = state.stage is DownloaderViewModel.Stage.Resolving
 
@@ -165,6 +173,25 @@ fun HomeScreen(
             )
 
             Spacer(Modifier.height(14.dp))
+            GoogleDrivePanel(
+                open = state.driveOpen,
+                connected = state.driveConnected,
+                email = state.driveEmail,
+                enabled = state.driveEnabled,
+                deleteLocal = state.driveDeleteLocal,
+                folderName = state.driveFolderName,
+                busy = state.driveBusy,
+                status = state.driveStatus,
+                error = state.driveError,
+                onToggle = onToggleDrivePanel,
+                onConnect = onConnectDrive,
+                onDisconnect = onDisconnectDrive,
+                onEnabledChange = onDriveEnabledChange,
+                onDeleteLocalChange = onDriveDeleteLocalChange,
+                onFolderChange = onDriveFolderChange,
+            )
+
+            Spacer(Modifier.height(4.dp))
             AdvancedPanel(
                 open = state.advancedOpen,
                 proxy = state.proxy,
@@ -204,12 +231,23 @@ fun HomeScreen(
 
             (state.stage as? DownloaderViewModel.Stage.Ready)?.let { ready ->
                 Spacer(Modifier.height(34.dp))
-                ResultBlock(ready.media, onDownload)
+                ResultBlock(
+                    media = ready.media,
+                    driveAutoUpload = state.driveConnected && state.driveEnabled,
+                    driveFolderName = state.driveFolderName,
+                    onDownload = onDownload,
+                )
             }
 
             if (jobs.isNotEmpty()) {
                 Spacer(Modifier.height(36.dp))
-                ActivityBlock(jobs, onCancelJob, onClearFinished)
+                ActivityBlock(
+                    jobs = jobs,
+                    driveConnected = state.driveConnected,
+                    onCancelJob = onCancelJob,
+                    onUploadJobToDrive = onUploadJobToDrive,
+                    onClearFinished = onClearFinished,
+                )
             }
 
             Spacer(Modifier.height(40.dp))
@@ -355,6 +393,194 @@ private fun UrlField(
 }
 
 /**
+ * Optional Google Drive upload settings, collapsed by default to match
+ * [AdvancedPanel]. Uses only the non-sensitive `drive.file` scope so AnyDown
+ * can only see the folder and files it creates itself.
+ */
+@Composable
+private fun GoogleDrivePanel(
+    open: Boolean,
+    connected: Boolean,
+    email: String?,
+    enabled: Boolean,
+    deleteLocal: Boolean,
+    folderName: String,
+    busy: Boolean,
+    status: String?,
+    error: GoogleDrive.DriveError?,
+    onToggle: () -> Unit,
+    onConnect: () -> Unit,
+    onDisconnect: () -> Unit,
+    onEnabledChange: (Boolean) -> Unit,
+    onDeleteLocalChange: (Boolean) -> Unit,
+    onFolderChange: (String) -> Unit,
+) {
+    val safeFolder = remember(folderName) { GoogleDrive.sanitizeFolderName(folderName) }
+
+    Column {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onToggle)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                if (open) "HIDE GOOGLE DRIVE" else "GOOGLE DRIVE",
+                style = Type.label.copy(color = Palette.textSecondary),
+            )
+            Spacer(Modifier.weight(1f))
+            if (!open) {
+                when {
+                    connected && enabled -> Text(
+                        "ON · $safeFolder",
+                        style = Type.label.copy(color = Palette.success),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    connected -> Text(
+                        "CONNECTED",
+                        style = Type.label.copy(color = Palette.textSecondary),
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(open) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(CardRadius))
+                    .background(Palette.surface)
+                    .padding(16.dp)
+            ) {
+                Text("Google Drive Upload", style = Type.bodyBright)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (connected) {
+                        email ?: "Connected with your Google account."
+                    } else {
+                        "Upload finished downloads straight to your Google Drive folder " +
+                            "using the drive.file scope (AnyDown only accesses files it creates)."
+                    },
+                    style = Type.small.copy(color = Palette.textTertiary),
+                )
+
+                if (connected) {
+                    Spacer(Modifier.height(14.dp))
+                    ToggleRow(
+                        title = "Upload automatically",
+                        subtitle = "Send every finished download to Drive/$safeFolder",
+                        checked = enabled,
+                        onCheckedChange = onEnabledChange,
+                    )
+                    ToggleRow(
+                        title = "Delete local copy after upload",
+                        subtitle = "Only removes the phone file once Drive confirms the upload",
+                        checked = deleteLocal,
+                        onCheckedChange = onDeleteLocalChange,
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+                    Text("DRIVE FOLDER", style = Type.label)
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Palette.base)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        BasicTextField(
+                            value = folderName,
+                            onValueChange = onFolderChange,
+                            singleLine = true,
+                            textStyle = Type.inputText.copy(fontSize = 14.sp),
+                            cursorBrush = SolidColor(Palette.text),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            modifier = Modifier.weight(1f),
+                            decorationBox = { inner ->
+                                Box {
+                                    if (folderName.isEmpty()) {
+                                        Text(
+                                            GoogleDrive.DEFAULT_FOLDER_NAME,
+                                            style = Type.inputText.copy(
+                                                fontSize = 14.sp,
+                                                color = Palette.textTertiary,
+                                            ),
+                                        )
+                                    }
+                                    inner()
+                                }
+                            },
+                        )
+                        if (folderName.isNotEmpty() && folderName != GoogleDrive.DEFAULT_FOLDER_NAME) {
+                            Spacer(Modifier.width(10.dp))
+                            CloseButton(onClick = { onFolderChange(GoogleDrive.DEFAULT_FOLDER_NAME) })
+                        }
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        GhostButton(
+                            label = if (busy) "WORKING…" else "DISCONNECT",
+                            onClick = { if (!busy) onDisconnect() },
+                            color = Palette.danger,
+                        )
+                        if (busy) {
+                            Spacer(Modifier.width(12.dp))
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = Palette.textSecondary,
+                            )
+                        }
+                    }
+                } else {
+                    Spacer(Modifier.height(14.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        GhostButton(
+                            label = if (busy) "CONNECTING…" else "CONNECT GOOGLE DRIVE",
+                            onClick = { if (!busy) onConnect() },
+                            color = Palette.text,
+                        )
+                        if (busy) {
+                            Spacer(Modifier.width(12.dp))
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = Palette.textSecondary,
+                            )
+                        }
+                    }
+                }
+
+                if (status != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(status, style = Type.small.copy(color = Palette.textTertiary))
+                }
+
+                if (error != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Notice(
+                        message = error.message,
+                        tone = if (error.kind == GoogleDrive.ErrorKind.CANCELLED) {
+                            NoticeTone.WARNING
+                        } else {
+                            NoticeTone.ERROR
+                        },
+                        detail = error.detail,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
  * Collapsed by default: a proxy is the answer to one specific failure, not
  * something most links need.
  *
@@ -478,8 +704,12 @@ private fun AdvancedPanel(
 @Composable
 private fun ResultBlock(
     media: YtDlpSource.Resolved,
+    driveAutoUpload: Boolean,
+    driveFolderName: String,
     onDownload: (FormatPlanner.Option) -> Unit,
 ) {
+    val safeFolder = remember(driveFolderName) { GoogleDrive.sanitizeFolderName(driveFolderName) }
+
     Column {
         Box(
             Modifier
@@ -539,7 +769,11 @@ private fun ResultBlock(
 
         Spacer(Modifier.height(6.dp))
         Text(
-            "Sizes are the platform's estimate. Files save to Downloads/AnyDown.",
+            if (driveAutoUpload) {
+                "Sizes are the platform's estimate. Files upload to Drive/$safeFolder after downloading."
+            } else {
+                "Sizes are the platform's estimate. Files save to Downloads/AnyDown."
+            },
             style = Type.small.copy(color = Palette.textTertiary),
         )
     }
@@ -548,7 +782,9 @@ private fun ResultBlock(
 @Composable
 private fun ActivityBlock(
     jobs: List<DownloadBus.Job>,
+    driveConnected: Boolean,
     onCancelJob: (String) -> Unit,
+    onUploadJobToDrive: (DownloadBus.Job) -> Unit,
     onClearFinished: () -> Unit,
 ) {
     val hasFinished = jobs.any {
@@ -563,6 +799,12 @@ private fun ActivityBlock(
         Spacer(Modifier.height(12.dp))
 
         jobs.forEach { job ->
+            val canUpload = driveConnected &&
+                job.status == DownloadBus.Status.DONE &&
+                job.filePath != null &&
+                job.driveState != DownloadBus.DriveState.UPLOADED &&
+                job.driveState != DownloadBus.DriveState.UPLOADING
+
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -582,10 +824,11 @@ private fun ActivityBlock(
                         Text(
                             job.message ?: job.label,
                             style = Type.small.copy(
-                                color = when (job.status) {
-                                    DownloadBus.Status.FAILED -> Palette.danger
-                                    DownloadBus.Status.DONE -> Palette.success
-                                    DownloadBus.Status.CANCELLED -> Palette.warning
+                                color = when {
+                                    job.status == DownloadBus.Status.FAILED -> Palette.danger
+                                    job.driveState == DownloadBus.DriveState.FAILED -> Palette.warning
+                                    job.status == DownloadBus.Status.DONE -> Palette.success
+                                    job.status == DownloadBus.Status.CANCELLED -> Palette.warning
                                     else -> Palette.textTertiary
                                 }
                             ),
@@ -600,6 +843,13 @@ private fun ActivityBlock(
                             style = Type.figureSmall.copy(color = Palette.text),
                         )
                         TextAction("Stop", { onCancelJob(job.id) }, color = Palette.danger)
+                    } else if (canUpload) {
+                        TextAction(
+                            if (job.driveState == DownloadBus.DriveState.FAILED) "Retry Drive"
+                            else "Upload to Drive",
+                            { onUploadJobToDrive(job) },
+                            color = Palette.text,
+                        )
                     }
                 }
 

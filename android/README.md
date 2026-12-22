@@ -95,6 +95,60 @@ longer than a few seconds dies as soon as you leave the app.
 
 ---
 
+## Google Drive upload (optional)
+
+Expand **GOOGLE DRIVE** on the home screen to connect a Google account and
+upload finished downloads straight to a Drive folder (default: `AnyDown`).
+
+- Uses only the non-sensitive `drive.file` scope — AnyDown can only see the
+  folder and files it creates itself, never the rest of your Drive.
+- Streams files in 1 MiB **resumable upload** chunks directly inside
+  `DownloadService`, with progress notifications and automatic resume after
+  transient mobile network drops.
+- Optional **Delete local copy after upload** removes the phone file only
+  after Google Drive confirms the upload ID. If an upload fails or access
+  expires, the local file is kept safely in `Downloads/AnyDown/` and you can
+  tap **Retry Drive** / **Upload to Drive** on that job later.
+
+<details>
+<summary>One-time Google Cloud setup (required before connecting)</summary>
+
+No client secret or `google-services.json` is stored in the APK. Google Play
+Services authorizes the app using its package name (`com.anydown.downloader`)
+and signing certificate SHA-1 fingerprint.
+
+1. Open [Google Cloud Console](https://console.cloud.google.com/) and create
+   (or select) a project.
+2. **APIs & Services → Library** → enable **Google Drive API**.
+3. **Google Auth Platform / OAuth consent screen**:
+   - Choose **External**, fill in App name (`AnyDown`) and your email.
+   - Add the non-sensitive scope `https://www.googleapis.com/auth/drive.file`.
+   - Under **Audience → Test users**, add the Google account(s) you'll sign in
+     with while the app is in Testing mode.
+4. **APIs & Services → Credentials → Create credentials → OAuth client ID**:
+   - Application type: **Android**
+   - Package name: `com.anydown.downloader`
+   - SHA-1 certificate fingerprint: grab it from the keystore that signed the
+     APK you installed:
+
+     ```bash
+     # Release keystore (for tagged GitHub Releases)
+     keytool -list -v -keystore anydown-release.jks -alias anydown | grep SHA1
+
+     # Debug keystore (if you build locally)
+     keytool -list -v -keystore ~/.android/debug.keystore \
+       -alias androiddebugkey -storepass android | grep SHA1
+     ```
+
+   *(If you get `UNREGISTERED_ON_API_CONSOLE` or `DEVELOPER_ERROR` when
+   tapping **Connect Google Drive**, double-check that the SHA-1 matches the
+   exact APK you installed — debug APKs from CI use a throwaway key per build,
+   so use signed release builds for Drive upload.)*
+
+</details>
+
+---
+
 ## What carries over
 
 Almost none of the backend, and that's the correct outcome. The streaming
