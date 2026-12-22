@@ -4,10 +4,13 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.anydown.downloader.data.DrivePrefs
+import com.anydown.downloader.data.GoogleDriveClient
 import com.anydown.downloader.data.ProxyFinder
 import com.anydown.downloader.data.YtDlpSource
 import com.anydown.downloader.domain.Errors
 import com.anydown.downloader.domain.FormatPlanner
+import com.anydown.downloader.domain.GoogleDrive
 import com.anydown.downloader.domain.Platforms
 import com.anydown.downloader.service.DownloadBus
 import com.anydown.downloader.service.DownloadService
@@ -44,14 +47,30 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         val findingProxy: Boolean = false,
         /** Outcome of the last proxy search, shown under the proxy field. */
         val proxyStatus: String? = null,
+        /** Google Drive integration state. */
+        val driveOpen: Boolean = false,
+        val driveConnected: Boolean = false,
+        val driveEmail: String? = null,
+        val driveEnabled: Boolean = false,
+        val driveDeleteLocal: Boolean = false,
+        val driveFolderName: String = GoogleDrive.DEFAULT_FOLDER_NAME,
+        val driveBusy: Boolean = false,
+        val driveStatus: String? = null,
+        val driveError: GoogleDrive.DriveError? = null,
     )
 
     private val prefs = application.getSharedPreferences("anydown", Context.MODE_PRIVATE)
+    private val initialDrive = DrivePrefs.load(application)
 
     private val _state = MutableStateFlow(
         UiState(
             acknowledged = prefs.getBoolean(KEY_ACK, false),
             proxy = YtDlpSource.getProxy(application),
+            driveConnected = initialDrive.connected,
+            driveEmail = initialDrive.accountEmail,
+            driveEnabled = initialDrive.enabled,
+            driveDeleteLocal = initialDrive.deleteLocalAfterUpload,
+            driveFolderName = initialDrive.folderName,
         )
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -120,7 +139,32 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
             title = media.title,
             option = option,
         )
-        _state.update { it.copy(notice = "${option.label} queued — progress is below.") }
+        val destination = if (current.driveConnected && current.driveEnabled) {
+            "queued — will upload to Drive/${GoogleDrive.sanitizeFolderName(current.driveFolderName)}."
+        } else {
+            "queued — progress is below."
+        }
+        _state.update { it.copy(notice = "${option.label} $destination") }
+    }
+
+    fun uploadJobToDrive(job: DownloadBus.Job) {
+        val filePath = job.filePath ?: return
+        if (!_state.value.driveConnected) {
+            _state.update {
+                it.copy(
+                    driveOpen = true,
+                    driveStatus = "Connect Google Drive first to upload.",
+                    driveError = null,
+                )
+            }
+            return
+        }
+        DownloadService.uploadToDrive(
+            context = getApplication(),
+            jobId = job.id,
+            filePath = filePath,
+            title = job.title,
+        )
     }
 
     /** Updates the bundled yt-dlp, which is how broken extractors get fixed. */
@@ -137,6 +181,87 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
 
     fun toggleAdvanced() {
         _state.update { it.copy(advancedOpen = !it.advancedOpen) }
+    }
+
+    fun toggleDrivePanel() {
+        _state.update { it.copy(driveOpen = !it.driveOpen) }
+    }
+
+    fun onDriveAuthBusy(busy: Boolean) {
+        _state.update {
+            it.copy(
+                driveBusy = busy,
+                driveError = if (busy) null else it.driveError,
+                driveStatus = if (busy) "Connecting Google Drive…" else it.driveStatus,
+            )
+        }
+    }
+
+    fun onDriveAuthorized(accessToken: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(driveBusy = true, driveError = null) }
+            val email = GoogleDriveClient.fetchUserEmail(accessToken)
+            DrivePrefs.setConnected(getApplication(), email, enableAutoUpload = true)
+            val saved = DrivePrefs.load(getApplication())
+            _state.update {
+                it.copy(
+                    driveBusy = false,
+                    driveConnected = saved.connected,
+                    driveEmail = saved.accountEmail,
+                    driveEnabled = saved.enabled,
+                    driveDeleteLocal = saved.deleteLocalAfterUpload,
+                    driveFolderName = saved.folderName,
+                    driveStatus = "Connected${saved.accountEmail?.let { e -> " as $e" } ?: ""}.",
+                    driveError = null,
+                )
+            }
+        }
+    }
+
+    fun onDriveAuthFailed(error: GoogleDrive.DriveError) {
+        _state.update {
+            it.copy(
+                driveBusy = false,
+                driveStatus = null,
+                driveError = error,
+            )
+        }
+    }
+
+    fun onDriveDisconnect() {
+        if (_state.value.driveBusy) return
+        viewModelScope.launch {
+            _state.update { it.copy(driveBusy = true, driveError = null, driveStatus = "Disconnecting…") }
+            GoogleDriveClient.disconnect(getApplication())
+            val saved = DrivePrefs.load(getApplication())
+            _state.update {
+                it.copy(
+                    driveBusy = false,
+                    driveConnected = saved.connected,
+                    driveEmail = saved.accountEmail,
+                    driveEnabled = saved.enabled,
+                    driveDeleteLocal = saved.deleteLocalAfterUpload,
+                    driveFolderName = saved.folderName,
+                    driveStatus = "Disconnected from Google Drive.",
+                    driveError = null,
+                )
+            }
+        }
+    }
+
+    fun onDriveEnabledChange(enabled: Boolean) {
+        DrivePrefs.setEnabled(getApplication(), enabled)
+        _state.update { it.copy(driveEnabled = enabled, driveStatus = null) }
+    }
+
+    fun onDriveDeleteLocalChange(deleteLocal: Boolean) {
+        DrivePrefs.setDeleteLocal(getApplication(), deleteLocal)
+        _state.update { it.copy(driveDeleteLocal = deleteLocal) }
+    }
+
+    fun onDriveFolderChange(folderName: String) {
+        DrivePrefs.setFolderName(getApplication(), folderName)
+        _state.update { it.copy(driveFolderName = folderName, driveStatus = null) }
     }
 
     /** Persisted immediately so it survives the app being killed mid-edit. */

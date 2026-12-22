@@ -408,3 +408,73 @@ fun ThumbnailPlaceholder(modifier: Modifier = Modifier) {
         AnyDownLogo(Modifier.size(52.dp), alpha = 0.35f)
     }
 }
+
+/**
+ * Monochrome toggle row matching the app's flat dark palette (avoids stock
+ * Material Switch styling and colours).
+ */
+@Composable
+fun ToggleRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    enabled: Boolean = true,
+) {
+    val thumbOffset by animateFloatAsState(
+        targetValue = if (checked) 18f else 2f,
+        animationSpec = tween(140),
+        label = "toggleThumb",
+    )
+
+    Row(
+        modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 16.dp)) {
+            Text(
+                title,
+                style = Type.bodyBright.copy(
+                    color = if (enabled) Palette.text else Palette.textTertiary,
+                    fontSize = 14.sp,
+                ),
+            )
+            if (subtitle != null) {
+                Spacer(Modifier.height(2.dp))
+                Text(subtitle, style = Type.small.copy(color = Palette.textTertiary))
+            }
+        }
+        Box(
+            Modifier
+                .width(40.dp)
+                .height(22.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(
+                    when {
+                        !enabled -> Palette.surfaceRaised
+                        checked -> Palette.success
+                        else -> Palette.surfaceRaised
+                    }
+                )
+                .border(
+                    width = 1.dp,
+                    color = if (checked && enabled) Palette.success else Palette.border,
+                    shape = RoundedCornerShape(11.dp),
+                ),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(
+                Modifier
+                    .offset(x = thumbOffset.dp)
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(if (checked && enabled) Palette.base else Palette.textSecondary)
+            )
+        }
+    }
+}
