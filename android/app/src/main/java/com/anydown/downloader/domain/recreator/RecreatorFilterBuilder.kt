@@ -245,6 +245,139 @@ object RecreatorFilterBuilder {
         return args
     }
 
+    data class FreezeSubClip(
+        val ogStartSec: Double,
+        val ogEndSec: Double,
+        val targetDurSec: Double,
+        val isFreeze: Boolean,
+    )
+
+    /** Split a shot containing freezeSegments into ordered moving + cloned frozen sub-clips. */
+    fun buildFreezePlan(shot: ShotPlan, ogTotalDurSec: Double): List<FreezeSubClip> {
+        val speed = max(0.1, shot.speed)
+        val shotDur = max(0.04, shot.refDurationSec)
+        val freezes = shot.freezeSegments.sortedBy { it.refOffsetSec }
+        val parts = mutableListOf<FreezeSubClip>()
+        var curRef = 0.0
+        var curOg = shot.ogStartSec.coerceIn(0.0, (ogTotalDurSec - 0.04).coerceAtLeast(0.0))
+
+        for (fr in freezes) {
+            val fStart = fr.refOffsetSec.coerceIn(curRef, shotDur)
+            val fDur = fr.durationSec.coerceIn(0.04, (shotDur - fStart).coerceAtLeast(0.04))
+            val fOg = fr.ogSec.coerceIn(0.0, (ogTotalDurSec - 0.04).coerceAtLeast(0.0))
+            if (fStart > curRef + 0.03) {
+                val movDur = fStart - curRef
+                parts += FreezeSubClip(
+                    ogStartSec = curOg,
+                    ogEndSec = (curOg + movDur * speed).coerceIn(curOg + 0.04, ogTotalDurSec.coerceAtLeast(curOg + 0.04)),
+                    targetDurSec = movDur,
+                    isFreeze = false,
+                )
+            }
+            parts += FreezeSubClip(
+                ogStartSec = fOg,
+                ogEndSec = (fOg + 0.08).coerceAtMost(ogTotalDurSec.coerceAtLeast(fOg + 0.04)),
+                targetDurSec = fDur,
+                isFreeze = true,
+            )
+            curRef = fStart + fDur
+            curOg = fOg
+        }
+        if (shotDur > curRef + 0.03) {
+            val rem = shotDur - curRef
+            parts += FreezeSubClip(
+                ogStartSec = curOg,
+                ogEndSec = (curOg + rem * speed).coerceIn(curOg + 0.04, ogTotalDurSec.coerceAtLeast(curOg + 0.04)),
+                targetDurSec = rem,
+                isFreeze = false,
+            )
+        }
+        if (parts.isEmpty()) {
+            parts += FreezeSubClip(
+                ogStartSec = curOg,
+                ogEndSec = (curOg + 0.08).coerceAtMost(ogTotalDurSec.coerceAtLeast(curOg + 0.04)),
+                targetDurSec = shotDur,
+                isFreeze = true,
+            )
+        }
+        return parts
+    }
+
+    /** Build FFmpeg args for a single moving or cloned frozen sub-clip of a freeze-frame shot. */
+    fun buildFreezeSubClipArgs(
+        src: SourceMeta,
+        shot: ShotPlan,
+        cfg: RenderConfig,
+        sub: FreezeSubClip,
+        subOutPath: String,
+    ): List<String> {
+        val size = even(cfg.size)
+        val fps = cfg.fps.coerceIn(12.0, 60.0)
+        val speed = max(0.1, shot.speed)
+        val vFilters = mutableListOf<String>()
+        if (shot.flip) vFilters += "hflip"
+        if (sub.isFreeze) {
+            vFilters += "trim=duration=0.05,setpts=PTS-STARTPTS," +
+                "tpad=stop_mode=clone:stop_duration=${f(sub.targetDurSec + 0.2, 3)}," +
+                "trim=duration=${f(sub.targetDurSec)}"
+        } else {
+            vFilters += "setpts=(PTS-STARTPTS)/${f(speed, 5)}"
+            vFilters += "tpad=stop_mode=clone:stop_duration=1.0,trim=duration=${f(sub.targetDurSec)}"
+        }
+        vFilters += "fps=${f(fps)}"
+        val sqMode = if (cfg.cropMode == CropMode.BLUR_PAD) CropMode.CENTER else cfg.cropMode
+        val sq = squareCropExpr(
+            ogW = src.width,
+            ogH = src.height,
+            cxNorm = shot.crop.centerXNorm,
+            cyNorm = shot.crop.centerYNorm,
+            flip = shot.flip,
+            mode = sqMode,
+            size = size,
+            activeBox = src.activeBox,
+            zoom = shot.crop.zoom,
+        )
+        if (sq.isNotEmpty()) vFilters += sq
+        vFilters += listOf("format=yuv420p", "setsar=1")
+        return listOf(
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f(sub.ogStartSec.coerceAtLeast(0.0)),
+            "-t", f(max(0.1, sub.ogEndSec - sub.ogStartSec + 0.1)),
+            "-i", src.path,
+            "-an",
+            "-vf", vFilters.joinToString(","),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", cfg.crf.toString(),
+            "-movflags", "+faststart",
+            subOutPath,
+        )
+    }
+
+    /** Concatenate freeze sub-clips and apply the shot's full color grade & fade transitions. */
+    fun buildFreezeConcatArgs(
+        concatListPath: String,
+        shot: ShotPlan,
+        cfg: RenderConfig,
+        segOutPath: String,
+    ): List<String> {
+        val fps = cfg.fps.coerceIn(12.0, 60.0)
+        val shotDur = max(0.04, shot.refDurationSec)
+        val eff = buildEffectFilters(shot.effects, shotDur) + listOf(
+            "fps=${f(fps)}",
+            "format=yuv420p",
+            "setsar=1",
+        )
+        return listOf(
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", concatListPath,
+            "-an",
+            "-vf", eff.joinToString(","),
+            "-t", f(shotDur),
+            "-c:v", "libx264", "-preset", cfg.preset, "-crf", cfg.crf.toString(),
+            "-movflags", "+faststart",
+            segOutPath,
+        )
+    }
+
     private fun buildAudioFilter(
         trimStart: Double,
         trimEnd: Double,
