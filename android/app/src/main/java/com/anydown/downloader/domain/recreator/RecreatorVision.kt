@@ -507,7 +507,8 @@ object RecreatorVision {
                             val denomG = sqrt(sNormSqG * tNormSqG).coerceAtLeast(1e-4f)
                             val ncc = (0.55f * (dotC / denomC) + 0.45f * (dotG / denomG))
                                 .coerceIn(-1f, 1f)
-                            if (ncc > best.score) {
+                            val needsMargin = best.score > 0f && (1.0 / sc) > best.zoom + 0.08
+                            if (ncc > best.score + if (needsMargin) 0.015f else 0f) {
                                 val rawCx = (ox + tw / 2.0) / ogW
                                 val cy = (oy + th / 2.0) / ogH
                                 val cx = if (isFlip) 1.0 - rawCx else rawCx
@@ -775,6 +776,7 @@ object RecreatorVision {
         usableMask: BooleanArray,
         reverse: Boolean,
         allowStatic: Boolean = true,
+        refFrameMotion: DoubleArray? = null,
     ): TimingModel {
         val nRef = simMat.size
         val nOg = if (nRef > 0) simMat[0].size else 0
@@ -793,6 +795,10 @@ object RecreatorVision {
             val diffs = (1 until nOg).map { ogTimes[it] - ogTimes[it - 1] }.sorted()
             diffs[diffs.size / 2]
         } else 0.05
+        val dtRef = if (uCount > 1) {
+            val diffs = (1 until uCount).map { rT[it] - rT[it - 1] }.sorted()
+            diffs[diffs.size / 2]
+        } else 0.16
 
         fun nearestOgIndex(predT: Double): Int {
             var lo = 0
@@ -838,6 +844,8 @@ object RecreatorVision {
         var bestScore = -2f
         var bestSpeed = 1.0
         var bestOffset = ogT0
+        var oneXScore = -2f
+        var oneXOffset = ogT0
         var bestFreezes: List<FreezeSegment> = emptyList()
         var dpOgStart: Double? = null
         var dpOgEnd: Double? = null
@@ -854,6 +862,10 @@ object RecreatorVision {
             }
             for (off in uniqOffsets) {
                 var sc = evalLine(off, signedSpd)
+                if (spd == 1.0 && sc > oneXScore) {
+                    oneXScore = sc
+                    oneXOffset = off
+                }
                 if (sc > bestScore) {
                     var bOff = off
                     var bS = signedSpd
@@ -879,20 +891,28 @@ object RecreatorVision {
             }
         }
 
+        // Real-world guard: keep 1.0x unless another speed wins by a clear margin (+0.05)
+        if (oneXScore > -1f && abs(bestSpeed - 1.0) > 0.08 && bestScore < oneXScore + 0.05f) {
+            bestScore = oneXScore
+            bestSpeed = 1.0
+            bestOffset = oneXOffset
+        }
+
         // Step 2: Check for piecewise freeze frames using monotonic DP
         if (!reverse && uCount >= 6) {
             val dp = Array(uCount) { FloatArray(nOg) { -1e9f } }
             val ptr = Array(uCount) { IntArray(nOg) }
             val firstRow = simMat[useIdx[0]]
             for (j in 0 until nOg) dp[0][j] = firstRow[j]
-            val jumpPenalty = 0.008f
+            val jumpPenalty = 0.015f
+            val maxSkip = max(6, ((dtRef / max(0.02, dtOg)) * 4.5).roundToInt()).coerceAtMost(24)
             for (i in 1 until uCount) {
                 val curRow = simMat[useIdx[i]]
                 val prevDp = dp[i - 1]
                 for (j in 0 until nOg) {
                     var bestPrevVal = -1e9f
                     var bestPrevJ = 0
-                    val startBack = max(0, j - 4)
+                    val startBack = max(0, j - maxSkip)
                     for (pj in startBack until j) {
                         if (prevDp[pj] > bestPrevVal) {
                             bestPrevVal = prevDp[pj]
@@ -919,7 +939,7 @@ object RecreatorVision {
             for (i in 0 until uCount) dpSum += simMat[useIdx[i]][pathJ[i]]
             val dpMean = (dpSum / uCount).toFloat()
 
-            if (dpMean > bestScore + 0.04f) {
+            if (dpMean > bestScore + 0.07f) {
                 val pathOgT = DoubleArray(uCount) { ogTimes[pathJ[it]] }
                 val freezes = mutableListOf<FreezeSegment>()
                 var i = 0
@@ -931,12 +951,22 @@ object RecreatorVision {
                         i++
                     }
                     val spanDur = rT[i] - rT[startI]
-                    if (spanDur >= 0.28 && (i - startI) >= 2) {
-                        freezes += FreezeSegment(
-                            refOffsetSec = round4(rT[startI] - r0),
-                            ogSec = round4(anchorT),
-                            durationSec = round4(spanDur),
-                        )
+                    if (spanDur >= 0.35 && (i - startI) >= 2) {
+                        // Guard: if we have actual reference pixel motion, confirm the span is genuinely static!
+                        val isTrulyStatic = if (refFrameMotion != null && refFrameMotion.isNotEmpty()) {
+                            val spanMotions = ((startI + 1)..i).mapNotNull { k ->
+                                val rIdx = useIdx[k]
+                                if (rIdx in refFrameMotion.indices) refFrameMotion[rIdx] else null
+                            }
+                            spanMotions.isEmpty() || spanMotions.average() < 2.8
+                        } else true
+                        if (isTrulyStatic) {
+                            freezes += FreezeSegment(
+                                refOffsetSec = round4(rT[startI] - r0),
+                                ogSec = round4(anchorT),
+                                durationSec = round4(spanDur),
+                            )
+                        }
                     }
                     i++
                 }
@@ -952,11 +982,14 @@ object RecreatorVision {
                             val a = movingIdx[m - 1]
                             val b = movingIdx[m]
                             val dr = max(1e-3, rRel[b] - rRel[a])
-                            slopes += (pathOgT[b] - pathOgT[a]) / dr
+                            val sl = (pathOgT[b] - pathOgT[a]) / dr
+                            if (sl > 0.15) slopes += sl
                         }
-                        val sorted = slopes.sorted()
-                        sorted[sorted.size / 2].coerceIn(0.2, 4.0)
-                    } else 0.0
+                        if (slopes.isNotEmpty()) {
+                            val sorted = slopes.sorted()
+                            sorted[sorted.size / 2].coerceIn(0.25, 4.0)
+                        } else 1.0
+                    } else 1.0
                     bestScore = dpMean
                     bestSpeed = round3(spdEst)
                     bestOffset = pathOgT[0] - bestSpeed * rRel[0]
@@ -1054,33 +1087,30 @@ object RecreatorVision {
             FloatArray(ogFrames.size) { j -> dot(rd, ogDescs[j]) }
         }
 
-        // Motion guard: disallow whole-shot static freeze (speed = 0.0) on moving shots
+        // Compute per-frame reference pixel motion (for both whole-shot and mid-shot freeze guards)
+        val refMotion = DoubleArray(refFrames.size)
+        val refSm = refFrames.map { resize(it, 32, 32) }
+        for (i in 1 until refSm.size) {
+            val a = refSm[i - 1]
+            val b = refSm[i]
+            var d = 0.0
+            for (y in 0 until 32) for (x in 0 until 32) d += abs(a.luma(x, y) - b.luma(x, y))
+            refMotion[i] = d / 1024.0
+        }
+
         val usableIdx = usable.indices.filter { usable[it] }
         var allowStatic = false
         if (usableIdx.size >= 3) {
-            val diffs = mutableListOf<Double>()
-            for (m in 1 until usableIdx.size) {
-                val a = resize(refFrames[usableIdx[m - 1]], 32, 32)
-                val b = resize(refFrames[usableIdx[m]], 32, 32)
-                var d = 0.0
-                for (y in 0 until 32) for (x in 0 until 32) d += abs(a.luma(x, y) - b.luma(x, y))
-                diffs += d / 1024.0
-            }
-            val sorted = diffs.sorted()
-            val p75 = sorted[(sorted.size * 0.75).toInt().coerceIn(0, sorted.lastIndex)]
+            val diffs = (1 until usableIdx.size).map { m -> refMotion[usableIdx[m]] }.sorted()
+            val p75 = diffs[(diffs.size * 0.75).toInt().coerceIn(0, diffs.lastIndex)]
             allowStatic = p75 < 2.2
         }
 
-        val fwd = fitTimingModel(simMat, refTimes, ogTimes, usable, reverse = false, allowStatic = allowStatic)
-        val rev = fitTimingModel(simMat, refTimes, ogTimes, usable, reverse = true, allowStatic = false)
+        val fwd = fitTimingModel(simMat, refTimes, ogTimes, usable, reverse = false, allowStatic = allowStatic, refFrameMotion = refMotion)
+        val rev = fitTimingModel(simMat, refTimes, ogTimes, usable, reverse = true, allowStatic = false, refFrameMotion = refMotion)
 
-        fun rank(m: TimingModel): Float {
-            var bonus = 0f
-            if (!m.reverse) bonus += 0.015f
-            if (abs(m.speed - 1.0) < 0.05) bonus += 0.012f
-            return m.score + bonus
-        }
-        val best = if (rank(fwd) >= rank(rev)) fwd else rev
+        // Require reverse to beat forward by a clear margin (+0.06) to prevent false reversals
+        val best = if (rev.score > fwd.score + 0.06f) rev else fwd
 
         // Verify exact masked weighted similarity on up to 5 evenly spaced usable frames
         val checkIdx = if (usableIdx.size > 5) {
@@ -1116,7 +1146,7 @@ object RecreatorVision {
             ogStartSec = best.ogStartSec,
             ogEndSec = best.ogEndSec,
             confidence = conf,
-            rankScore = conf + if (!best.reverse) 0.015f else 0f,
+            rankScore = conf + if (!best.reverse) 0.03f else 0f,
         )
     }
 
@@ -1315,24 +1345,24 @@ object RecreatorVision {
             refLumas[i] - ogLumas[oi]
         }
 
-        // White flash: edge brighter than shot baseline AND matched OG
+        // White flash: edge noticeably brighter than shot baseline AND matched OG
         val wThr = max(45.0, (255.0 - body) * 0.45)
-        if (refLumas[0] > max(185.0, body + 35.0) && edgeDiffs[0] > wThr * 0.6) {
+        if (refLumas[0] > max(205.0, body + 42.0) && edgeDiffs[0] > max(35.0, wThr * 0.65)) {
             var k = 0
             while (k < edgeCount &&
-                refLumas[k] > body + max(18.0, (255.0 - body) * 0.16) &&
-                edgeDiffs[k] > 16.0
+                refLumas[k] > body + max(22.0, (255.0 - body) * 0.20) &&
+                edgeDiffs[k] > 20.0
             ) k++
             if (k >= 2) return FadeSpec("white", round3(min(1.0, k / fps)))
         }
 
-        // Black fade: edge darker than shot baseline AND matched OG
-        val bThr = max(25.0, body * 0.40)
-        if (refLumas[0] < min(55.0, body - 25.0) && edgeDiffs[0] < -bThr * 0.5) {
+        // Black fade: edge noticeably darker than shot baseline AND matched OG
+        val bThr = max(28.0, body * 0.42)
+        if (refLumas[0] < min(38.0, body - 32.0) && edgeDiffs[0] < -max(28.0, bThr * 0.55)) {
             var k = 0
             while (k < edgeCount &&
-                refLumas[k] < body - max(14.0, body * 0.15) &&
-                edgeDiffs[k] < -12.0
+                refLumas[k] < body - max(18.0, body * 0.18) &&
+                edgeDiffs[k] < -16.0
             ) k++
             if (k >= 2) return FadeSpec("black", round3(min(1.5, k / fps)))
         }

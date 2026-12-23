@@ -313,12 +313,12 @@ object RecreatorFilterBuilder {
     ): List<String> {
         val size = even(cfg.size)
         val fps = cfg.fps.coerceIn(12.0, 60.0)
-        val speed = max(0.1, shot.speed)
+        val speed = if (shot.speed < 0.25) 1.0 else shot.speed.coerceIn(0.25, 4.0)
         val vFilters = mutableListOf<String>()
         if (shot.flip) vFilters += "hflip"
         if (sub.isFreeze) {
-            vFilters += "trim=duration=0.05,setpts=PTS-STARTPTS," +
-                "tpad=stop_mode=clone:stop_duration=${f(sub.targetDurSec + 0.2, 3)}," +
+            vFilters += "trim=start=0:duration=0.10,setpts=PTS-STARTPTS," +
+                "tpad=stop_mode=clone:stop_duration=${f(sub.targetDurSec + 0.3, 3)}," +
                 "trim=duration=${f(sub.targetDurSec)}"
         } else {
             vFilters += "setpts=(PTS-STARTPTS)/${f(speed, 5)}"
@@ -342,7 +342,7 @@ object RecreatorFilterBuilder {
         return listOf(
             "-y", "-hide_banner", "-loglevel", "error",
             "-ss", f(sub.ogStartSec.coerceAtLeast(0.0)),
-            "-t", f(max(0.1, sub.ogEndSec - sub.ogStartSec + 0.1)),
+            "-t", f(max(0.15, sub.ogEndSec - sub.ogStartSec + 0.15)),
             "-i", src.path,
             "-an",
             "-vf", vFilters.joinToString(","),
@@ -361,7 +361,7 @@ object RecreatorFilterBuilder {
     ): List<String> {
         val fps = cfg.fps.coerceIn(12.0, 60.0)
         val shotDur = max(0.04, shot.refDurationSec)
-        val eff = buildEffectFilters(shot.effects, shotDur) + listOf(
+        val eff = listOf("setpts=PTS-STARTPTS") + buildEffectFilters(shot.effects, shotDur) + listOf(
             "fps=${f(fps)}",
             "format=yuv420p",
             "setsar=1",

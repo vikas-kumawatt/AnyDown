@@ -191,4 +191,58 @@ class RecreatorVisionTest {
         val sim = RecreatorVision.makeMaskedWeightedPair(withText, og, mask = mask, size = 32)
         assertTrue("Expected high masked similarity > 0.90, got $sim", sim > 0.90f)
     }
+
+    @Test
+    fun `fitTimingModel rejects false freeze on moving reference frames`() {
+        val nOg = 50
+        val ogTimes = DoubleArray(nOg) { it * 0.1 }
+        val refTimes = DoubleArray(24) { it * 0.1 }
+        // Even if simMat looks plateaued, real moving ref frames (motion=8.5) must NOT freeze!
+        val sim = makeSimMatrix(24, nOg, refTimes, ogTimes) { r ->
+            when {
+                r < 0.7 -> 1.0 + r
+                r < 1.6 -> 1.7
+                else -> 1.7 + (r - 1.6)
+            }
+        }
+        val moving = DoubleArray(24) { 8.5 }
+        val model = RecreatorVision.fitTimingModel(
+            simMat = sim,
+            refTimes = refTimes,
+            ogTimes = ogTimes,
+            usableMask = BooleanArray(24) { true },
+            reverse = false,
+            allowStatic = false,
+            refFrameMotion = moving,
+        )
+        assertTrue("Expected no false freeze on moving shot, got $model", model.freezeSegments.isEmpty())
+    }
+
+    @Test
+    fun `fitTimingModel keeps 1_0x when another speed barely beats it`() {
+        val nOg = 40
+        val ogTimes = DoubleArray(nOg) { it * 0.1 }
+        val refTimes = DoubleArray(16) { it * 0.1 }
+        // Build a nearly flat matrix where 1.0x scores well and 0.5x is only +0.02 higher (noise)
+        val sim = Array(16) { i ->
+            FloatArray(nOg) { j ->
+                val target1x = 1.0 + refTimes[i]
+                val d1 = kotlin.math.abs(ogTimes[j] - target1x)
+                val targetHalf = 1.0 + 0.5 * refTimes[i]
+                val dHalf = kotlin.math.abs(ogTimes[j] - targetHalf)
+                val s1 = if (d1 < 0.08) 0.80f else 0.30f
+                val sHalf = if (dHalf < 0.08) 0.82f else 0.30f
+                maxOf(s1, sHalf)
+            }
+        }
+        val model = RecreatorVision.fitTimingModel(
+            simMat = sim,
+            refTimes = refTimes,
+            ogTimes = ogTimes,
+            usableMask = BooleanArray(16) { true },
+            reverse = false,
+            allowStatic = false,
+        )
+        assertEquals("Expected 1.0x preserved within noise margin", 1.0, model.speed, 0.01)
+    }
 }
