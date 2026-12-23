@@ -21,8 +21,8 @@ object FfmpegRunner {
     private const val TAG = "FfmpegRunner"
     private val activeProcs = ConcurrentHashMap<String, Process>()
 
-    private fun libDir(context: Context): File =
-        File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib")
+    private fun packagesDir(context: Context): File =
+        File(context.noBackupFilesDir, "youtubedl-android/packages")
 
     fun ffmpegBinary(context: Context): File =
         File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
@@ -32,9 +32,18 @@ object FfmpegRunner {
 
     private fun buildEnv(context: Context, pb: ProcessBuilder) {
         val env = pb.environment()
-        val extra = libDir(context).absolutePath
+        val pkgs = packagesDir(context)
+        // Must match YoutubeDL.kt: ffmpeg libs (librubberband, libx265, libzimg,
+        // libfontconfig, etc.) link against libc++_shared.so, libandroid-support.so,
+        // libexpat.so.1, libandroid-posix-semaphore.so, and libcrypto.so.3 in python/usr/lib.
+        val ldPaths = listOf(
+            File(pkgs, "python/usr/lib").absolutePath,
+            File(pkgs, "ffmpeg/usr/lib").absolutePath,
+            File(pkgs, "aria2c/usr/lib").absolutePath,
+        ).joinToString(":")
         val existing = env["LD_LIBRARY_PATH"]
-        env["LD_LIBRARY_PATH"] = if (existing.isNullOrBlank()) extra else "$extra:$existing"
+        env["LD_LIBRARY_PATH"] = if (existing.isNullOrBlank()) ldPaths else "$ldPaths:$existing"
+        env["SSL_CERT_FILE"] = File(pkgs, "python/usr/etc/tls/cert.pem").absolutePath
     }
 
     fun cancel(jobId: String) {
