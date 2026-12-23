@@ -152,9 +152,10 @@ object FfmpegRunner {
                     }
                 }
             }
-            val duration = root.optJSONObject("format")?.optDouble("duration", 0.0) ?: 0.0
+            val rawDur = root.optJSONObject("format")?.optDouble("duration", 0.0) ?: 0.0
+            val duration = if (rawDur.isFinite() && rawDur > 0.0) rawDur else 0.0
             if (width <= 0 || height <= 0) {
-                throw IllegalStateException("No valid video stream found in $path")
+                throw IllegalStateException("No valid video or image stream found in $path")
             }
             VideoMeta(
                 path = path,

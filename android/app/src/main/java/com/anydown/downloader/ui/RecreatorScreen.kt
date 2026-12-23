@@ -127,16 +127,16 @@ fun RecreatorScreen(
             Text("ORIGINAL (OG) SOURCE(S)", style = Type.label, modifier = Modifier.weight(1f))
             TextAction(
                 label = "+ Add OG",
-                onClick = { ogPicker.launch(arrayOf("video/*")) },
+                onClick = { ogPicker.launch(arrayOf("video/*", "image/*")) },
                 color = Palette.text,
             )
         }
         Spacer(Modifier.height(6.dp))
         if (state.ogVideos.isEmpty()) {
             PickerCard(
-                title = "Pick 1 or more OG videos",
-                subtitle = "Clean movie/clips (tip: use the Download tab first)",
-                onClick = { ogPicker.launch(arrayOf("video/*")) },
+                title = "Pick OG videos or images",
+                subtitle = "Clean movie, clips, or still images (tip: use the Download tab first)",
+                onClick = { ogPicker.launch(arrayOf("video/*", "image/*")) },
             )
         } else {
             state.ogVideos.forEachIndexed { idx, og ->
@@ -276,18 +276,26 @@ fun RecreatorScreen(
         // Quick per-shot tweaks + Re-render
         val plan = job.plan
         if (plan != null && plan.shots.isNotEmpty()) {
+            val imageSourceIds = remember(plan.sources) {
+                plan.sources.filter { it.isImage }.map { it.id }.toSet()
+            }
             Spacer(Modifier.height(24.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("SHOTS (${plan.shots.size})", style = Type.label, modifier = Modifier.weight(1f))
                 GhostButton(
-                    label = "Re-render",
-                    onClick = onRerender,
-                    color = Palette.text,
+                    label = if (running) "Rendering…" else "Re-render",
+                    onClick = { if (!running) onRerender() },
+                    color = if (running) Palette.textTertiary else Palette.text,
                 )
             }
             Spacer(Modifier.height(10.dp))
             plan.shots.forEach { shot ->
-                ShotEditorCard(shot = shot, enabled = !running, onUpdate = { fn -> onUpdateShot(shot.id, fn) })
+                ShotEditorCard(
+                    shot = shot,
+                    isImageSource = shot.sourceId in imageSourceIds,
+                    enabled = !running,
+                    onUpdate = { fn -> onUpdateShot(shot.id, fn) },
+                )
                 Spacer(Modifier.height(10.dp))
             }
         }
@@ -382,14 +390,16 @@ private fun <T> ChipRow(
 @Composable
 private fun ShotEditorCard(
     shot: ShotPlan,
+    isImageSource: Boolean = false,
     enabled: Boolean,
     onUpdate: ((ShotPlan) -> ShotPlan) -> Unit,
 ) {
     var expanded by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     val detectedTags = buildList {
-        if (kotlin.math.abs(shot.speed - 1.0) > 0.04) add("${shot.speed}x")
-        if (shot.reverse) add("REV")
-        if (shot.freezeSegments.isNotEmpty()) add("FREEZE×${shot.freezeSegments.size}")
+        if (isImageSource) add("IMAGE")
+        if (!isImageSource && kotlin.math.abs(shot.speed - 1.0) > 0.04) add("${shot.speed}x")
+        if (!isImageSource && shot.reverse) add("REV")
+        if (!isImageSource && shot.freezeSegments.isNotEmpty()) add("FREEZE×${shot.freezeSegments.size}")
         if (shot.flip) add("FLIP")
         if (shot.effects.grayscale) add("B&W")
         if (shot.effects.sepia) add("SEPIA")
@@ -413,7 +423,11 @@ private fun ShotEditorCard(
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    "Shot ${shot.id} · ${"%.1f".format(shot.ogStartSec)}–${"%.1f".format(shot.ogEndSec)}s",
+                    if (isImageSource) {
+                        "Shot ${shot.id} · Image (${"%.1f".format(shot.refDurationSec)}s)"
+                    } else {
+                        "Shot ${shot.id} · ${"%.1f".format(shot.ogStartSec)}–${"%.1f".format(shot.ogEndSec)}s"
+                    },
                     style = Type.bodyBright.copy(fontSize = 14.sp),
                 )
                 if (detectedTags.isNotEmpty()) {
@@ -436,49 +450,51 @@ private fun ShotEditorCard(
         }
 
         if (expanded) {
-            Spacer(Modifier.height(10.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                GhostButton(
-                    label = "OG −0.5s",
-                    onClick = {
-                        if (enabled) onUpdate { s ->
-                            val ns = (s.ogStartSec - 0.5).coerceAtLeast(0.0)
-                            s.copy(ogStartSec = ns, ogEndSec = (ns + s.refDurationSec * s.speed).coerceAtLeast(ns + 0.1))
-                        }
-                    },
-                )
-                GhostButton(
-                    label = "OG +0.5s",
-                    onClick = {
-                        if (enabled) onUpdate { s ->
-                            val ns = s.ogStartSec + 0.5
-                            s.copy(ogStartSec = ns, ogEndSec = ns + s.refDurationSec * s.speed)
-                        }
-                    },
-                )
-                if (shot.freezeSegments.isNotEmpty()) {
+            if (!isImageSource) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     GhostButton(
-                        label = "Clear freeze",
-                        color = Palette.warning,
+                        label = "OG −0.5s",
                         onClick = {
-                            if (enabled) onUpdate { it.copy(freezeSegments = emptyList()) }
+                            if (enabled) onUpdate { s ->
+                                val ns = (s.ogStartSec - 0.5).coerceAtLeast(0.0)
+                                s.copy(ogStartSec = ns, ogEndSec = (ns + s.refDurationSec * s.speed).coerceAtLeast(ns + 0.1))
+                            }
                         },
                     )
+                    GhostButton(
+                        label = "OG +0.5s",
+                        onClick = {
+                            if (enabled) onUpdate { s ->
+                                val ns = s.ogStartSec + 0.5
+                                s.copy(ogStartSec = ns, ogEndSec = ns + s.refDurationSec * s.speed)
+                            }
+                        },
+                    )
+                    if (shot.freezeSegments.isNotEmpty()) {
+                        GhostButton(
+                            label = "Clear freeze",
+                            color = Palette.warning,
+                            onClick = {
+                                if (enabled) onUpdate { it.copy(freezeSegments = emptyList()) }
+                            },
+                        )
+                    }
                 }
-            }
 
-            Spacer(Modifier.height(10.dp))
-            Text("SPEED", style = Type.label)
-            Spacer(Modifier.height(6.dp))
-            ChipRow(
-                items = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0),
-                selected = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0).minByOrNull { kotlin.math.abs(it - shot.speed) } ?: 1.0,
-                label = { "${it}x" },
-                onSelect = { spd -> if (enabled) onUpdate { it.copy(speed = spd) } },
-            )
+                Spacer(Modifier.height(10.dp))
+                Text("SPEED", style = Type.label)
+                Spacer(Modifier.height(6.dp))
+                ChipRow(
+                    items = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0),
+                    selected = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0).minByOrNull { kotlin.math.abs(it - shot.speed) } ?: 1.0,
+                    label = { "${it}x" },
+                    onSelect = { spd -> if (enabled) onUpdate { it.copy(speed = spd) } },
+                )
+            }
 
             Spacer(Modifier.height(10.dp))
             Text("ZOOM", style = Type.label)
@@ -540,12 +556,14 @@ private fun ShotEditorCard(
                 enabled = enabled,
                 onCheckedChange = { v -> onUpdate { it.copy(flip = v) } },
             )
-            ToggleRow(
-                title = "Reverse playback",
-                checked = shot.reverse,
-                enabled = enabled,
-                onCheckedChange = { v -> onUpdate { it.copy(reverse = v) } },
-            )
+            if (!isImageSource) {
+                ToggleRow(
+                    title = "Reverse playback",
+                    checked = shot.reverse,
+                    enabled = enabled,
+                    onCheckedChange = { v -> onUpdate { it.copy(reverse = v) } },
+                )
+            }
             ToggleRow(
                 title = "Grayscale (B&W)",
                 checked = shot.effects.grayscale,
