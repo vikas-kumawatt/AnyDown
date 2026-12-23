@@ -139,7 +139,10 @@ class RecreatorFilterBuilderTest {
             hasAudio = true, // even if mistakenly true, images must never map audio
             isImage = true,
         )
-        assertTrue(imgSrc.toJson().optBoolean("is_image"))
+        assertTrue(imgSrc.isImage)
+        assertTrue(RecreatorModels.isImageExtension("JPG"))
+        assertTrue(RecreatorModels.isImageExtension("webp"))
+        assertTrue(!RecreatorModels.isImageExtension("mp4"))
 
         val shot = RecreatorModels.ShotPlan(
             id = 0,
