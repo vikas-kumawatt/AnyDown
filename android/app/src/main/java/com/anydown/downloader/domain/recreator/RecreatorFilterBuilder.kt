@@ -1,0 +1,261 @@
+package com.anydown.downloader.domain.recreator
+
+import com.anydown.downloader.domain.recreator.RecreatorModels.ActiveBox
+import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
+import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
+import com.anydown.downloader.domain.recreator.RecreatorModels.RenderConfig
+import com.anydown.downloader.domain.recreator.RecreatorModels.ShotEffects
+import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
+import com.anydown.downloader.domain.recreator.RecreatorModels.SourceMeta
+import com.anydown.downloader.domain.recreator.RecreatorModels.even
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Builds deterministic FFmpeg command argument lists for 1:1 square clean rendering.
+ *
+ * Direct Kotlin port of scripts/render_video.py:
+ * - Always produces exact 1:1 square output (size x size)
+ * - Automatically strips baked-in OG letterbox/pillarbox bars via source.activeBox
+ * - Mirrors both activeBox horizontal offset and cxNorm when hflip is active
+ * - Preserves reference audio losslessly (-c:a copy) when already AAC
+ */
+object RecreatorFilterBuilder {
+
+    private fun f(value: Double, decimals: Int = 4): String =
+        String.format(Locale.US, "%.${decimals}f", value)
+
+    fun squareCropExpr(
+        ogW: Int,
+        ogH: Int,
+        cxNorm: Double,
+        cyNorm: Double,
+        flip: Boolean,
+        mode: CropMode,
+        size: Int,
+        activeBox: ActiveBox? = null,
+        zoom: Double = 1.0,
+    ): String {
+        val sqSize = even(size)
+        val ab = activeBox ?: ActiveBox.full(ogW, ogH)
+        val ax = (ab.x - (ab.x % 2)).coerceIn(0, (ogW - 16).coerceAtLeast(0))
+        val ay = (ab.y - (ab.y % 2)).coerceIn(0, (ogH - 16).coerceAtLeast(0))
+        val aw = even(ab.w).coerceIn(16, (ogW - ax).coerceAtLeast(16))
+        val ah = even(ab.h).coerceIn(16, (ogH - ay).coerceAtLeast(16))
+        val hasBars = (aw < ogW - 4) || (ah < ogH - 4)
+
+        if (mode == CropMode.PAD) {
+            val prefix = if (hasBars) "crop=$aw:$ah:$ax:$ay," else ""
+            return "${prefix}scale=$sqSize:$sqSize:force_original_aspect_ratio=decrease:flags=lanczos," +
+                "pad=$sqSize:$sqSize:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+        }
+        if (mode == CropMode.BLUR_PAD) return ""
+
+        val zoomUse = if (mode == CropMode.AUTO) max(1.0, zoom) else 1.0
+        val minDim = min(aw, ah)
+        val side = even((minDim / zoomUse).roundToInt()).coerceIn(16, minDim)
+        val (rawX, rawY) = if (mode == CropMode.CENTER) {
+            (ax + (aw - side) / 2) to (ay + (ah - side) / 2)
+        } else {
+            val effAx = if (flip) ogW - ax - aw else ax
+            val cx = if (flip) 1.0 - cxNorm else cxNorm
+            val x = (effAx + cx * aw - side / 2.0).roundToInt()
+                .coerceIn(effAx, (effAx + aw - side).coerceAtLeast(effAx))
+            val y = (ay + cyNorm * ah - side / 2.0).roundToInt()
+                .coerceIn(ay, (ay + ah - side).coerceAtLeast(ay))
+            x to y
+        }
+        val x = (rawX - (rawX % 2)).coerceIn(0, (ogW - side).coerceAtLeast(0))
+        val y = (rawY - (rawY % 2)).coerceIn(0, (ogH - side).coerceAtLeast(0))
+        return "crop=$side:$side:$x:$y,scale=$sqSize:$sqSize:flags=lanczos,setsar=1"
+    }
+
+    fun buildEffectFilters(effects: ShotEffects, shotDurSec: Double): List<String> {
+        val filters = mutableListOf<String>()
+        if (effects.grayscale) {
+            filters += "hue=s=0"
+        } else if (effects.sepia) {
+            filters += "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131"
+        }
+
+        val eqParts = mutableListOf<String>()
+        if (abs(effects.contrast - 1.0) > 0.03) eqParts += "contrast=${f(effects.contrast, 3)}"
+        if (abs(effects.brightness) > 0.02) eqParts += "brightness=${f(effects.brightness, 3)}"
+        if (!effects.grayscale && abs(effects.saturation - 1.0) > 0.05) {
+            eqParts += "saturation=${f(effects.saturation, 3)}"
+        }
+        if (abs(effects.gamma - 1.0) > 0.03) eqParts += "gamma=${f(effects.gamma, 3)}"
+        if (eqParts.isNotEmpty()) filters += "eq=" + eqParts.joinToString(":")
+
+        if (!effects.grayscale && !effects.sepia) {
+            val (rr, gg, bb) = effects.tintRgb
+            if (max(max(abs(rr - 1.0), abs(gg - 1.0)), abs(bb - 1.0)) > 0.05) {
+                filters += "colorchannelmixer=" +
+                    "rr=${f(rr.coerceIn(0.5, 1.6), 3)}:" +
+                    "gg=${f(gg.coerceIn(0.5, 1.6), 3)}:" +
+                    "bb=${f(bb.coerceIn(0.5, 1.6), 3)}"
+            }
+        }
+
+        if (effects.vignette > 0.05) {
+            filters += "vignette=angle=${f(effects.vignette, 3)}"
+        }
+
+        if (effects.fadeIn.type in setOf("black", "white") && effects.fadeIn.durationSec > 0.02) {
+            val d = min(shotDurSec * 0.6, effects.fadeIn.durationSec)
+            val col = if (effects.fadeIn.type == "white") "white" else "black"
+            filters += "fade=t=in:st=0:d=${f(d, 3)}:color=$col"
+        }
+        if (effects.fadeOut.type in setOf("black", "white") && effects.fadeOut.durationSec > 0.02) {
+            val d = min(shotDurSec * 0.6, effects.fadeOut.durationSec)
+            val st = max(0.0, shotDurSec - d)
+            val col = if (effects.fadeOut.type == "white") "white" else "black"
+            filters += "fade=t=out:st=${f(st, 3)}:d=${f(d, 3)}:color=$col"
+        }
+        return filters
+    }
+
+    fun atempoChain(speed: Double): String {
+        if (speed <= 0.0) return ""
+        val parts = mutableListOf<String>()
+        var s = speed
+        while (s > 2.0) {
+            parts += "atempo=2.0"
+            s /= 2.0
+        }
+        while (s < 0.5) {
+            parts += "atempo=0.5"
+            s /= 0.5
+        }
+        parts += "atempo=${f(s, 4)}"
+        return parts.joinToString(",")
+    }
+
+    fun buildShotArgs(
+        src: SourceMeta,
+        shot: ShotPlan,
+        cfg: RenderConfig,
+        segOutPath: String,
+    ): List<String> {
+        val size = even(cfg.size)
+        val fps = cfg.fps.coerceIn(12.0, 60.0)
+        val ogStart = max(0.0, shot.ogStartSec)
+        val ogEnd = max(ogStart + 0.04, shot.ogEndSec)
+        val rawDur = ogEnd - ogStart
+        val shotDur = max(0.04, shot.refDurationSec)
+        val speed = max(0.1, shot.speed)
+        val preSeek = max(0.0, ogStart - 1.0)
+        val trimStart = ogStart - preSeek
+        val trimEnd = trimStart + rawDur
+
+        val vFilters = mutableListOf("trim=start=${f(trimStart)}:end=${f(trimEnd)}", "setpts=PTS-STARTPTS")
+        if (shot.reverse) vFilters += "reverse"
+        if (abs(speed - 1.0) > 0.02) vFilters += "setpts=PTS/${f(speed, 5)}"
+        if (shot.flip) vFilters += "hflip"
+
+        val effFilters = buildEffectFilters(shot.effects, shotDur)
+        val tailFilters = effFilters + listOf(
+            "fps=${f(fps)}",
+            "tpad=stop_mode=clone:stop_duration=${f(shotDur + 1.0)}",
+            "trim=duration=${f(shotDur)}",
+            "setpts=PTS-STARTPTS",
+            "format=yuv420p",
+            "setsar=1",
+        )
+
+        val keepOgAudio = cfg.audioMode == AudioMode.OG && src.hasAudio
+        val args = mutableListOf(
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f(preSeek),
+            "-i", src.path,
+        )
+
+        if (cfg.cropMode == CropMode.BLUR_PAD) {
+            val ab = src.activeBox ?: ActiveBox.full(src.width, src.height)
+            val ax = (ab.x - (ab.x % 2)).coerceAtLeast(0)
+            val ay = (ab.y - (ab.y % 2)).coerceAtLeast(0)
+            val aw = even(ab.w)
+            val ah = even(ab.h)
+            val hasBars = (aw < src.width - 4) || (ah < src.height - 4)
+            val barCrop = if (hasBars) ",crop=$aw:$ah:$ax:$ay" else ""
+            val base = vFilters.joinToString(",") + barCrop
+            val fgBg = "[0:v]$base,split=2[bg0][fg0];" +
+                "[bg0]scale=$size:$size:force_original_aspect_ratio=increase:flags=lanczos," +
+                "crop=$size:$size,boxblur=24:4[bg];" +
+                "[fg0]scale=$size:$size:force_original_aspect_ratio=decrease:flags=lanczos[fg];" +
+                "[bg][fg]overlay=(W-w)/2:(H-h)/2," + tailFilters.joinToString(",") + "[vout]"
+            if (keepOgAudio) {
+                val af = buildAudioFilter(trimStart, trimEnd, shot.reverse, speed, shotDur)
+                args += listOf("-filter_complex", "$fgBg;[0:a]$af[aout]", "-map", "[vout]", "-map", "[aout]")
+            } else {
+                args += listOf("-filter_complex", fgBg, "-map", "[vout]", "-an")
+            }
+        } else {
+            val sq = squareCropExpr(
+                ogW = src.width,
+                ogH = src.height,
+                cxNorm = shot.crop.centerXNorm,
+                cyNorm = shot.crop.centerYNorm,
+                flip = shot.flip,
+                mode = cfg.cropMode,
+                size = size,
+                activeBox = src.activeBox,
+                zoom = shot.crop.zoom,
+            )
+            val vf = (vFilters + sq + tailFilters).joinToString(",")
+            if (keepOgAudio) {
+                val af = buildAudioFilter(trimStart, trimEnd, shot.reverse, speed, shotDur)
+                args += listOf("-vf", vf, "-af", af)
+            } else {
+                args += listOf("-vf", vf, "-an")
+            }
+        }
+
+        args += listOf("-c:v", "libx264", "-preset", cfg.preset, "-crf", cfg.crf.toString())
+        if (keepOgAudio) {
+            args += listOf("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2")
+        }
+        args += listOf("-movflags", "+faststart", segOutPath)
+        return args
+    }
+
+    fun buildMuxArgs(
+        videoOnlyPath: String,
+        refPath: String,
+        refHasAudio: Boolean,
+        refAudioCodec: String,
+        audioMode: AudioMode,
+        outputPath: String,
+    ): List<String> {
+        val args = mutableListOf("-y", "-hide_banner", "-loglevel", "error", "-i", videoOnlyPath)
+        if (audioMode == AudioMode.REF && refHasAudio) {
+            args += listOf("-i", refPath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy")
+            if (refAudioCodec.equals("aac", ignoreCase = true)) {
+                args += listOf("-c:a", "copy")
+            } else {
+                args += listOf("-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2")
+            }
+            args += listOf("-shortest", "-movflags", "+faststart", outputPath)
+        } else {
+            args += listOf("-c", "copy", "-movflags", "+faststart", outputPath)
+        }
+        return args
+    }
+
+    private fun buildAudioFilter(
+        trimStart: Double,
+        trimEnd: Double,
+        reverse: Boolean,
+        speed: Double,
+        shotDur: Double,
+    ): String {
+        val af = mutableListOf("atrim=start=${f(trimStart)}:end=${f(trimEnd)}", "asetpts=PTS-STARTPTS")
+        if (reverse) af += "areverse"
+        if (abs(speed - 1.0) > 0.02) af += atempoChain(speed)
+        af += listOf("apad", "atrim=duration=${f(shotDur)}", "asetpts=PTS-STARTPTS")
+        return af.joinToString(",")
+    }
+}

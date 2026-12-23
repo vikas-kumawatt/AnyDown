@@ -1,0 +1,268 @@
+package com.anydown.downloader.data
+
+import android.content.Context
+import android.util.Log
+import com.anydown.downloader.domain.recreator.RecreatorModels.RgbFrame
+import com.anydown.downloader.domain.recreator.RecreatorModels.VideoMeta
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Thin subprocess wrapper around the ffmpeg & ffprobe binaries already bundled
+ * inside AnyDown via `youtubedl-ffmpeg` (no extra native libraries required).
+ */
+object FfmpegRunner {
+
+    private const val TAG = "FfmpegRunner"
+    private val activeProcs = ConcurrentHashMap<String, Process>()
+
+    private fun libDir(context: Context): File =
+        File(context.noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib")
+
+    fun ffmpegBinary(context: Context): File =
+        File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+
+    fun ffprobeBinary(context: Context): File =
+        File(context.applicationInfo.nativeLibraryDir, "libffprobe.so")
+
+    private fun buildEnv(context: Context, pb: ProcessBuilder) {
+        val env = pb.environment()
+        val extra = libDir(context).absolutePath
+        val existing = env["LD_LIBRARY_PATH"]
+        env["LD_LIBRARY_PATH"] = if (existing.isNullOrBlank()) extra else "$extra:$existing"
+    }
+
+    fun cancel(jobId: String) {
+        activeProcs.remove(jobId)?.let { proc ->
+            runCatching { proc.destroyForcibly() }
+        }
+    }
+
+    suspend fun runFfmpeg(
+        context: Context,
+        jobId: String,
+        args: List<String>,
+        onLine: ((String) -> Unit)? = null,
+    ): String = withContext(Dispatchers.IO) {
+        YtDlpSource.ensureInitialised(context)
+        val bin = ffmpegBinary(context)
+        if (!bin.exists()) {
+            throw IllegalStateException("Bundled ffmpeg binary not found at ${bin.absolutePath}")
+        }
+        val pb = ProcessBuilder(listOf(bin.absolutePath) + args)
+        buildEnv(context, pb)
+        pb.redirectErrorStream(true)
+        val proc = pb.start()
+        activeProcs[jobId] = proc
+        val output = StringBuilder()
+        try {
+            proc.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach { line ->
+                    if (output.length < 16_000) {
+                        output.append(line).append('\n')
+                    }
+                    onLine?.invoke(line)
+                }
+            }
+            val code = proc.waitFor()
+            if (code != 0) {
+                throw IllegalStateException("ffmpeg exited with code $code: ${output.takeLast(500)}")
+            }
+            output.toString()
+        } finally {
+            activeProcs.remove(jobId)
+        }
+    }
+
+    suspend fun probeVideo(context: Context, jobId: String, path: String): VideoMeta =
+        withContext(Dispatchers.IO) {
+            YtDlpSource.ensureInitialised(context)
+            val bin = ffprobeBinary(context)
+            if (!bin.exists()) {
+                throw IllegalStateException("Bundled ffprobe binary not found at ${bin.absolutePath}")
+            }
+            val pb = ProcessBuilder(
+                listOf(
+                    bin.absolutePath,
+                    "-v", "error",
+                    "-print_format", "json",
+                    "-show_format",
+                    "-show_streams",
+                    path,
+                )
+            )
+            buildEnv(context, pb)
+            pb.redirectErrorStream(false)
+            val proc = pb.start()
+            activeProcs[jobId] = proc
+            val stdout = ByteArrayOutputStream()
+            val stderr = ByteArrayOutputStream()
+            try {
+                val errThread = Thread {
+                    proc.errorStream.copyTo(stderr)
+                }
+                errThread.start()
+                proc.inputStream.copyTo(stdout)
+                errThread.join(5_000)
+                val code = proc.waitFor()
+                if (code != 0) {
+                    throw IllegalStateException("ffprobe failed ($code): ${stderr.toString("UTF-8")}")
+                }
+            } finally {
+                activeProcs.remove(jobId)
+            }
+
+            val root = JSONObject(stdout.toString("UTF-8"))
+            val streams = root.optJSONArray("streams")
+            var width = 0
+            var height = 0
+            var fps = 30.0
+            var videoCodec = ""
+            var hasAudio = false
+            var audioCodec = ""
+            if (streams != null) {
+                for (i in 0 until streams.length()) {
+                    val s = streams.getJSONObject(i)
+                    when (s.optString("codec_type")) {
+                        "video" -> if (width == 0) {
+                            width = s.optInt("width", 0)
+                            height = s.optInt("height", 0)
+                            videoCodec = s.optString("codec_name", "")
+                            val rRate = s.optString("avg_frame_rate", s.optString("r_frame_rate", "30/1"))
+                            fps = parseFraction(rRate).coerceIn(1.0, 120.0)
+                        }
+                        "audio" -> if (!hasAudio) {
+                            hasAudio = true
+                            audioCodec = s.optString("codec_name", "")
+                        }
+                    }
+                }
+            }
+            val duration = root.optJSONObject("format")?.optDouble("duration", 0.0) ?: 0.0
+            if (width <= 0 || height <= 0) {
+                throw IllegalStateException("No valid video stream found in $path")
+            }
+            VideoMeta(
+                path = path,
+                width = width,
+                height = height,
+                fps = fps,
+                durationSec = duration.coerceAtLeast(0.04),
+                hasAudio = hasAudio,
+                audioCodec = audioCodec,
+                videoCodec = videoCodec,
+            )
+        }
+
+    /**
+     * Decode video frames into compact RGB24 buffers straight from ffmpeg's stdout pipe.
+     * Supports optional [startSec]/[durationSec], [fps], and [skipFrame] ("nokey" / "noref").
+     */
+    suspend fun decodeRgbFrames(
+        context: Context,
+        jobId: String,
+        path: String,
+        outW: Int,
+        outH: Int,
+        fps: Double? = null,
+        startSec: Double? = null,
+        durationSec: Double? = null,
+        skipFrame: String? = null,
+        cropFilter: String? = null,
+        maxFrames: Int = 600,
+    ): List<RgbFrame> = withContext(Dispatchers.IO) {
+        YtDlpSource.ensureInitialised(context)
+        val bin = ffmpegBinary(context)
+        val args = mutableListOf(bin.absolutePath, "-hide_banner", "-loglevel", "error")
+        if (!skipFrame.isNullOrBlank()) {
+            args += listOf("-skip_frame", skipFrame)
+        }
+        if (startSec != null && startSec > 0.0) {
+            args += listOf("-ss", "%.3f".format(java.util.Locale.US, startSec))
+        }
+        args += listOf("-i", path)
+        if (durationSec != null && durationSec > 0.0) {
+            args += listOf("-t", "%.3f".format(java.util.Locale.US, durationSec))
+        }
+        val vfParts = mutableListOf<String>()
+        if (!cropFilter.isNullOrBlank()) vfParts += cropFilter
+        if (fps != null && fps > 0.0) vfParts += "fps=%.3f".format(java.util.Locale.US, fps)
+        vfParts += "scale=$outW:$outH:flags=fast_bilinear"
+        args += listOf(
+            "-an",
+            "-vf", vfParts.joinToString(","),
+            "-frames:v", maxFrames.toString(),
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "pipe:1",
+        )
+        val pb = ProcessBuilder(args)
+        buildEnv(context, pb)
+        pb.redirectErrorStream(false)
+        val proc = pb.start()
+        activeProcs[jobId] = proc
+
+        val frameBytes = outW * outH * 3
+        val frames = ArrayList<RgbFrame>()
+        try {
+            val stderrThread = Thread {
+                runCatching {
+                    val err = proc.errorStream.readBytes().toString(Charsets.UTF_8)
+                    if (err.isNotBlank()) Log.d(TAG, "decodeRgbFrames stderr: ${err.take(300)}")
+                }
+            }
+            stderrThread.start()
+            BufferedInputStream(proc.inputStream, 64 * 1024).use { input ->
+                while (frames.size < maxFrames) {
+                    val buf = ByteArray(frameBytes)
+                    var read = 0
+                    while (read < frameBytes) {
+                        val n = input.read(buf, read, frameBytes - read)
+                        if (n <= 0) break
+                        read += n
+                    }
+                    if (read < frameBytes) break
+                    frames += RgbFrame(outW, outH, buf)
+                }
+            }
+            stderrThread.join(3_000)
+            proc.waitFor()
+        } finally {
+            activeProcs.remove(jobId)
+        }
+        frames
+    }
+
+    /** Decode a single frame at [tSec] into an RGB24 buffer (used for verify_grid.png). */
+    suspend fun decodeSingleFrame(
+        context: Context,
+        jobId: String,
+        path: String,
+        tSec: Double,
+        outW: Int,
+        outH: Int,
+    ): RgbFrame? = decodeRgbFrames(
+        context = context,
+        jobId = jobId,
+        path = path,
+        outW = outW,
+        outH = outH,
+        startSec = tSec.coerceAtLeast(0.0),
+        maxFrames = 1,
+    ).firstOrNull()
+
+    private fun parseFraction(raw: String): Double {
+        val parts = raw.split('/')
+        if (parts.size == 2) {
+            val num = parts[0].toDoubleOrNull() ?: return 30.0
+            val den = parts[1].toDoubleOrNull() ?: return 30.0
+            if (den > 0.0) return num / den
+        }
+        return raw.toDoubleOrNull() ?: 30.0
+    }
+}
