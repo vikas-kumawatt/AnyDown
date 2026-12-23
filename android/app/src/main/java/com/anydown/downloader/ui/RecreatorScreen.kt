@@ -63,6 +63,7 @@ fun RecreatorScreen(
     onPresetChange: (QualityPreset) -> Unit,
     onCropModeChange: (CropMode) -> Unit,
     onAudioModeChange: (AudioMode) -> Unit,
+    onAutoTimingChange: (Boolean) -> Unit,
     onStart: () -> Unit,
     onCancel: () -> Unit,
     onUpdateShot: (Int, (ShotPlan) -> ShotPlan) -> Unit,
@@ -179,7 +180,16 @@ fun RecreatorScreen(
             onSelect = onAudioModeChange,
         )
 
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(10.dp))
+        ToggleRow(
+            title = "Auto speed, reverse & freeze",
+            subtitle = "Turn off for direct 1.0x matching (like v1.8.1)",
+            checked = state.autoTiming,
+            enabled = !running,
+            onCheckedChange = onAutoTimingChange,
+        )
+
+        Spacer(Modifier.height(16.dp))
         PrimaryButton(
             label = "Recreate 1:1 Video",
             onClick = onStart,

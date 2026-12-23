@@ -29,6 +29,7 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
         val preset: QualityPreset = QualityPreset.PHONE_FAST,
         val cropMode: CropMode = CropMode.AUTO,
         val audioMode: AudioMode = AudioMode.REF,
+        val autoTiming: Boolean = true,
     )
 
     private val _state = MutableStateFlow(UiState())
@@ -68,6 +69,7 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
     fun setPreset(preset: QualityPreset) = _state.update { it.copy(preset = preset) }
     fun setCropMode(mode: CropMode) = _state.update { it.copy(cropMode = mode) }
     fun setAudioMode(mode: AudioMode) = _state.update { it.copy(audioMode = mode) }
+    fun setAutoTiming(enabled: Boolean) = _state.update { it.copy(autoTiming = enabled) }
 
     fun startRecreate() {
         val s = _state.value
@@ -80,6 +82,7 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
             preset = s.preset,
             cropMode = s.cropMode,
             audioMode = s.audioMode,
+            autoTiming = s.autoTiming,
         )
     }
 

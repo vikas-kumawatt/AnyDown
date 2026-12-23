@@ -163,6 +163,7 @@ class MainActivity : ComponentActivity() {
                                         onPresetChange = recreatorViewModel::setPreset,
                                         onCropModeChange = recreatorViewModel::setCropMode,
                                         onAudioModeChange = recreatorViewModel::setAudioMode,
+                                        onAutoTimingChange = recreatorViewModel::setAutoTiming,
                                         onStart = recreatorViewModel::startRecreate,
                                         onCancel = recreatorViewModel::cancelRecreate,
                                         onUpdateShot = recreatorViewModel::updateShot,

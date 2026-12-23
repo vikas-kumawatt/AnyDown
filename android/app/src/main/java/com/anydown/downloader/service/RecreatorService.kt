@@ -46,6 +46,7 @@ class RecreatorService : Service() {
         private const val EXTRA_PRESET = "preset"
         private const val EXTRA_CROP_MODE = "cropMode"
         private const val EXTRA_AUDIO_MODE = "audioMode"
+        private const val EXTRA_AUTO_TIMING = "autoTiming"
 
         fun startPipeline(
             context: Context,
@@ -54,6 +55,7 @@ class RecreatorService : Service() {
             preset: QualityPreset,
             cropMode: CropMode,
             audioMode: AudioMode,
+            autoTiming: Boolean = true,
         ): String {
             val jobId = "rec-${System.currentTimeMillis()}"
             RecreatorBus.reset(jobId, "Preparing…")
@@ -65,6 +67,7 @@ class RecreatorService : Service() {
                 putExtra(EXTRA_PRESET, preset.name)
                 putExtra(EXTRA_CROP_MODE, cropMode.name)
                 putExtra(EXTRA_AUDIO_MODE, audioMode.name)
+                putExtra(EXTRA_AUTO_TIMING, autoTiming)
             }
             startForegroundCompat(context, intent)
             return jobId
@@ -135,6 +138,7 @@ class RecreatorService : Service() {
                 val audioMode = runCatching {
                     AudioMode.valueOf(intent.getStringExtra(EXTRA_AUDIO_MODE) ?: "")
                 }.getOrDefault(AudioMode.REF)
+                val autoTiming = intent.getBooleanExtra(EXTRA_AUTO_TIMING, true)
 
                 activeJobId = jobId
                 startForeground(FOREGROUND_ID, buildNotification("Recreating 1:1 video…", 0))
@@ -150,6 +154,7 @@ class RecreatorService : Service() {
                                 preset = preset,
                                 cropMode = cropMode,
                                 audioMode = audioMode,
+                                autoTiming = autoTiming,
                             ),
                             onProgress = { pct, stage, log ->
                                 RecreatorBus.progress(pct, stage, log)

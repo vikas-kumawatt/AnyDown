@@ -19,6 +19,7 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.EditPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.QualityPreset
 import com.anydown.downloader.domain.recreator.RecreatorModels.RenderConfig
 import com.anydown.downloader.domain.recreator.RecreatorModels.RgbFrame
+import com.anydown.downloader.domain.recreator.RecreatorModels.ShotEffects
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.SourceMeta
 import com.anydown.downloader.domain.recreator.RecreatorModels.even
@@ -50,6 +51,7 @@ object RecreatorEngine {
         val preset: QualityPreset,
         val cropMode: CropMode,
         val audioMode: AudioMode,
+        val autoTiming: Boolean = true,
     )
 
     data class RecreateResult(
@@ -350,74 +352,90 @@ object RecreatorEngine {
             data class RefinedMatch(
                 val cand: RecreatorVision.CandidateMatch,
                 val align: RecreatorVision.TimingAlignment,
+                val combinedScore: Float,
                 val ogAlignedFrames: List<RgbFrame>,
                 val cropBox: ActiveBox,
             )
             var bestRefined: RefinedMatch? = null
             val refAr = croppedShotFrames.first().width.toDouble() / max(1, croppedShotFrames.first().height)
 
-            for (cand in candidatesToRefine) {
-                val srcMeta = sources.first { it.id == cand.sourceId }
-                val srcAb = srcMeta.activeBox ?: ActiveBox.full(srcMeta.width, srcMeta.height)
-                val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
-                val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
-                val pad = max(2.0, shotDur * 2.2)
-                val winStart = (cand.ogCenterSec - pad).coerceAtLeast(0.0)
-                val winEnd = (cand.ogCenterSec + pad).coerceAtMost(srcMeta.durationSec)
-                val winDur = (winEnd - winStart).coerceAtLeast(0.2)
-                val ogWin = FfmpegRunner.decodeRgbFrames(
-                    context, req.jobId, srcMeta.path, SEARCH_W, sH,
-                    fps = fineFps, startSec = winStart, durationSec = winDur,
-                    cropFilter = sCrop, maxFrames = 220,
-                )
-                if (ogWin.size < 2) continue
-                val ogTimesArr = DoubleArray(ogWin.size) { j -> winStart + j / fineFps }
+            if (req.autoTiming) {
+                for (cand in candidatesToRefine) {
+                    val srcMeta = sources.first { it.id == cand.sourceId }
+                    val srcAb = srcMeta.activeBox ?: ActiveBox.full(srcMeta.width, srcMeta.height)
+                    val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
+                    val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
+                    val pad = max(2.0, shotDur * 2.2)
+                    val winStart = (cand.ogCenterSec - pad).coerceAtLeast(0.0)
+                    val winEnd = (cand.ogCenterSec + pad).coerceAtMost(srcMeta.durationSec)
+                    val winDur = (winEnd - winStart).coerceAtLeast(0.2)
+                    val ogWin = FfmpegRunner.decodeRgbFrames(
+                        context, req.jobId, srcMeta.path, SEARCH_W, sH,
+                        fps = fineFps, startSec = winStart, durationSec = winDur,
+                        cropFilter = sCrop, maxFrames = 220,
+                    )
+                    if (ogWin.size < 2) continue
+                    val ogTimesArr = DoubleArray(ogWin.size) { j -> winStart + j / fineFps }
 
-                // Localize exact crop (cxNorm, cyNorm, zoom) on the best interior frame of the window
-                val (midRef, midMask) = smallAnchors[smallAnchors.size / 2]
-                val midDesc = RecreatorVision.makeDescriptor(midRef, size = 24, mask = midMask)
-                val coarseBox = RecreatorVision.aspectCropBox(SEARCH_W, sH, refAr, cand.cxNorm, cand.cyNorm, cand.zoom)
-                var bestWinIdx = 0
-                var bestRough = -2f
-                ogWin.forEachIndexed { j, fr ->
-                    val c = RecreatorVision.crop(fr, coarseBox)
-                    val o = if (cand.flipped) RecreatorVision.flipHorizontal(c) else c
-                    val d = RecreatorVision.dot(midDesc, RecreatorVision.makeDescriptor(o, size = 24))
-                    if (d > bestRough) { bestRough = d; bestWinIdx = j }
-                }
-                val loc = RecreatorVision.matchTemplateMultiZoom(
-                    refFrame = midRef,
-                    mask = midMask,
-                    ogFrame = ogWin[bestWinIdx],
-                    scales = zoomScales,
-                )
-                val refinedCand = cand.copy(cxNorm = loc.cxNorm, cyNorm = loc.cyNorm, zoom = loc.zoom, flipped = loc.flipped)
-                val align = RecreatorVision.alignShotTiming(
-                    refFrames = croppedShotFrames,
-                    refTimes = refTimesArr,
-                    ogFrames = ogWin,
-                    ogTimes = ogTimesArr,
-                    mask = shotMask,
-                    flipped = refinedCand.flipped,
-                    cxNorm = refinedCand.cxNorm,
-                    cyNorm = refinedCand.cyNorm,
-                    zoom = refinedCand.zoom,
-                )
-                if (bestRefined == null || align.rankScore > bestRefined.align.rankScore) {
-                    val cropBox = RecreatorVision.aspectCropBox(SEARCH_W, sH, refAr, refinedCand.cxNorm, refinedCand.cyNorm, refinedCand.zoom)
-                    val sIdx0 = ogTimesArr.indexOfFirst { it >= align.ogStartSec - 0.05 }.coerceAtLeast(0)
-                    val sIdx1 = ogTimesArr.indexOfLast { it <= align.ogEndSec + 0.05 }.coerceAtLeast(sIdx0)
-                    val span = ogWin.subList(sIdx0, (sIdx1 + 1).coerceAtMost(ogWin.size))
-                        .map { fr ->
-                            val c = RecreatorVision.crop(fr, cropBox)
-                            if (refinedCand.flipped) RecreatorVision.flipHorizontal(c) else c
-                        }
-                    val aligned = if (align.reverse) span.reversed() else span
-                    bestRefined = RefinedMatch(refinedCand, align, aligned, cropBox)
+                    // Localize exact crop only if template score beats/matches the coarse color+gray candidate
+                    val (midRef, midMask) = smallAnchors[smallAnchors.size / 2]
+                    val midDesc = RecreatorVision.makeDescriptor(midRef, size = 24, mask = midMask)
+                    val coarseBox = RecreatorVision.aspectCropBox(SEARCH_W, sH, refAr, cand.cxNorm, cand.cyNorm, cand.zoom)
+                    var bestWinIdx = 0
+                    var bestRough = -2f
+                    ogWin.forEachIndexed { j, fr ->
+                        val c = RecreatorVision.crop(fr, coarseBox)
+                        val o = if (cand.flipped) RecreatorVision.flipHorizontal(c) else c
+                        val d = RecreatorVision.dot(midDesc, RecreatorVision.makeDescriptor(o, size = 24))
+                        if (d > bestRough) { bestRough = d; bestWinIdx = j }
+                    }
+                    val loc = RecreatorVision.matchTemplateMultiZoom(
+                        refFrame = midRef,
+                        mask = midMask,
+                        ogFrame = ogWin[bestWinIdx],
+                        scales = zoomScales,
+                    )
+                    val refinedCand = if (loc.score >= cand.score - 0.02f) {
+                        cand.copy(
+                            cxNorm = loc.cxNorm,
+                            cyNorm = loc.cyNorm,
+                            zoom = loc.zoom,
+                            flipped = loc.flipped,
+                            score = max(cand.score, loc.score),
+                        )
+                    } else {
+                        cand
+                    }
+                    val align = RecreatorVision.alignShotTiming(
+                        refFrames = croppedShotFrames,
+                        refTimes = refTimesArr,
+                        ogFrames = ogWin,
+                        ogTimes = ogTimesArr,
+                        mask = shotMask,
+                        flipped = refinedCand.flipped,
+                        cxNorm = refinedCand.cxNorm,
+                        cyNorm = refinedCand.cyNorm,
+                        zoom = refinedCand.zoom,
+                    )
+                    // Keep strong color+gray template weight so wrong-color scenes cannot hijack Candidate #1
+                    val combinedScore = 0.55f * refinedCand.score + 0.45f * align.confidence +
+                        if (!align.reverse) 0.02f else 0f
+                    if (bestRefined == null || combinedScore > bestRefined.combinedScore) {
+                        val cropBox = RecreatorVision.aspectCropBox(SEARCH_W, sH, refAr, refinedCand.cxNorm, refinedCand.cyNorm, refinedCand.zoom)
+                        val sIdx0 = ogTimesArr.indexOfFirst { it >= align.ogStartSec - 0.05 }.coerceAtLeast(0)
+                        val sIdx1 = ogTimesArr.indexOfLast { it <= align.ogEndSec + 0.05 }.coerceAtLeast(sIdx0)
+                        val span = ogWin.subList(sIdx0, (sIdx1 + 1).coerceAtMost(ogWin.size))
+                            .map { fr ->
+                                val c = RecreatorVision.crop(fr, cropBox)
+                                if (refinedCand.flipped) RecreatorVision.flipHorizontal(c) else c
+                            }
+                        val aligned = if (align.reverse) span.reversed() else span
+                        bestRefined = RefinedMatch(refinedCand, align, combinedScore, aligned, cropBox)
+                    }
                 }
             }
 
-            val finalShot = if (bestRefined != null) {
+            val finalShot = if (bestRefined != null && bestRefined.align.confidence >= 0.45f) {
                 val rc = bestRefined.cand
                 val al = bestRefined.align
                 val effects = RecreatorVision.detectShotEffects(
@@ -439,15 +457,32 @@ object RecreatorEngine {
                     freezeSegments = al.freezeSegments,
                     crop = CropSpec(rc.cxNorm, rc.cyNorm, rc.zoom.coerceIn(1.0, 2.2)),
                     activeBox = shotBox,
-                    confidence = al.confidence.toDouble().coerceIn(0.0, 1.0),
+                    confidence = (0.55 * rc.score + 0.45 * al.confidence).coerceIn(0.0, 1.0),
                     matchMethod = matchMethod,
                     effects = effects,
                 )
             } else {
+                // Direct color+gray match (v1.8.1 behavior) when autoTiming is off or alignment confidence is weak
                 val fallback = topCands.firstOrNull() ?: RecreatorVision.CandidateMatch(sources.first().id, 0.0, 0.5, 0.5, 1.0, false, 0f)
                 val srcMeta = sources.first { it.id == fallback.sourceId }
                 val ogStart = (fallback.ogCenterSec - shotDur / 2.0).coerceIn(0.0, (srcMeta.durationSec - 0.1).coerceAtLeast(0.0))
                 val ogEnd = (ogStart + shotDur).coerceAtMost(srcMeta.durationSec)
+                val srcAb = srcMeta.activeBox ?: ActiveBox.full(srcMeta.width, srcMeta.height)
+                val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
+                val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
+                val ogDirect = FfmpegRunner.decodeRgbFrames(
+                    context, req.jobId, srcMeta.path, SEARCH_W, sH,
+                    fps = effFps.coerceIn(2.0, 6.0), startSec = ogStart, durationSec = (ogEnd - ogStart).coerceAtLeast(0.2),
+                    cropFilter = sCrop, maxFrames = 60,
+                )
+                val cropBox = RecreatorVision.aspectCropBox(SEARCH_W, sH, refAr, fallback.cxNorm, fallback.cyNorm, fallback.zoom)
+                val ogAligned = ogDirect.map { fr ->
+                    val c = RecreatorVision.crop(fr, cropBox)
+                    if (fallback.flipped) RecreatorVision.flipHorizontal(c) else c
+                }
+                val effects = if (ogAligned.isNotEmpty()) {
+                    RecreatorVision.detectShotEffects(croppedShotFrames, ogAligned, shotMask, refFps = effFps)
+                } else ShotEffects()
                 ShotPlan(
                     id = i,
                     refStartSec = range.startSec,
@@ -455,11 +490,14 @@ object RecreatorEngine {
                     sourceId = fallback.sourceId,
                     ogStartSec = ogStart,
                     ogEndSec = ogEnd,
+                    speed = 1.0,
+                    reverse = false,
                     flip = fallback.flipped,
                     crop = CropSpec(fallback.cxNorm, fallback.cyNorm, fallback.zoom.coerceIn(1.0, 2.2)),
                     activeBox = shotBox,
                     confidence = fallback.score.toDouble().coerceIn(0.0, 1.0),
-                    matchMethod = "coarse_fallback",
+                    matchMethod = if (!req.autoTiming) "direct_color_ncc" else "direct_fallback",
+                    effects = effects,
                 )
             }
             shots += finalShot
@@ -467,7 +505,7 @@ object RecreatorEngine {
                 52f + 22f * (i + 1) / max(1, shotRanges.size),
                 "Matched shot ${i + 1}/${shotRanges.size}",
                 "      Shot ${i + 1}/${shotRanges.size}: ${finalShot.sourceId} ${"%.2f".format(finalShot.ogStartSec)}-${"%.2f".format(finalShot.ogEndSec)}s " +
-                    "spd=${finalShot.speed}x flip=${finalShot.flip} rev=${finalShot.reverse} frz=${finalShot.freezeSegments.size} conf=${"%.2f".format(finalShot.confidence)}",
+                    "spd=${finalShot.speed}x flip=${finalShot.flip} rev=${finalShot.reverse} frz=${finalShot.freezeSegments.size} conf=${"%.2f".format(finalShot.confidence)} [${finalShot.matchMethod}]",
             )
         }
 
