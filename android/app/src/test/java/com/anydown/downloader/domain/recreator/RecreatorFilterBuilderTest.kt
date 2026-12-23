@@ -97,4 +97,32 @@ class RecreatorFilterBuilderTest {
         assertTrue(args.contains("-c:a"))
         assertEquals("copy", args[args.indexOf("-c:a") + 1])
     }
+
+    @Test
+    fun `buildFreezePlan splits shot into moving freeze moving sub-clips`() {
+        val shot = RecreatorModels.ShotPlan(
+            id = 4,
+            refStartSec = 8.0,
+            refEndSec = 10.2,
+            sourceId = "og_0",
+            ogStartSec = 4.5,
+            ogEndSec = 5.9,
+            speed = 1.0,
+            freezeSegments = listOf(RecreatorModels.FreezeSegment(refOffsetSec = 0.6, ogSec = 5.1, durationSec = 0.8)),
+        )
+        val parts = RecreatorFilterBuilder.buildFreezePlan(shot, ogTotalDurSec = 20.0)
+        assertEquals(3, parts.size)
+        assertEquals(false, parts[0].isFreeze)
+        assertEquals(true, parts[1].isFreeze)
+        assertEquals(false, parts[2].isFreeze)
+        assertEquals(0.8, parts[1].targetDurSec, 0.01)
+
+        val src = RecreatorModels.SourceMeta("og_0", "og.mp4", "/tmp/og.mp4", 1280, 720, 30.0, 20.0, false)
+        val cfg = RecreatorModels.RenderConfig(size = 720, fps = 30.0)
+        val subArgs = RecreatorFilterBuilder.buildFreezeSubClipArgs(src, shot, cfg, parts[1], "/tmp/sub.mp4")
+        assertTrue(subArgs.any { it.contains("tpad=stop_mode=clone") })
+        val catArgs = RecreatorFilterBuilder.buildFreezeConcatArgs("/tmp/list.txt", shot, cfg, "/tmp/seg.mp4")
+        assertTrue(catArgs.contains("concat"))
+        assertTrue(catArgs.contains("-t"))
+    }
 }

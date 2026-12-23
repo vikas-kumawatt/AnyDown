@@ -24,7 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -372,6 +375,18 @@ private fun ShotEditorCard(
     enabled: Boolean,
     onUpdate: ((ShotPlan) -> ShotPlan) -> Unit,
 ) {
+    var expanded by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    val detectedTags = buildList {
+        if (kotlin.math.abs(shot.speed - 1.0) > 0.04) add("${shot.speed}x")
+        if (shot.reverse) add("REV")
+        if (shot.freezeSegments.isNotEmpty()) add("FREEZE×${shot.freezeSegments.size}")
+        if (shot.flip) add("FLIP")
+        if (shot.effects.grayscale) add("B&W")
+        if (shot.effects.sepia) add("SEPIA")
+        if (shot.effects.fadeIn.type != "none") add("IN:${shot.effects.fadeIn.type}")
+        if (shot.effects.fadeOut.type != "none") add("OUT:${shot.effects.fadeOut.type}")
+    }
+
     Column(
         Modifier
             .fillMaxWidth()
@@ -380,58 +395,159 @@ private fun ShotEditorCard(
             .border(1.dp, Palette.border, RoundedCornerShape(CardRadius))
             .padding(12.dp),
     ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "Shot ${shot.id} · ${"%.1f".format(shot.ogStartSec)}–${"%.1f".format(shot.ogEndSec)}s",
-                style = Type.bodyBright.copy(fontSize = 14.sp),
-                modifier = Modifier.weight(1f),
-            )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Shot ${shot.id} · ${"%.1f".format(shot.ogStartSec)}–${"%.1f".format(shot.ogEndSec)}s",
+                    style = Type.bodyBright.copy(fontSize = 14.sp),
+                )
+                if (detectedTags.isNotEmpty()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        detectedTags.joinToString(" · "),
+                        style = Type.small.copy(color = Palette.success, fontSize = 12.sp),
+                    )
+                }
+            }
             StatusChip(
                 label = "conf ${"%.2f".format(shot.confidence)}",
                 tone = if (shot.confidence >= 0.6) NoticeTone.SUCCESS else NoticeTone.WARNING,
             )
-        }
-        Spacer(Modifier.height(6.dp))
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            GhostButton(
-                label = "OG −0.5s",
-                onClick = {
-                    if (enabled) onUpdate { s ->
-                        val ns = (s.ogStartSec - 0.5).coerceAtLeast(0.0)
-                        s.copy(ogStartSec = ns, ogEndSec = (ns + s.refDurationSec).coerceAtLeast(ns + 0.1))
-                    }
-                },
-            )
-            GhostButton(
-                label = "OG +0.5s",
-                onClick = {
-                    if (enabled) onUpdate { s ->
-                        val ns = s.ogStartSec + 0.5
-                        s.copy(ogStartSec = ns, ogEndSec = ns + s.refDurationSec)
-                    }
-                },
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (expanded) "Hide" else "Edit",
+                style = Type.label.copy(color = Palette.textSecondary),
             )
         }
-        ToggleRow(
-            title = "Horizontal flip",
-            checked = shot.flip,
-            enabled = enabled,
-            onCheckedChange = { v -> onUpdate { it.copy(flip = v) } },
-        )
-        ToggleRow(
-            title = "Reverse playback",
-            checked = shot.reverse,
-            enabled = enabled,
-            onCheckedChange = { v -> onUpdate { it.copy(reverse = v) } },
-        )
-        ToggleRow(
-            title = "Grayscale (B&W)",
-            checked = shot.effects.grayscale,
-            enabled = enabled,
-            onCheckedChange = { v -> onUpdate { it.copy(effects = it.effects.copy(grayscale = v)) } },
-        )
+
+        if (expanded) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                GhostButton(
+                    label = "OG −0.5s",
+                    onClick = {
+                        if (enabled) onUpdate { s ->
+                            val ns = (s.ogStartSec - 0.5).coerceAtLeast(0.0)
+                            s.copy(ogStartSec = ns, ogEndSec = (ns + s.refDurationSec * s.speed).coerceAtLeast(ns + 0.1))
+                        }
+                    },
+                )
+                GhostButton(
+                    label = "OG +0.5s",
+                    onClick = {
+                        if (enabled) onUpdate { s ->
+                            val ns = s.ogStartSec + 0.5
+                            s.copy(ogStartSec = ns, ogEndSec = ns + s.refDurationSec * s.speed)
+                        }
+                    },
+                )
+                if (shot.freezeSegments.isNotEmpty()) {
+                    GhostButton(
+                        label = "Clear freeze",
+                        color = Palette.warning,
+                        onClick = {
+                            if (enabled) onUpdate { it.copy(freezeSegments = emptyList()) }
+                        },
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            Text("SPEED", style = Type.label)
+            Spacer(Modifier.height(6.dp))
+            ChipRow(
+                items = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0),
+                selected = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0).minByOrNull { kotlin.math.abs(it - shot.speed) } ?: 1.0,
+                label = { "${it}x" },
+                onSelect = { spd -> if (enabled) onUpdate { it.copy(speed = spd) } },
+            )
+
+            Spacer(Modifier.height(10.dp))
+            Text("ZOOM", style = Type.label)
+            Spacer(Modifier.height(6.dp))
+            ChipRow(
+                items = listOf(1.0, 1.2, 1.4, 1.7, 2.0),
+                selected = listOf(1.0, 1.2, 1.4, 1.7, 2.0).minByOrNull { kotlin.math.abs(it - shot.crop.zoom) } ?: 1.0,
+                label = { "${it}x" },
+                onSelect = { z -> if (enabled) onUpdate { it.copy(crop = it.crop.copy(zoom = z)) } },
+            )
+
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val nextFade = { cur: String ->
+                    when (cur) {
+                        "none" -> "white"
+                        "white" -> "black"
+                        else -> "none"
+                    }
+                }
+                GhostButton(
+                    label = "Fade in: ${shot.effects.fadeIn.type}",
+                    onClick = {
+                        if (enabled) onUpdate { s ->
+                            val t = nextFade(s.effects.fadeIn.type)
+                            s.copy(
+                                effects = s.effects.copy(
+                                    fadeIn = s.effects.fadeIn.copy(
+                                        type = t,
+                                        durationSec = if (t == "none") 0.0 else 0.25,
+                                    )
+                                )
+                            )
+                        }
+                    },
+                )
+                GhostButton(
+                    label = "Fade out: ${shot.effects.fadeOut.type}",
+                    onClick = {
+                        if (enabled) onUpdate { s ->
+                            val t = nextFade(s.effects.fadeOut.type)
+                            s.copy(
+                                effects = s.effects.copy(
+                                    fadeOut = s.effects.fadeOut.copy(
+                                        type = t,
+                                        durationSec = if (t == "none") 0.0 else 0.30,
+                                    )
+                                )
+                            )
+                        }
+                    },
+                )
+            }
+
+            Spacer(Modifier.height(6.dp))
+            ToggleRow(
+                title = "Horizontal flip",
+                checked = shot.flip,
+                enabled = enabled,
+                onCheckedChange = { v -> onUpdate { it.copy(flip = v) } },
+            )
+            ToggleRow(
+                title = "Reverse playback",
+                checked = shot.reverse,
+                enabled = enabled,
+                onCheckedChange = { v -> onUpdate { it.copy(reverse = v) } },
+            )
+            ToggleRow(
+                title = "Grayscale (B&W)",
+                checked = shot.effects.grayscale,
+                enabled = enabled,
+                onCheckedChange = { v -> onUpdate { it.copy(effects = it.effects.copy(grayscale = v)) } },
+            )
+            ToggleRow(
+                title = "Sepia",
+                checked = shot.effects.sepia,
+                enabled = enabled,
+                onCheckedChange = { v -> onUpdate { it.copy(effects = it.effects.copy(sepia = v)) } },
+            )
+        }
     }
 }
