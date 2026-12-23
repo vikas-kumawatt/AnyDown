@@ -69,6 +69,10 @@ object RecreatorModels {
         val videoCodec: String = "",
     )
 
+    val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "bmp", "heic", "heif", "avif")
+
+    fun isImageExtension(ext: String): Boolean = ext.lowercase().trimStart('.') in IMAGE_EXTENSIONS
+
     data class SourceMeta(
         val id: String,
         val displayName: String,
@@ -79,6 +83,7 @@ object RecreatorModels {
         val durationSec: Double,
         val hasAudio: Boolean,
         val activeBox: ActiveBox? = null,
+        val isImage: Boolean = false,
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("id", id)
@@ -89,6 +94,7 @@ object RecreatorModels {
             .put("fps", fps)
             .put("duration", durationSec)
             .put("has_audio", hasAudio)
+            .put("is_image", isImage)
             .apply { if (activeBox != null) put("active_box", activeBox.toJson()) }
     }
 

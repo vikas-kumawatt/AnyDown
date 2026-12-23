@@ -125,4 +125,52 @@ class RecreatorFilterBuilderTest {
         assertTrue(catArgs.contains("concat"))
         assertTrue(catArgs.contains("-t"))
     }
+
+    @Test
+    fun `buildShotArgs loops still image cleanly without seeking or audio`() {
+        val imgSrc = RecreatorModels.SourceMeta(
+            id = "og_0",
+            displayName = "still.jpg",
+            path = "/tmp/og_0.jpg",
+            width = 1080,
+            height = 1080,
+            fps = 30.0,
+            durationSec = 0.0,
+            hasAudio = true, // even if mistakenly true, images must never map audio
+            isImage = true,
+        )
+        assertTrue(imgSrc.toJson().optBoolean("is_image"))
+
+        val shot = RecreatorModels.ShotPlan(
+            id = 0,
+            refStartSec = 0.0,
+            refEndSec = 2.7,
+            sourceId = "og_0",
+            ogStartSec = 0.0,
+            ogEndSec = 2.7,
+            speed = 1.5,
+            reverse = true,
+        )
+        val cfg = RecreatorModels.RenderConfig(
+            size = 1080,
+            fps = 30.0,
+            cropMode = CropMode.AUTO,
+            audioMode = AudioMode.OG,
+        )
+        val args = RecreatorFilterBuilder.buildShotArgs(imgSrc, shot, cfg, "/tmp/seg_000.mp4")
+        assertTrue("Expected -loop 1 for image source: $args", args.contains("-loop") && args[args.indexOf("-loop") + 1] == "1")
+        assertTrue("Expected no -ss for image source: $args", !args.contains("-ss"))
+        assertTrue("Expected -an for image source: $args", args.contains("-an"))
+        val vf = args[args.indexOf("-vf") + 1]
+        assertTrue("Expected no reverse in image vf: $vf", !vf.contains("reverse"))
+        assertTrue("Expected no tpad in image vf: $vf", !vf.contains("tpad"))
+        assertTrue("Expected trim=duration in image vf: $vf", vf.contains("trim=duration=2.7000"))
+
+        val blurArgs = RecreatorFilterBuilder.buildShotArgs(
+            imgSrc, shot, cfg.copy(cropMode = CropMode.BLUR_PAD), "/tmp/seg_000_b.mp4",
+        )
+        val fc = blurArgs[blurArgs.indexOf("-filter_complex") + 1]
+        assertTrue("Expected clean [0:v]split=2 prefix: $fc", fc.startsWith("[0:v]split=2[bg0][fg0];"))
+        assertTrue("Expected -an in blur_pad image args: $blurArgs", blurArgs.contains("-an"))
+    }
 }

@@ -75,7 +75,7 @@ class RecreatorService : Service() {
 
         fun startRerender(context: Context): String {
             val jobId = "rerender-${System.currentTimeMillis()}"
-            RecreatorBus.reset(jobId, "Re-rendering…")
+            RecreatorBus.resetForRerender(jobId, "Re-rendering…")
             val intent = Intent(context, RecreatorService::class.java).apply {
                 action = ACTION_RERENDER
                 putExtra(EXTRA_JOB_ID, jobId)
@@ -125,10 +125,16 @@ class RecreatorService : Service() {
             }
 
             ACTION_RUN -> {
-                val jobId = intent.getStringExtra(EXTRA_JOB_ID) ?: return START_NOT_STICKY
-                val refStr = intent.getStringExtra(EXTRA_REF_URI) ?: return START_NOT_STICKY
+                startForeground(FOREGROUND_ID, buildNotification("Recreating 1:1 video…", 0))
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                val refStr = intent.getStringExtra(EXTRA_REF_URI)
                 val ogStrs = intent.getStringArrayListExtra(EXTRA_OG_URIS).orEmpty()
-                if (ogStrs.isEmpty()) return START_NOT_STICKY
+                if (jobId == null || refStr == null || ogStrs.isEmpty()) {
+                    RecreatorBus.fail("Missing reference or OG source(s).")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 val preset = runCatching {
                     QualityPreset.valueOf(intent.getStringExtra(EXTRA_PRESET) ?: "")
                 }.getOrDefault(QualityPreset.PHONE_FAST)
@@ -141,7 +147,6 @@ class RecreatorService : Service() {
                 val autoTiming = intent.getBooleanExtra(EXTRA_AUTO_TIMING, true)
 
                 activeJobId = jobId
-                startForeground(FOREGROUND_ID, buildNotification("Recreating 1:1 video…", 0))
                 currentJob?.cancel()
                 currentJob = scope.launch {
                     try {
@@ -183,14 +188,16 @@ class RecreatorService : Service() {
             }
 
             ACTION_RERENDER -> {
-                val jobId = intent.getStringExtra(EXTRA_JOB_ID) ?: return START_NOT_STICKY
-                val plan = RecreatorBus.state.value.plan ?: run {
+                startForeground(FOREGROUND_ID, buildNotification("Re-rendering 1:1 video…", 0))
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                val plan = RecreatorBus.state.value.plan
+                if (jobId == null || plan == null) {
                     RecreatorBus.fail("No edit plan loaded to re-render.")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
                 activeJobId = jobId
-                startForeground(FOREGROUND_ID, buildNotification("Re-rendering 1:1 video…", 0))
                 currentJob?.cancel()
                 currentJob = scope.launch {
                     try {

@@ -392,12 +392,19 @@ object RecreatorVision {
         val ogH = ogFrame.height
         val ar = refFrame.width.toDouble() / max(1, refFrame.height)
         val ogFlipped = flipHorizontal(ogFrame)
+        // Fit the largest ref-aspect template inside (ogW, ogH) so zoom = 1.0 is NEVER skipped
+        // when the reference shot is wider than the OG (e.g. 16:9 / 4:3 ref inside 1:1 / 9:16 OG).
+        val baseH = min(ogH.toDouble(), ogW.toDouble() / max(1e-6, ar))
+        val baseW = baseH * ar
+        val zoomPenalty = 0.045f
 
         var best = TemplateMatch(-1f, 0.5, 0.5, 1.0, false)
+        var bestAdj = -2f
         for (sc in scales) {
-            val th = (ogH * sc).roundToInt().coerceAtLeast(12)
-            val tw = (th * ar).roundToInt().coerceAtLeast(10)
-            if (tw > ogW || th > ogH) continue
+            val z = (1.0 / sc.coerceIn(0.25, 1.0)).coerceAtLeast(1.0)
+            val tw = (baseW / z).roundToInt().coerceIn(10, ogW)
+            val th = (baseH / z).roundToInt().coerceIn(12, ogH)
+            if (tw < 10 || th < 12) continue
 
             val tpl = resize(refFrame, tw, th)
             val tplMask = resizeMask(mask, refFrame.width, refFrame.height, tw, th)
@@ -507,12 +514,14 @@ object RecreatorVision {
                             val denomG = sqrt(sNormSqG * tNormSqG).coerceAtLeast(1e-4f)
                             val ncc = (0.55f * (dotC / denomC) + 0.45f * (dotG / denomG))
                                 .coerceIn(-1f, 1f)
-                            val needsMargin = best.score > 0f && (1.0 / sc) > best.zoom + 0.08
-                            if (ncc > best.score + if (needsMargin) 0.015f else 0f) {
+                            // Penalize unnecessary zoom unless score genuinely beats full-frame framing
+                            val adj = ncc - zoomPenalty * (z - 1.0).toFloat()
+                            if (adj > bestAdj) {
+                                bestAdj = adj
                                 val rawCx = (ox + tw / 2.0) / ogW
                                 val cy = (oy + th / 2.0) / ogH
                                 val cx = if (isFlip) 1.0 - rawCx else rawCx
-                                best = TemplateMatch(ncc, cx, cy, 1.0 / sc, isFlip)
+                                best = TemplateMatch(ncc, cx, cy, z, isFlip)
                             }
                         }
                         ox += stepX

@@ -245,4 +245,21 @@ class RecreatorVisionTest {
         )
         assertEquals("Expected 1.0x preserved within noise margin", 1.0, model.speed, 0.01)
     }
+
+    @Test
+    fun `matchTemplateMultiZoom keeps zoom 1_0 when landscape ref is wider than square OG`() {
+        val og = makePatternFrame(144, 144, seed = 21)
+        // Crop a wider 1.23:1 slice centered vertically at y=60 (like Shot 1 in AnyDown v1.9.1 bug report)
+        val wideRef = RecreatorVision.crop(og, ActiveBox(0, 12, 144, 117))
+        val res = RecreatorVision.matchTemplateMultiZoom(
+            refFrame = wideRef,
+            mask = BooleanArray(wideRef.width * wideRef.height),
+            ogFrame = og,
+            scales = doubleArrayOf(1.0, 0.83, 0.69, 0.57, 0.48),
+        )
+        assertEquals("Expected full-width zoom=1.0, got $res", 1.0, res.zoom, 0.02)
+        assertTrue("Expected centered cxNorm ~0.5, got $res", res.cxNorm in 0.45..0.55)
+        assertTrue("Expected cyNorm near 0.49, got $res", res.cyNorm in 0.42..0.56)
+        assertTrue("Expected strong NCC > 0.85, got $res", res.score > 0.85f)
+    }
 }

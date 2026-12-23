@@ -40,6 +40,19 @@ object RecreatorBus {
         )
     }
 
+    fun resetForRerender(jobId: String, initialStage: String = "Re-rendering…") {
+        _state.update { cur ->
+            cur.copy(
+                status = Status.RUNNING,
+                activeJobId = jobId,
+                percent = 1f,
+                stage = initialStage,
+                error = null,
+                logs = listOf("Started local 1:1 re-render job ($jobId)…"),
+            )
+        }
+    }
+
     fun progress(percent: Float, stage: String, log: String) {
         _state.update { cur ->
             val nextLogs = (cur.logs + log).takeLast(120)

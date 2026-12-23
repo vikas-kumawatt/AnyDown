@@ -151,27 +151,34 @@ object RecreatorFilterBuilder {
         val trimStart = ogStart - preSeek
         val trimEnd = trimStart + rawDur
 
-        val vFilters = mutableListOf("trim=start=${f(trimStart)}:end=${f(trimEnd)}", "setpts=PTS-STARTPTS")
-        if (shot.reverse) vFilters += "reverse"
-        if (abs(speed - 1.0) > 0.02) vFilters += "setpts=PTS/${f(speed, 5)}"
-        if (shot.flip) vFilters += "hflip"
+        val isImage = src.isImage
+        val vFilters = if (isImage) {
+            if (shot.flip) mutableListOf("hflip") else mutableListOf()
+        } else {
+            val list = mutableListOf("trim=start=${f(trimStart)}:end=${f(trimEnd)}", "setpts=PTS-STARTPTS")
+            if (shot.reverse) list += "reverse"
+            if (abs(speed - 1.0) > 0.02) list += "setpts=PTS/${f(speed, 5)}"
+            if (shot.flip) list += "hflip"
+            list
+        }
 
         val effFilters = buildEffectFilters(shot.effects, shotDur)
-        val tailFilters = effFilters + listOf(
-            "fps=${f(fps)}",
-            "tpad=stop_mode=clone:stop_duration=${f(shotDur + 1.0)}",
-            "trim=duration=${f(shotDur)}",
-            "setpts=PTS-STARTPTS",
-            "format=yuv420p",
-            "setsar=1",
-        )
+        val tailFilters = effFilters + buildList {
+            add("fps=${f(fps)}")
+            if (!isImage) add("tpad=stop_mode=clone:stop_duration=${f(shotDur + 1.0)}")
+            add("trim=duration=${f(shotDur)}")
+            add("setpts=PTS-STARTPTS")
+            add("format=yuv420p")
+            add("setsar=1")
+        }
 
-        val keepOgAudio = cfg.audioMode == AudioMode.OG && src.hasAudio
-        val args = mutableListOf(
-            "-y", "-hide_banner", "-loglevel", "error",
-            "-ss", f(preSeek),
-            "-i", src.path,
-        )
+        val keepOgAudio = !isImage && cfg.audioMode == AudioMode.OG && src.hasAudio
+        val args = mutableListOf("-y", "-hide_banner", "-loglevel", "error")
+        if (isImage) {
+            args += listOf("-loop", "1", "-t", f(shotDur + 0.5), "-i", src.path)
+        } else {
+            args += listOf("-ss", f(preSeek), "-i", src.path)
+        }
 
         if (cfg.cropMode == CropMode.BLUR_PAD) {
             val ab = src.activeBox ?: ActiveBox.full(src.width, src.height)
@@ -180,9 +187,10 @@ object RecreatorFilterBuilder {
             val aw = even(ab.w)
             val ah = even(ab.h)
             val hasBars = (aw < src.width - 4) || (ah < src.height - 4)
-            val barCrop = if (hasBars) ",crop=$aw:$ah:$ax:$ay" else ""
-            val base = vFilters.joinToString(",") + barCrop
-            val fgBg = "[0:v]$base,split=2[bg0][fg0];" +
+            val barCrop = if (hasBars) "crop=$aw:$ah:$ax:$ay" else ""
+            val prefixParts = vFilters + listOfNotNull(barCrop.takeIf { it.isNotEmpty() })
+            val basePrefix = if (prefixParts.isNotEmpty()) prefixParts.joinToString(",") + "," else ""
+            val fgBg = "[0:v]${basePrefix}split=2[bg0][fg0];" +
                 "[bg0]scale=$size:$size:force_original_aspect_ratio=increase:flags=lanczos," +
                 "crop=$size:$size,boxblur=24:4[bg];" +
                 "[fg0]scale=$size:$size:force_original_aspect_ratio=decrease:flags=lanczos[fg];" +
