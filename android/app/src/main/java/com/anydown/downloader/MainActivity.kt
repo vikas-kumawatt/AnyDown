@@ -13,29 +13,54 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import com.anydown.downloader.data.GoogleDriveClient
 import com.anydown.downloader.domain.GoogleDrive
 import com.anydown.downloader.service.DownloadBus
 import com.anydown.downloader.service.DownloadService
+import com.anydown.downloader.service.RecreatorBus
 import com.anydown.downloader.ui.AcknowledgementScreen
 import com.anydown.downloader.ui.AnyDownTheme
 import com.anydown.downloader.ui.DownloaderViewModel
 import com.anydown.downloader.ui.HomeScreen
+import com.anydown.downloader.ui.Palette
+import com.anydown.downloader.ui.RecreatorScreen
+import com.anydown.downloader.ui.RecreatorViewModel
+import com.anydown.downloader.ui.Type
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: DownloaderViewModel by viewModels()
+    private val recreatorViewModel: RecreatorViewModel by viewModels()
 
     private val requestNotifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -86,6 +111,9 @@ class MainActivity : ComponentActivity() {
             AnyDownTheme {
                 val state by viewModel.state.collectAsState()
                 val jobs by DownloadBus.jobs.collectAsState()
+                val recState by recreatorViewModel.state.collectAsState()
+                val recJob by RecreatorBus.state.collectAsState()
+                var activeTab by rememberSaveable { mutableStateOf("download") }
 
                 Surface(
                     modifier = Modifier
@@ -96,29 +124,85 @@ class MainActivity : ComponentActivity() {
                     if (!state.acknowledged) {
                         AcknowledgementScreen(onAccept = viewModel::acknowledge)
                     } else {
-                        HomeScreen(
-                            state = state,
-                            jobs = jobs,
-                            onUrlChange = viewModel::onUrlChange,
-                            onFetch = viewModel::resolve,
-                            onDownload = viewModel::download,
-                            onUpdateEngine = viewModel::updateEngine,
-                            onDismissMessages = viewModel::dismissMessages,
-                            onCancelJob = { jobId ->
-                                DownloadService.cancel(this@MainActivity, jobId)
-                            },
-                            onUploadJobToDrive = viewModel::uploadJobToDrive,
-                            onClearFinished = viewModel::clearFinishedJobs,
-                            onToggleAdvanced = viewModel::toggleAdvanced,
-                            onProxyChange = viewModel::onProxyChange,
-                            onFindProxy = viewModel::findProxy,
-                            onToggleDrivePanel = viewModel::toggleDrivePanel,
-                            onConnectDrive = ::startDriveConnect,
-                            onDisconnectDrive = viewModel::onDriveDisconnect,
-                            onDriveEnabledChange = viewModel::onDriveEnabledChange,
-                            onDriveDeleteLocalChange = viewModel::onDriveDeleteLocalChange,
-                            onDriveFolderChange = viewModel::onDriveFolderChange,
-                        )
+                        Column(Modifier.fillMaxSize().background(Palette.base)) {
+                            Box(Modifier.weight(1f)) {
+                                if (activeTab == "download") {
+                                    HomeScreen(
+                                        state = state,
+                                        jobs = jobs,
+                                        onUrlChange = viewModel::onUrlChange,
+                                        onFetch = viewModel::resolve,
+                                        onDownload = viewModel::download,
+                                        onUpdateEngine = viewModel::updateEngine,
+                                        onDismissMessages = viewModel::dismissMessages,
+                                        onCancelJob = { jobId ->
+                                            DownloadService.cancel(this@MainActivity, jobId)
+                                        },
+                                        onUploadJobToDrive = viewModel::uploadJobToDrive,
+                                        onClearFinished = viewModel::clearFinishedJobs,
+                                        onToggleAdvanced = viewModel::toggleAdvanced,
+                                        onProxyChange = viewModel::onProxyChange,
+                                        onFindProxy = viewModel::findProxy,
+                                        onToggleDrivePanel = viewModel::toggleDrivePanel,
+                                        onConnectDrive = ::startDriveConnect,
+                                        onDisconnectDrive = viewModel::onDriveDisconnect,
+                                        onDriveEnabledChange = viewModel::onDriveEnabledChange,
+                                        onDriveDeleteLocalChange = viewModel::onDriveDeleteLocalChange,
+                                        onDriveFolderChange = viewModel::onDriveFolderChange,
+                                    )
+                                } else {
+                                    RecreatorScreen(
+                                        state = recState,
+                                        job = recJob,
+                                        engineReady = state.engineReady,
+                                        canMerge = state.canMerge,
+                                        onPickRef = recreatorViewModel::setRefVideo,
+                                        onClearRef = recreatorViewModel::clearRefVideo,
+                                        onAddOgs = recreatorViewModel::addOgVideos,
+                                        onRemoveOg = recreatorViewModel::removeOgVideo,
+                                        onPresetChange = recreatorViewModel::setPreset,
+                                        onCropModeChange = recreatorViewModel::setCropMode,
+                                        onAudioModeChange = recreatorViewModel::setAudioMode,
+                                        onStart = recreatorViewModel::startRecreate,
+                                        onCancel = recreatorViewModel::cancelRecreate,
+                                        onUpdateShot = recreatorViewModel::updateShot,
+                                        onRerender = recreatorViewModel::rerenderEditedPlan,
+                                    )
+                                }
+                            }
+
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .background(Palette.surface)
+                                    .border(width = 1.dp, color = Palette.border)
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                listOf("download" to "Download", "recreate" to "Recreate 1:1").forEach { (id, label) ->
+                                    val selected = activeTab == id
+                                    Box(
+                                        Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (selected) Palette.accent else Palette.surfaceRaised)
+                                            .clickable { activeTab = id }
+                                            .padding(vertical = 11.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            label,
+                                            style = Type.label.copy(
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 0.6.sp,
+                                                color = if (selected) Palette.onAccent else Palette.textSecondary,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
