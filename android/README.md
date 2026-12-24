@@ -68,7 +68,7 @@ generate one, or:
 
 ```bash
 cd android
-gradle wrapper --gradle-version 8.9   # once
+gradle wrapper --gradle-version 8.14.3   # once
 ./gradlew :app:testDebugUnitTest
 ./gradlew :app:assembleDebug
 ```
@@ -81,17 +81,34 @@ gradle wrapper --gradle-version 8.9   # once
 
 - **Paste a link**, tap Fetch, tap a quality.
 - Or **Share → AnyDown** from YouTube/TikTok/etc. The app pulls the URL out of
-  the shared text and starts resolving immediately.
+  the shared text and reads it straight away. Choose a **default quality** under
+  **DOWNLOAD SETTINGS** and shared links download without another tap.
+- **Playlists**, posts with several videos, and several links pasted together
+  open as a list to pick from (the first 200 of a playlist, 50 pasted links).
+- **MP3** is converted on the phone and gets the title and cover art. **Audio only** is
+  the original audio, untouched.
+- **Subtitles** are off by default. Once on, they're put inside the video when
+  the site has them, including automatic ones. If they can't be fetched the
+  video is saved without them and the app says so.
 - Files go to `Downloads/AnyDown/`, and are handed to the media scanner so they
   show up in your gallery and the Files app.
 - Finished downloads and recreated videos have **Open** and **Share**. Failed or
-  stopped downloads have **Retry**.
+  stopped downloads have **Retry**, which carries on from what was already
+  fetched. Those pieces wait in `Downloads/AnyDown/Unfinished/` and are deleted
+  when the download finishes or its entry is cleared.
+- The list survives closing the app. **Clear list** never deletes your files.
 - On Android 10 and older the app asks for storage permission the first time it
   saves something. Newer versions don't need it.
 - **Update** in the top right updates the bundled yt-dlp in place. This is how
   you fix a platform that stopped working — no new APK needed. It's the one real
   advantage this build has over the hosted version, where fixing extractor rot
   means a redeploy.
+
+**Recreate** rebuilds a reference edit from your original footage. It finds the
+shots, shows each one next to the reference, and waits: fix the source, the start
+time or the crop, split, join or remove shots, then render. Later changes only
+re-render the shots they touch. Projects are kept in the app, with copies of
+their videos, until you delete them.
 
 Downloads run in a foreground service with a progress notification. That isn't
 decoration: Android freezes background processes, and without it any download
