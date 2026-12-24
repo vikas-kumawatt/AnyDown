@@ -829,12 +829,12 @@ private fun ShotEditorCard(
                 label = when {
                     shot.isMissing -> "Not found"
                     shot.matchMethod == "manual" -> "Manual"
-                    shot.confidence >= ShotPlan.GOOD_MATCH -> "Match"
+                    shot.isGoodMatch -> "Match"
                     else -> "Check"
                 },
                 tone = when {
                     shot.matchMethod == "manual" -> NoticeTone.NEUTRAL
-                    shot.confidence >= ShotPlan.GOOD_MATCH -> NoticeTone.SUCCESS
+                    shot.isGoodMatch -> NoticeTone.SUCCESS
                     else -> NoticeTone.WARNING
                 },
             )

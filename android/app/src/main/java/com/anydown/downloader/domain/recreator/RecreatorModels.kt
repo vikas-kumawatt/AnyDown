@@ -290,8 +290,14 @@ object RecreatorModels {
         /** Nothing in the originals looks like this shot; the source and time are a guess. */
         val isMissing: Boolean get() = matchMethod == NOT_FOUND
 
+        /** Worth no second look. A different crop never lines up exactly with the reference, however sure the match. */
+        val isGoodMatch: Boolean get() = confidence >= GOOD_MATCH && matchMethod != PART_FOUND
+
         companion object {
             const val NOT_FOUND = "not_found"
+
+            /** Found, but the original shows less of the scene than the reference does. */
+            const val PART_FOUND = "part_matched"
 
             /** From here up, a match can be taken as right without a second look. */
             const val GOOD_MATCH = 0.8

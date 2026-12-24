@@ -492,7 +492,7 @@ object RecreatorEngine {
             val barPaint = Paint().apply { color = Color.rgb(24, 24, 30) }
             canvas.drawRect(0f, yTop.toFloat(), (tile * 3).toFloat(), (yTop + headH).toFloat(), barPaint)
             val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = if (shot.confidence >= ShotPlan.GOOD_MATCH) Color.rgb(74, 222, 128) else Color.rgb(251, 191, 36)
+                color = if (shot.isGoodMatch) Color.rgb(74, 222, 128) else Color.rgb(251, 191, 36)
                 textSize = 13f
                 typeface = Typeface.MONOSPACE
             }

@@ -77,6 +77,9 @@ class ShotMatcher(
     /** Where the reference's picture sits in an original. Centre is before mirroring. */
     internal data class Placement(val cx: Double, val cy: Double, val zoom: Double, val flip: Boolean)
 
+    /** A piece of the reference's picture, from 0 to 1. */
+    internal class Part(val x: Double, val y: Double, val w: Double, val h: Double)
+
     private class Candidate(val source: Indexed, val atSec: Double, val refSec: Double, val place: Placement, val score: Float)
 
     private class Indexed(
@@ -204,12 +207,13 @@ class ShotMatcher(
             )
         }
         for (i in matches.indices) matches[i] = matches[i].first to matches[i].second?.onWhole(films)
+        matchParts(matches, near, films, autoTiming)
         lookCloser(matches, films, been, autoTiming)
 
         val shots = mutableListOf<ShotPlan>()
         for ((cut, rough) in matches) {
             val found = rough?.takeIf { it.isFound }?.let { lineUp(cut.shot, cut.durationSec, it) }
-            val joined = shots.lastOrNull()?.takeIf { found != null && !found.candidate.source.meta.isImage && continues(it, found) }
+            val joined = shots.lastOrNull()?.takeIf { found != null && !found.candidate.source.meta.isImage && continues(it, found, cut.placed(found)) }
             if (joined != null) {
                 shots[shots.lastIndex] = joined.copy(refEndSec = cut.endSec, ogEndSec = found!!.endSec)
             } else {
@@ -313,7 +317,11 @@ class ShotMatcher(
         suspend fun look(place: Place) {
             been += place
             log(70f, "Looking closer around ${clock(place.startSec + place.lengthSec / 2)}…", "      Looking from ${clock(place.startSec)}…")
-            read(place)?.let { retry(unsure(), listOf(it)) }
+            val stretch = listOf(read(place) ?: return)
+            retry(unsure(), stretch)
+            // Only next to what was found here, as it takes three times as long as looking for the whole picture.
+            fun isHere(i: Int) = matches.getOrNull(i)?.second?.let { it.isFound && it.candidate.source.meta === place.film.meta && place.has(it.startSec) } == true
+            matchParts(matches, stretch, films, autoTiming) { isHere(it - 1) || isHere(it + 1) }
         }
 
         repeat(MAX_LOOKS) {
@@ -333,6 +341,67 @@ class ShotMatcher(
         }
     }
 
+    /**
+     * Goes by only part of the picture for shots that weren't found as a whole.
+     *
+     * The reference and the original are often two different crops of the same
+     * wide shot, and then each shows some that the other doesn't.
+     */
+    private suspend fun matchParts(
+        matches: MutableList<Pair<Cut, Matched?>>, sources: List<Indexed>, films: List<Indexed>, autoTiming: Boolean, isLikely: (Int) -> Boolean = { true },
+    ) {
+        val left = matches.indices.filter { matches[it].second?.isFound != true }.toMutableList()
+        while (true) {
+            // Finding one can make those on either side of it likely.
+            val i = left.firstOrNull(isLikely) ?: return
+            left -= i
+            val cut = matches[i].first
+            log(69f, "Looking for part of shot ${i + 1}…", "      Looking for part of shot ${i + 1}…")
+            val (part, found) = matchPart(cut, sources, autoTiming) ?: continue
+            matches[i] = part to found.onWhole(films)
+            log(69f, "Looking for part of shot ${i + 1}…", "      Shot ${i + 1}, by part of it: ${describe(found)}")
+        }
+    }
+
+    private suspend fun matchPart(whole: Cut, sources: List<Indexed>, autoTiming: Boolean): Pair<Cut, Matched>? {
+        // In a fast move, being half a frame out looks like another place.
+        suspend fun find(cut: Cut): Matched? = tryAll(cut, sources, null, autoTiming)?.takeIf { it.confidence >= MAYBE_PART }
+            ?.let { settleExactly(cut.shot, lineUp(cut.shot, cut.durationSec, it)) }?.takeIf { it.confidence >= SURE_PART }
+        for (part in PARTS) {
+            val cut = whole.only(part)
+            val m = find(cut) ?: continue
+            // The original can cut to the scene a few frames later than the reference does.
+            val first = if (m.fit[0] >= NEARLY) 0 else m.fit.indexOfFirst { it >= SURE_PART }
+            if (first < 1 || cut.shot.times[first] !in MIN_HOLD..MAX_HOLD || fades(cut.shot, 0 until first)) return cut to m
+            return cut to (find(cut.from(cut.shot.picks[first]))?.heldFor(cut.shot.times[first]) ?: m)
+        }
+        return null
+    }
+
+    /** [m] with its crop settled again, on the very frames of the original it was lined up with. */
+    private suspend fun settleExactly(shot: RefShot, m: Matched): Matched {
+        val src = m.candidate.source
+        if (src.meta.isImage) return m
+        val at = shot.times.map(m.at)
+        val (planes, times) = window(src, (at.min() - 0.1).coerceAtLeast(0.0), at.max() + 0.1, src.meta.fps.coerceIn(10.0, 60.0), 300)
+        if (planes.size < 2) return m
+        val og = at.map { Sums(planes[nearest(times, it)]) }
+        val fitting = shot.times.indices.filter { m.fit[it] >= NEARLY }.ifEmpty { return m }
+        val used = List(min(6, fitting.size)) { fitting[it * fitting.size / min(6, fitting.size)] }
+        val place = settle(shot, used, used.map(og::get), m.place)
+        val fit = shot.times.indices.map { shot.fit(it, shot.grid.original(og[it], place, shot.gridMask)) }
+        val settled = Matched(m.candidate, place, m.startSec, m.endSec, m.speed, m.reverse, m.freezes, fit, m.motion, m.at)
+        return maxOf(m, settled, compareBy { it.confidence })
+    }
+
+    /** This, after its first frame has been shown for [sec]. */
+    private fun Matched.heldFor(sec: Double): Matched {
+        if (reverse || freezes.isNotEmpty()) return this
+        return Matched(
+            candidate, place, startSec, endSec, speed, reverse, listOf(FreezeSegment(0.0, startSec, sec)), fit, motion,
+        ) { at(max(0.0, it - sec)) }
+    }
+
     /** Lets go of the stretch of film this was found in, which is big. */
     private fun Matched.onWhole(films: List<Indexed>): Matched {
         val whole = films.firstOrNull { it.meta === candidate.source.meta } ?: return this
@@ -341,12 +410,12 @@ class ShotMatcher(
     }
 
     /** The same clip playing on, so really one shot. */
-    private fun continues(before: ShotPlan, m: Matched): Boolean =
+    private fun continues(before: ShotPlan, m: Matched, place: Placement): Boolean =
         !before.isMissing && before.sourceId == m.candidate.source.meta.id && before.speed == m.speed &&
-            !before.reverse && !m.reverse && before.flip == m.place.flip &&
+            !before.reverse && !m.reverse && before.flip == place.flip &&
             before.freezeSegments.isEmpty() && m.freezes.isEmpty() &&
-            abs(before.ogEndSec - m.startSec) < 0.02 && abs(before.crop.zoom / m.place.zoom - 1) < 0.04 &&
-            abs(before.crop.centerXNorm - m.place.cx) < 0.04 && abs(before.crop.centerYNorm - m.place.cy) < 0.04
+            abs(before.ogEndSec - m.startSec) < 0.02 && abs(before.crop.zoom / place.zoom - 1) < 0.04 &&
+            abs(before.crop.centerXNorm - place.cx) < 0.04 && abs(before.crop.centerYNorm - place.cy) < 0.04
 
     // ------------------------------------------------------------------
     // Originals
@@ -508,8 +577,41 @@ class ShotMatcher(
     // One shot
     // ------------------------------------------------------------------
 
-    private class Cut(val startSec: Double, val endSec: Double, val shot: RefShot) {
+    /** With a [part], [shot] is only that much of the picture. */
+    private class Cut(val startSec: Double, val endSec: Double, val shot: RefShot, val part: Part? = null) {
         val durationSec: Double get() = endSec - startSec
+
+        fun only(part: Part): Cut {
+            val w = shot.frames.first().width
+            val h = shot.frames.first().height
+            val b = ActiveBox((part.x * w).roundToInt(), (part.y * h).roundToInt(), (part.w * w).roundToInt(), (part.h * h).roundToInt())
+            val mask = BooleanArray(b.w * b.h) { shot.mask[(b.y + it / b.w) * w + b.x + it % b.w] }
+            return Cut(startSec, endSec, RefShot(shot.frames.map { RecreatorVision.crop(it, b) }, mask, shot.fps), part)
+        }
+
+        /** Without the frames before [frame]. */
+        fun from(frame: Int) =
+            Cut(startSec + frame / shot.fps, endSec, RefShot(shot.frames.drop(frame), shot.mask, shot.fps), part)
+
+        /** Where the whole picture goes when [m] is where [part] of it was found, as near as the original reaches. */
+        fun placed(m: Matched): Placement {
+            val part = part ?: return m.place
+            val w = m.candidate.source.box.w.toDouble()
+            val h = m.candidate.source.box.h.toDouble()
+            val ar = shot.frames.first().width.toDouble() / shot.frames.first().height
+            val partH = min(h, w / ar) / m.place.zoom
+            val partW = partH * ar
+            val partX = (m.place.cx * w - partW / 2).coerceIn(0.0, max(0.0, w - partW))
+            val partY = (m.place.cy * h - partH / 2).coerceIn(0.0, max(0.0, h - partH))
+            val wholeW = partW / part.w
+            val wholeH = partH / part.h
+            val before = if (m.place.flip) 1 - part.x - part.w else part.x
+            return Placement(
+                ((partX + (0.5 - before) * wholeW) / w).coerceIn(0.0, 1.0),
+                ((partY + (0.5 - part.y) * wholeH) / h).coerceIn(0.0, 1.0),
+                (min(h, w * wholeH / wholeW) / wholeH).coerceAtLeast(1.0), m.place.flip,
+            )
+        }
 
         /** How much each keyframe of a film looks like this, once worked out. */
         val looks = HashMap<Indexed, FloatArray>()
@@ -633,14 +735,18 @@ class ShotMatcher(
 
         val spread = shot.times.indices.filter { it % max(1, shot.times.size / 5) == 0 }.take(6)
         val readings = alignTiming(shot, sums, times, place, autoTiming).map { timing ->
-            // Once the times are known, several frames together pin the crop down better.
             fun originalAt(i: Int) = sums[nearest(times, timing.at(shot.times[i]))]
-            val settled = settle(shot, spread, spread.map(::originalAt), place)
-            val seen = shot.times.indices.map { shot.grid.original(originalAt(it), settled, shot.gridMask) }
-            Matched(
-                c, settled, timing.startSec, timing.endSec, timing.speed, timing.reverse, timing.freezes,
-                seen.mapIndexed { i, v -> shot.fit(i, v) }, motionAgreement(shot.vectors, seen), timing.at,
-            )
+            // Once the times are known, several frames together pin the crop down better.
+            fun placedAt(settled: Placement): Matched {
+                val seen = shot.times.indices.map { shot.grid.original(originalAt(it), settled, shot.gridMask) }
+                return Matched(
+                    c, settled, timing.startSec, timing.endSec, timing.speed, timing.reverse, timing.freezes,
+                    seen.mapIndexed { i, v -> shot.fit(i, v) }, motionAgreement(shot.vectors, seen), timing.at,
+                )
+            }
+            val m = placedAt(settle(shot, spread, spread.map(::originalAt), place))
+            // Frames from another scene, or a moment out in a fast move, only drag the crop away.
+            if (spread.all { m.fit[it] >= NEARLY }) m else maxOf(m, placedAt(place), compareBy { it.confidence })
         }
         val clever = readings.getOrNull(1) ?: return readings.first()
         // Anything still or slow fits odd speeds nearly as well as the right one, and
@@ -915,6 +1021,7 @@ class ShotMatcher(
         val duration = cut.durationSec
         val src = m?.candidate?.source?.meta ?: sources.first()
         val timed = m != null && !src.isImage
+        val place = if (isFound) cut.placed(m!!) else null
         return ShotPlan(
             id = id,
             refStartSec = cut.startSec,
@@ -924,13 +1031,14 @@ class ShotMatcher(
             ogEndSec = if (timed) m!!.endSec else duration,
             speed = if (timed && isFound) m!!.speed else 1.0,
             reverse = timed && isFound && m!!.reverse,
-            flip = isFound && m!!.place.flip,
+            flip = place?.flip == true,
             freezeSegments = if (timed && isFound) m!!.freezes else emptyList(),
-            crop = if (isFound) CropSpec(m!!.place.cx, m.place.cy, m.place.zoom) else CropSpec(),
+            crop = if (place != null) CropSpec(place.cx, place.cy, place.zoom) else CropSpec(),
             activeBox = box,
             confidence = (m?.confidence ?: 0f).toDouble().coerceIn(0.0, 1.0),
             matchMethod = when {
                 !isFound -> ShotPlan.NOT_FOUND
+                cut.part != null -> ShotPlan.PART_FOUND
                 src.isImage -> "image_match"
                 else -> "matched"
             },
@@ -953,6 +1061,15 @@ class ShotMatcher(
         private const val STRETCH_BYTES = 40L * 1024 * 1024
         private const val MAX_STRETCH_SEC = 150.0
         private const val MAX_LOOKS = 2
+
+        /** Left, right and middle, for a picture that goes on past the original's edges. */
+        private val PARTS = listOf(Part(0.0, 0.0, 0.65, 1.0), Part(0.35, 0.0, 0.65, 1.0), Part(0.175, 0.175, 0.65, 0.65))
+        /** Less picture finds a lookalike more easily. */
+        private const val SURE_PART = 0.88f
+        /** Not worth lining up below this. */
+        private const val MAYBE_PART = 0.5f
+        private const val MIN_HOLD = 0.06
+        private const val MAX_HOLD = 0.35
         /** Below this a match in a long film could still be a lookalike. */
         private const val SURE = 0.9f
         /** From here on it may be the right scene at the wrong moment. */
