@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
+import com.anydown.downloader.domain.recreator.RecreatorModels.OutputAspect
 import com.anydown.downloader.domain.recreator.RecreatorModels.QualityPreset
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
 import com.anydown.downloader.service.RecreatorBus
@@ -61,6 +62,7 @@ fun RecreatorScreen(
     onAddOgs: (List<android.net.Uri>) -> Unit,
     onRemoveOg: (android.net.Uri) -> Unit,
     onPresetChange: (QualityPreset) -> Unit,
+    onAspectChange: (OutputAspect) -> Unit,
     onCropModeChange: (CropMode) -> Unit,
     onAudioModeChange: (AudioMode) -> Unit,
     onAutoTimingChange: (Boolean) -> Unit,
@@ -79,6 +81,8 @@ fun RecreatorScreen(
 
     val running = job.status == RecreatorBus.Status.RUNNING
     val canStart = engineReady && canMerge && !running && state.refVideo != null && state.ogVideos.isNotEmpty()
+    val (outW, outH) = state.aspect.dimensions(state.preset.size)
+    val activeAspectLabel = job.plan?.render?.aspect?.label ?: state.aspect.label
 
     Column(
         modifier
@@ -88,10 +92,10 @@ fun RecreatorScreen(
             .padding(horizontal = Gutter),
     ) {
         Spacer(Modifier.height(18.dp))
-        Text("Recreate 1:1", style = Type.display.copy(fontSize = 26.sp, lineHeight = 32.sp))
+        Text("Recreate", style = Type.display.copy(fontSize = 26.sp, lineHeight = 32.sp))
         Spacer(Modifier.height(4.dp))
         Text(
-            "Rebuild a meme edit cleanly from OG source video(s) — zero text, always 1:1 square, 100% on-device.",
+            "Rebuild a meme edit cleanly from OG source video(s) or images — zero text, your chosen aspect ratio, 100% on-device.",
             style = Type.small,
         )
 
@@ -161,7 +165,20 @@ fun RecreatorScreen(
         )
 
         Spacer(Modifier.height(14.dp))
-        Text("1:1 FRAMING", style = Type.label)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("ASPECT RATIO", style = Type.label, modifier = Modifier.weight(1f))
+            Text("${outW}×${outH}", style = Type.mono)
+        }
+        Spacer(Modifier.height(8.dp))
+        ChipRow(
+            items = OutputAspect.entries,
+            selected = state.aspect,
+            label = { it.label },
+            onSelect = onAspectChange,
+        )
+
+        Spacer(Modifier.height(14.dp))
+        Text("FRAMING", style = Type.label)
         Spacer(Modifier.height(8.dp))
         ChipRow(
             items = CropMode.entries,
@@ -191,7 +208,7 @@ fun RecreatorScreen(
 
         Spacer(Modifier.height(16.dp))
         PrimaryButton(
-            label = "Recreate 1:1 Video",
+            label = "Recreate ${state.aspect.label} Video",
             onClick = onStart,
             enabled = canStart,
             loading = running,
@@ -242,12 +259,14 @@ fun RecreatorScreen(
         }
 
         if (job.status == RecreatorBus.Status.DONE && job.outputPath != null) {
+            val savedRender = job.plan?.render
             Spacer(Modifier.height(16.dp))
             Notice(
                 "Saved to Downloads/AnyDown/${File(job.outputPath).name}",
                 tone = NoticeTone.SUCCESS,
                 detail = if (job.outputDurationSec != null && job.refDurationSec != null) {
-                    "Duration ${"%.2f".format(job.outputDurationSec)}s (ref ${"%.2f".format(job.refDurationSec)}s) · Exact 1:1 square"
+                    val dim = if (savedRender != null) " · ${savedRender.aspect.label} (${savedRender.outWidth}×${savedRender.outHeight})" else ""
+                    "Duration ${"%.2f".format(job.outputDurationSec)}s (ref ${"%.2f".format(job.refDurationSec)}s)$dim"
                 } else null,
             )
         }
@@ -260,7 +279,7 @@ fun RecreatorScreen(
         }
         if (gridBmp != null) {
             Spacer(Modifier.height(22.dp))
-            Text("VERIFY GRID (REF | OG | 1:1)", style = Type.label)
+            Text("VERIFY GRID (REF | OG | $activeAspectLabel)", style = Type.label)
             Spacer(Modifier.height(8.dp))
             Image(
                 bitmap = gridBmp,

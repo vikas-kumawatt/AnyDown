@@ -15,10 +15,10 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Builds deterministic FFmpeg command argument lists for 1:1 square clean rendering.
+ * Builds deterministic FFmpeg command argument lists for clean aspect-ratio rendering.
  *
- * Direct Kotlin port of scripts/render_video.py:
- * - Always produces exact 1:1 square output (size x size)
+ * Direct Kotlin port of scripts/render_video.py extended for user-selectable aspect ratios:
+ * - Supports 1:1 (default), 4:5, 9:16, 16:9, 3:4, 4:3, and 3:2 output formats
  * - Automatically strips baked-in OG letterbox/pillarbox bars via source.activeBox
  * - Mirrors both activeBox horizontal offset and cxNorm when hflip is active
  * - Preserves reference audio losslessly (-c:a copy) when already AAC
@@ -27,6 +27,60 @@ object RecreatorFilterBuilder {
 
     private fun f(value: Double, decimals: Int = 4): String =
         String.format(Locale.US, "%.${decimals}f", value)
+
+    fun aspectCropExpr(
+        ogW: Int,
+        ogH: Int,
+        cxNorm: Double,
+        cyNorm: Double,
+        flip: Boolean,
+        mode: CropMode,
+        outW: Int,
+        outH: Int,
+        activeBox: ActiveBox? = null,
+        zoom: Double = 1.0,
+    ): String {
+        val dstW = even(outW)
+        val dstH = even(outH)
+        val ab = activeBox ?: ActiveBox.full(ogW, ogH)
+        val ax = (ab.x - (ab.x % 2)).coerceIn(0, (ogW - 16).coerceAtLeast(0))
+        val ay = (ab.y - (ab.y % 2)).coerceIn(0, (ogH - 16).coerceAtLeast(0))
+        val aw = even(ab.w).coerceIn(16, (ogW - ax).coerceAtLeast(16))
+        val ah = even(ab.h).coerceIn(16, (ogH - ay).coerceAtLeast(16))
+        val hasBars = (aw < ogW - 4) || (ah < ogH - 4)
+
+        if (mode == CropMode.PAD) {
+            val prefix = if (hasBars) "crop=$aw:$ah:$ax:$ay," else ""
+            return "${prefix}scale=$dstW:$dstH:force_original_aspect_ratio=decrease:flags=lanczos," +
+                "pad=$dstW:$dstH:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+        }
+        if (mode == CropMode.BLUR_PAD) return ""
+
+        val zoomUse = if (mode == CropMode.AUTO) max(1.0, zoom) else 1.0
+        val targetAr = dstW.toDouble() / dstH.toDouble()
+        val curAr = aw.toDouble() / ah.toDouble()
+        val (baseW, baseH) = if (curAr > targetAr) {
+            (ah * targetAr) to ah.toDouble()
+        } else {
+            aw.toDouble() to (aw / targetAr)
+        }
+        val cropW = even((baseW / zoomUse).roundToInt()).coerceIn(16, aw)
+        val cropH = even((baseH / zoomUse).roundToInt()).coerceIn(16, ah)
+        val (rawX, rawY) = if (mode == CropMode.CENTER) {
+            (ax + (aw - cropW) / 2) to (ay + (ah - cropH) / 2)
+        } else {
+            val effAx = if (flip) ogW - ax - aw else ax
+            val cx = if (flip) 1.0 - cxNorm else cxNorm
+            val x = (effAx + cx * aw - cropW / 2.0).roundToInt()
+                .coerceIn(effAx, (effAx + aw - cropW).coerceAtLeast(effAx))
+            val y = (ay + cyNorm * ah - cropH / 2.0).roundToInt()
+                .coerceIn(ay, (ay + ah - cropH).coerceAtLeast(ay))
+            x to y
+        }
+        val x = (rawX - (rawX % 2)).coerceIn(0, (ogW - cropW).coerceAtLeast(0))
+        val y = (rawY - (rawY % 2)).coerceIn(0, (ogH - cropH).coerceAtLeast(0))
+        return "crop=$cropW:$cropH:$x:$y,scale=$dstW:$dstH:flags=lanczos,setsar=1"
+    }
 
     fun squareCropExpr(
         ogW: Int,
@@ -38,40 +92,18 @@ object RecreatorFilterBuilder {
         size: Int,
         activeBox: ActiveBox? = null,
         zoom: Double = 1.0,
-    ): String {
-        val sqSize = even(size)
-        val ab = activeBox ?: ActiveBox.full(ogW, ogH)
-        val ax = (ab.x - (ab.x % 2)).coerceIn(0, (ogW - 16).coerceAtLeast(0))
-        val ay = (ab.y - (ab.y % 2)).coerceIn(0, (ogH - 16).coerceAtLeast(0))
-        val aw = even(ab.w).coerceIn(16, (ogW - ax).coerceAtLeast(16))
-        val ah = even(ab.h).coerceIn(16, (ogH - ay).coerceAtLeast(16))
-        val hasBars = (aw < ogW - 4) || (ah < ogH - 4)
-
-        if (mode == CropMode.PAD) {
-            val prefix = if (hasBars) "crop=$aw:$ah:$ax:$ay," else ""
-            return "${prefix}scale=$sqSize:$sqSize:force_original_aspect_ratio=decrease:flags=lanczos," +
-                "pad=$sqSize:$sqSize:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
-        }
-        if (mode == CropMode.BLUR_PAD) return ""
-
-        val zoomUse = if (mode == CropMode.AUTO) max(1.0, zoom) else 1.0
-        val minDim = min(aw, ah)
-        val side = even((minDim / zoomUse).roundToInt()).coerceIn(16, minDim)
-        val (rawX, rawY) = if (mode == CropMode.CENTER) {
-            (ax + (aw - side) / 2) to (ay + (ah - side) / 2)
-        } else {
-            val effAx = if (flip) ogW - ax - aw else ax
-            val cx = if (flip) 1.0 - cxNorm else cxNorm
-            val x = (effAx + cx * aw - side / 2.0).roundToInt()
-                .coerceIn(effAx, (effAx + aw - side).coerceAtLeast(effAx))
-            val y = (ay + cyNorm * ah - side / 2.0).roundToInt()
-                .coerceIn(ay, (ay + ah - side).coerceAtLeast(ay))
-            x to y
-        }
-        val x = (rawX - (rawX % 2)).coerceIn(0, (ogW - side).coerceAtLeast(0))
-        val y = (rawY - (rawY % 2)).coerceIn(0, (ogH - side).coerceAtLeast(0))
-        return "crop=$side:$side:$x:$y,scale=$sqSize:$sqSize:flags=lanczos,setsar=1"
-    }
+    ): String = aspectCropExpr(
+        ogW = ogW,
+        ogH = ogH,
+        cxNorm = cxNorm,
+        cyNorm = cyNorm,
+        flip = flip,
+        mode = mode,
+        outW = size,
+        outH = size,
+        activeBox = activeBox,
+        zoom = zoom,
+    )
 
     fun buildEffectFilters(effects: ShotEffects, shotDurSec: Double): List<String> {
         val filters = mutableListOf<String>()
@@ -140,7 +172,8 @@ object RecreatorFilterBuilder {
         cfg: RenderConfig,
         segOutPath: String,
     ): List<String> {
-        val size = even(cfg.size)
+        val outW = cfg.outWidth
+        val outH = cfg.outHeight
         val fps = cfg.fps.coerceIn(12.0, 60.0)
         val ogStart = max(0.0, shot.ogStartSec)
         val ogEnd = max(ogStart + 0.04, shot.ogEndSec)
@@ -191,9 +224,9 @@ object RecreatorFilterBuilder {
             val prefixParts = vFilters + listOfNotNull(barCrop.takeIf { it.isNotEmpty() })
             val basePrefix = if (prefixParts.isNotEmpty()) prefixParts.joinToString(",") + "," else ""
             val fgBg = "[0:v]${basePrefix}split=2[bg0][fg0];" +
-                "[bg0]scale=$size:$size:force_original_aspect_ratio=increase:flags=lanczos," +
-                "crop=$size:$size,boxblur=24:4[bg];" +
-                "[fg0]scale=$size:$size:force_original_aspect_ratio=decrease:flags=lanczos[fg];" +
+                "[bg0]scale=$outW:$outH:force_original_aspect_ratio=increase:flags=lanczos," +
+                "crop=$outW:$outH,boxblur=24:4[bg];" +
+                "[fg0]scale=$outW:$outH:force_original_aspect_ratio=decrease:flags=lanczos[fg];" +
                 "[bg][fg]overlay=(W-w)/2:(H-h)/2," + tailFilters.joinToString(",") + "[vout]"
             if (keepOgAudio) {
                 val af = buildAudioFilter(trimStart, trimEnd, shot.reverse, speed, shotDur)
@@ -202,18 +235,19 @@ object RecreatorFilterBuilder {
                 args += listOf("-filter_complex", fgBg, "-map", "[vout]", "-an")
             }
         } else {
-            val sq = squareCropExpr(
+            val cropExpr = aspectCropExpr(
                 ogW = src.width,
                 ogH = src.height,
                 cxNorm = shot.crop.centerXNorm,
                 cyNorm = shot.crop.centerYNorm,
                 flip = shot.flip,
                 mode = cfg.cropMode,
-                size = size,
+                outW = outW,
+                outH = outH,
                 activeBox = src.activeBox,
                 zoom = shot.crop.zoom,
             )
-            val vf = (vFilters + sq + tailFilters).joinToString(",")
+            val vf = (vFilters + cropExpr + tailFilters).joinToString(",")
             if (keepOgAudio) {
                 val af = buildAudioFilter(trimStart, trimEnd, shot.reverse, speed, shotDur)
                 args += listOf("-vf", vf, "-af", af)
@@ -319,7 +353,8 @@ object RecreatorFilterBuilder {
         sub: FreezeSubClip,
         subOutPath: String,
     ): List<String> {
-        val size = even(cfg.size)
+        val outW = cfg.outWidth
+        val outH = cfg.outHeight
         val fps = cfg.fps.coerceIn(12.0, 60.0)
         val speed = if (shot.speed < 0.25) 1.0 else shot.speed.coerceIn(0.25, 4.0)
         val vFilters = mutableListOf<String>()
@@ -334,18 +369,19 @@ object RecreatorFilterBuilder {
         }
         vFilters += "fps=${f(fps)}"
         val sqMode = if (cfg.cropMode == CropMode.BLUR_PAD) CropMode.CENTER else cfg.cropMode
-        val sq = squareCropExpr(
+        val cropExpr = aspectCropExpr(
             ogW = src.width,
             ogH = src.height,
             cxNorm = shot.crop.centerXNorm,
             cyNorm = shot.crop.centerYNorm,
             flip = shot.flip,
             mode = sqMode,
-            size = size,
+            outW = outW,
+            outH = outH,
             activeBox = src.activeBox,
             zoom = shot.crop.zoom,
         )
-        if (sq.isNotEmpty()) vFilters += sq
+        if (cropExpr.isNotEmpty()) vFilters += cropExpr
         vFilters += listOf("format=yuv420p", "setsar=1")
         return listOf(
             "-y", "-hide_banner", "-loglevel", "error",

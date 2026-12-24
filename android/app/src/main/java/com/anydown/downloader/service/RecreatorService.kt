@@ -17,6 +17,7 @@ import com.anydown.downloader.data.FfmpegRunner
 import com.anydown.downloader.data.RecreatorEngine
 import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
+import com.anydown.downloader.domain.recreator.RecreatorModels.OutputAspect
 import com.anydown.downloader.domain.recreator.RecreatorModels.QualityPreset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +45,7 @@ class RecreatorService : Service() {
         private const val EXTRA_REF_URI = "refUri"
         private const val EXTRA_OG_URIS = "ogUris"
         private const val EXTRA_PRESET = "preset"
+        private const val EXTRA_ASPECT = "aspect"
         private const val EXTRA_CROP_MODE = "cropMode"
         private const val EXTRA_AUDIO_MODE = "audioMode"
         private const val EXTRA_AUTO_TIMING = "autoTiming"
@@ -53,6 +55,7 @@ class RecreatorService : Service() {
             refUri: Uri,
             ogUris: List<Uri>,
             preset: QualityPreset,
+            aspect: OutputAspect = OutputAspect.SQUARE,
             cropMode: CropMode,
             audioMode: AudioMode,
             autoTiming: Boolean = true,
@@ -65,6 +68,7 @@ class RecreatorService : Service() {
                 putExtra(EXTRA_REF_URI, refUri.toString())
                 putStringArrayListExtra(EXTRA_OG_URIS, ArrayList(ogUris.map { it.toString() }))
                 putExtra(EXTRA_PRESET, preset.name)
+                putExtra(EXTRA_ASPECT, aspect.name)
                 putExtra(EXTRA_CROP_MODE, cropMode.name)
                 putExtra(EXTRA_AUDIO_MODE, audioMode.name)
                 putExtra(EXTRA_AUTO_TIMING, autoTiming)
@@ -125,7 +129,7 @@ class RecreatorService : Service() {
             }
 
             ACTION_RUN -> {
-                startForeground(FOREGROUND_ID, buildNotification("Recreating 1:1 video…", 0))
+                startForeground(FOREGROUND_ID, buildNotification("Recreating video…", 0))
                 val jobId = intent.getStringExtra(EXTRA_JOB_ID)
                 val refStr = intent.getStringExtra(EXTRA_REF_URI)
                 val ogStrs = intent.getStringArrayListExtra(EXTRA_OG_URIS).orEmpty()
@@ -137,7 +141,10 @@ class RecreatorService : Service() {
                 }
                 val preset = runCatching {
                     QualityPreset.valueOf(intent.getStringExtra(EXTRA_PRESET) ?: "")
-                }.getOrDefault(QualityPreset.PHONE_FAST)
+                }.getOrDefault(QualityPreset.MAX_QUALITY)
+                val aspect = runCatching {
+                    OutputAspect.valueOf(intent.getStringExtra(EXTRA_ASPECT) ?: "")
+                }.getOrDefault(OutputAspect.SQUARE)
                 val cropMode = runCatching {
                     CropMode.valueOf(intent.getStringExtra(EXTRA_CROP_MODE) ?: "")
                 }.getOrDefault(CropMode.AUTO)
@@ -157,6 +164,7 @@ class RecreatorService : Service() {
                                 refUri = Uri.parse(refStr),
                                 ogUris = ogStrs.map(Uri::parse),
                                 preset = preset,
+                                aspect = aspect,
                                 cropMode = cropMode,
                                 audioMode = audioMode,
                                 autoTiming = autoTiming,
