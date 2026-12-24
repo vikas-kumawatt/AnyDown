@@ -58,7 +58,7 @@ export function UrlForm({ url, onUrlChange, onSubmit, busy }) {
             ? platform.label
             : url.trim()
               ? 'Unrecognised site — will still try'
-              : 'Any site yt-dlp supports'}
+              : null}
         </span>
       </div>
 

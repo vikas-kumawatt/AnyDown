@@ -142,8 +142,6 @@ export default function App() {
           </div>
         )}
       </div>
-
-      <p className="label mt-10">Public content only · Personal use</p>
     </main>
   )
 }

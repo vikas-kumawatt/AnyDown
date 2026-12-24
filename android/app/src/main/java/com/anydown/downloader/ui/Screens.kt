@@ -85,14 +85,13 @@ fun AcknowledgementScreen(onAccept: () -> Unit) {
 
         Spacer(Modifier.height(18.dp))
         Text(
-            "This tool is for personal use. Downloading may breach a platform's " +
-                "terms of service, and most content is protected by copyright.",
+            "Downloading may breach a platform's terms of service, and most " +
+                "content is protected by copyright.",
             style = Type.body,
         )
 
         Spacer(Modifier.height(32.dp))
         listOf(
-            "Public content only" to "Nothing private or login-walled.",
             "No DRM" to "Paid and protected content is out of scope.",
             "Private viewing" to "Never redistribution.",
         ).forEachIndexed { index, (heading, detail) ->
