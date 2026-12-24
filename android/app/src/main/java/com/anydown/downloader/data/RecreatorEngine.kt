@@ -18,6 +18,7 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropSpec
 import com.anydown.downloader.domain.recreator.RecreatorModels.EditPlan
+import com.anydown.downloader.domain.recreator.RecreatorModels.OutputAspect
 import com.anydown.downloader.domain.recreator.RecreatorModels.QualityPreset
 import com.anydown.downloader.domain.recreator.RecreatorModels.RenderConfig
 import com.anydown.downloader.domain.recreator.RecreatorModels.RgbFrame
@@ -52,6 +53,7 @@ object RecreatorEngine {
         val refUri: Uri,
         val ogUris: List<Uri>,
         val preset: QualityPreset,
+        val aspect: OutputAspect = OutputAspect.SQUARE,
         val cropMode: CropMode,
         val audioMode: AudioMode,
         val autoTiming: Boolean = true,
@@ -608,6 +610,7 @@ object RecreatorEngine {
             sources = sources,
             render = RenderConfig(
                 size = req.preset.size,
+                aspect = req.aspect,
                 fps = refMeta.fps,
                 cropMode = req.cropMode,
                 audioMode = req.audioMode,
@@ -630,7 +633,12 @@ object RecreatorEngine {
         File(root, "edit_plan.json").writeText(plan.toJson().toString(2))
         val sourcesMap = plan.sources.associateBy { it.id }
 
-        onProgress(76f, "Rendering 1:1 clips…", "[5/5] Rendering ${plan.shots.size} clean 1:1 (${plan.render.size}x${plan.render.size}) shot(s)…")
+        val aspectLabel = plan.render.aspect.label
+        onProgress(
+            76f,
+            "Rendering $aspectLabel clips…",
+            "[5/5] Rendering ${plan.shots.size} clean $aspectLabel (${plan.render.outWidth}x${plan.render.outHeight}) shot(s)…",
+        )
         val segFiles = mutableListOf<File>()
         plan.shots.forEachIndexed { idx, shot ->
             val src = sourcesMap[shot.sourceId] ?: error("Unknown source ${shot.sourceId}")
@@ -686,7 +694,7 @@ object RecreatorEngine {
         runCatching { generateVerifyGrid(context, jobId, plan, outFile, gridFile) }
 
         val outMeta = FfmpegRunner.probeVideo(context, jobId, outFile.absolutePath)
-        onProgress(100f, "Done", "Saved 1:1 (${outMeta.width}x${outMeta.height}, ${"%.2f".format(outMeta.durationSec)}s) → ${outFile.name}")
+        onProgress(100f, "Done", "Saved $aspectLabel (${outMeta.width}x${outMeta.height}, ${"%.2f".format(outMeta.durationSec)}s) → ${outFile.name}")
         return RecreateResult(
             plan = plan,
             outputPath = outFile.absolutePath,
@@ -694,6 +702,15 @@ object RecreatorEngine {
             durationSec = outMeta.durationSec,
             refDurationSec = plan.refDurationSec,
         )
+    }
+
+    private fun fitInTile(srcW: Int, srcH: Int, tile: Int): Pair<Int, Int> {
+        if (srcW <= 0 || srcH <= 0) return tile to tile
+        return if (srcW >= srcH) {
+            tile to even((tile.toDouble() * srcH / srcW).roundToInt()).coerceIn(16, tile)
+        } else {
+            even((tile.toDouble() * srcW / srcH).roundToInt()).coerceIn(16, tile) to tile
+        }
     }
 
     private suspend fun generateVerifyGrid(
@@ -707,6 +724,7 @@ object RecreatorEngine {
         val headH = 30
         val topH = 26
         val rowH = tile + headH
+        val (recW, recH) = fitInTile(plan.render.outWidth, plan.render.outHeight, tile)
         val bmp = Bitmap.createBitmap(tile * 3, topH + rowH * max(1, plan.shots.size), Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.rgb(12, 12, 15))
@@ -717,7 +735,7 @@ object RecreatorEngine {
         }
         canvas.drawText("REF (with text)", 10f, 18f, textPaint)
         canvas.drawText("OG (clean)", tile + 10f, 18f, textPaint)
-        canvas.drawText("RECREATED 1:1", tile * 2 + 10f, 18f, textPaint)
+        canvas.drawText("RECREATED ${plan.render.aspect.label}", tile * 2 + 10f, 18f, textPaint)
 
         val sourcesMap = plan.sources.associateBy { it.id }
         var outCursor = 0.0
@@ -759,11 +777,13 @@ object RecreatorEngine {
             listOf(
                 FfmpegRunner.decodeSingleFrame(context, jobId, plan.refPath, rMid, tile, tile),
                 ogPath?.let { FfmpegRunner.decodeSingleFrame(context, jobId, it, oMid, tile, tile) },
-                FfmpegRunner.decodeSingleFrame(context, jobId, outFile.absolutePath, cMid, tile, tile),
+                FfmpegRunner.decodeSingleFrame(context, jobId, outFile.absolutePath, cMid, recW, recH),
             ).forEachIndexed { col, frame ->
                 if (frame != null) {
                     val tb = rgbToBitmap(frame)
-                    canvas.drawBitmap(tb, (col * tile).toFloat(), (yTop + headH).toFloat(), null)
+                    val dx = col * tile + (tile - frame.width) / 2f
+                    val dy = yTop + headH + (tile - frame.height) / 2f
+                    canvas.drawBitmap(tb, dx, dy, null)
                     tb.recycle()
                 }
             }

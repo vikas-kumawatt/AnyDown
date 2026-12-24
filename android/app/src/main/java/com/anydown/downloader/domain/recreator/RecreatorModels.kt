@@ -43,6 +43,38 @@ object RecreatorModels {
         MAX_QUALITY("Max Quality (1080p)", 1080, 14, "slow"),
     }
 
+    enum class OutputAspect(
+        val cliName: String,
+        val label: String,
+        val ratioW: Int,
+        val ratioH: Int,
+    ) {
+        SQUARE("1:1", "1:1", 1, 1),
+        PORTRAIT_4_5("4:5", "4:5", 4, 5),
+        VERTICAL_9_16("9:16", "9:16", 9, 16),
+        LANDSCAPE_16_9("16:9", "16:9", 16, 9),
+        PORTRAIT_3_4("3:4", "3:4", 3, 4),
+        CLASSIC_4_3("4:3", "4:3", 4, 3),
+        PHOTO_3_2("3:2", "3:2", 3, 2);
+
+        /** Compute exact even output pixel dimensions using [baseSize] as the short side. */
+        fun dimensions(baseSize: Int): Pair<Int, Int> {
+            val base = even(baseSize)
+            return if (ratioW >= ratioH) {
+                even(kotlin.math.round(base * ratioW.toDouble() / ratioH).toInt()) to base
+            } else {
+                base to even(kotlin.math.round(base * ratioH.toDouble() / ratioW).toInt())
+            }
+        }
+
+        val ratio: Double get() = ratioW.toDouble() / ratioH
+
+        companion object {
+            fun fromCli(name: String): OutputAspect =
+                entries.firstOrNull { it.cliName == name } ?: SQUARE
+        }
+    }
+
     data class ActiveBox(val x: Int, val y: Int, val w: Int, val h: Int) {
         fun toJson(): JSONObject = JSONObject()
             .put("x", x)
@@ -194,15 +226,22 @@ object RecreatorModels {
     }
 
     data class RenderConfig(
-        val size: Int = 720,
+        val size: Int = 1080,
+        val aspect: OutputAspect = OutputAspect.SQUARE,
         val fps: Double = 30.0,
         val cropMode: CropMode = CropMode.AUTO,
         val audioMode: AudioMode = AudioMode.REF,
-        val crf: Int = 18,
-        val preset: String = "veryfast",
+        val crf: Int = 14,
+        val preset: String = "slow",
     ) {
+        val outWidth: Int get() = aspect.dimensions(size).first
+        val outHeight: Int get() = aspect.dimensions(size).second
+
         fun toJson(): JSONObject = JSONObject()
             .put("size", even(size))
+            .put("aspect_ratio", aspect.cliName)
+            .put("width", outWidth)
+            .put("height", outHeight)
             .put("fps", fps)
             .put("crop_mode", cropMode.cliName)
             .put("audio_mode", audioMode.cliName)

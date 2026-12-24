@@ -161,6 +161,7 @@ class MainActivity : ComponentActivity() {
                                         onAddOgs = recreatorViewModel::addOgVideos,
                                         onRemoveOg = recreatorViewModel::removeOgVideo,
                                         onPresetChange = recreatorViewModel::setPreset,
+                                        onAspectChange = recreatorViewModel::setAspect,
                                         onCropModeChange = recreatorViewModel::setCropMode,
                                         onAudioModeChange = recreatorViewModel::setAudioMode,
                                         onAutoTimingChange = recreatorViewModel::setAutoTiming,
@@ -180,7 +181,7 @@ class MainActivity : ComponentActivity() {
                                     .padding(horizontal = 16.dp, vertical = 10.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                listOf("download" to "Download", "recreate" to "Recreate 1:1").forEach { (id, label) ->
+                                listOf("download" to "Download", "recreate" to "Recreate").forEach { (id, label) ->
                                     val selected = activeTab == id
                                     Box(
                                         Modifier

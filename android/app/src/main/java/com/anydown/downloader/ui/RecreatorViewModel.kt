@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
+import com.anydown.downloader.domain.recreator.RecreatorModels.OutputAspect
 import com.anydown.downloader.domain.recreator.RecreatorModels.QualityPreset
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
 import com.anydown.downloader.service.RecreatorBus
@@ -26,7 +27,8 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
     data class UiState(
         val refVideo: PickedVideo? = null,
         val ogVideos: List<PickedVideo> = emptyList(),
-        val preset: QualityPreset = QualityPreset.PHONE_FAST,
+        val preset: QualityPreset = QualityPreset.MAX_QUALITY,
+        val aspect: OutputAspect = OutputAspect.SQUARE,
         val cropMode: CropMode = CropMode.AUTO,
         val audioMode: AudioMode = AudioMode.REF,
         val autoTiming: Boolean = true,
@@ -66,9 +68,42 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { cur -> cur.copy(ogVideos = cur.ogVideos.filterNot { it.uri == uri }) }
     }
 
-    fun setPreset(preset: QualityPreset) = _state.update { it.copy(preset = preset) }
-    fun setCropMode(mode: CropMode) = _state.update { it.copy(cropMode = mode) }
-    fun setAudioMode(mode: AudioMode) = _state.update { it.copy(audioMode = mode) }
+    fun setPreset(preset: QualityPreset) {
+        _state.update { it.copy(preset = preset) }
+        RecreatorBus.state.value.plan?.let { plan ->
+            RecreatorBus.updatePlan(
+                plan.copy(
+                    render = plan.render.copy(
+                        size = preset.size,
+                        crf = preset.crf,
+                        preset = preset.x264Preset,
+                    )
+                )
+            )
+        }
+    }
+
+    fun setAspect(aspect: OutputAspect) {
+        _state.update { it.copy(aspect = aspect) }
+        RecreatorBus.state.value.plan?.let { plan ->
+            RecreatorBus.updatePlan(plan.copy(render = plan.render.copy(aspect = aspect)))
+        }
+    }
+
+    fun setCropMode(mode: CropMode) {
+        _state.update { it.copy(cropMode = mode) }
+        RecreatorBus.state.value.plan?.let { plan ->
+            RecreatorBus.updatePlan(plan.copy(render = plan.render.copy(cropMode = mode)))
+        }
+    }
+
+    fun setAudioMode(mode: AudioMode) {
+        _state.update { it.copy(audioMode = mode) }
+        RecreatorBus.state.value.plan?.let { plan ->
+            RecreatorBus.updatePlan(plan.copy(render = plan.render.copy(audioMode = mode)))
+        }
+    }
+
     fun setAutoTiming(enabled: Boolean) = _state.update { it.copy(autoTiming = enabled) }
 
     fun startRecreate() {
@@ -80,6 +115,7 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
             refUri = ref.uri,
             ogUris = s.ogVideos.map { it.uri },
             preset = s.preset,
+            aspect = s.aspect,
             cropMode = s.cropMode,
             audioMode = s.audioMode,
             autoTiming = s.autoTiming,

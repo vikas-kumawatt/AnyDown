@@ -176,4 +176,60 @@ class RecreatorFilterBuilderTest {
         assertTrue("Expected clean [0:v]split=2 prefix: $fc", fc.startsWith("[0:v]split=2[bg0][fg0];"))
         assertTrue("Expected -an in blur_pad image args: $blurArgs", blurArgs.contains("-an"))
     }
+
+    @Test
+    fun `outputAspect computes exact even dimensions for all 7 presets`() {
+        assertEquals(1080 to 1080, RecreatorModels.OutputAspect.SQUARE.dimensions(1080))
+        assertEquals(1080 to 1350, RecreatorModels.OutputAspect.PORTRAIT_4_5.dimensions(1080))
+        assertEquals(1080 to 1920, RecreatorModels.OutputAspect.VERTICAL_9_16.dimensions(1080))
+        assertEquals(1920 to 1080, RecreatorModels.OutputAspect.LANDSCAPE_16_9.dimensions(1080))
+        assertEquals(1080 to 1440, RecreatorModels.OutputAspect.PORTRAIT_3_4.dimensions(1080))
+        assertEquals(1440 to 1080, RecreatorModels.OutputAspect.CLASSIC_4_3.dimensions(1080))
+        assertEquals(1620 to 1080, RecreatorModels.OutputAspect.PHOTO_3_2.dimensions(1080))
+
+        assertEquals(720 to 900, RecreatorModels.OutputAspect.PORTRAIT_4_5.dimensions(720))
+        assertEquals(1280 to 720, RecreatorModels.OutputAspect.LANDSCAPE_16_9.dimensions(720))
+        assertEquals(1080 to 720, RecreatorModels.OutputAspect.PHOTO_3_2.dimensions(720))
+        assertEquals(RecreatorModels.OutputAspect.SQUARE, RecreatorModels.RenderConfig().aspect)
+        assertEquals(1080, RecreatorModels.RenderConfig().size)
+    }
+
+    @Test
+    fun `aspectCropExpr and buildShotArgs honor non-square ratios across auto, pad, and blur_pad`() {
+        // Landscape 1920x1080 -> 9:16 (1080x1920)
+        val expr9x16 = RecreatorFilterBuilder.aspectCropExpr(
+            ogW = 1920, ogH = 1080, cxNorm = 0.5, cyNorm = 0.5,
+            flip = false, mode = CropMode.AUTO, outW = 1080, outH = 1920, zoom = 1.0,
+        )
+        assertEquals("crop=608:1080:656:0,scale=1080:1920:flags=lanczos,setsar=1", expr9x16)
+
+        // Portrait 1080x1920 -> 16:9 (1920x1080)
+        val expr16x9 = RecreatorFilterBuilder.aspectCropExpr(
+            ogW = 1080, ogH = 1920, cxNorm = 0.5, cyNorm = 0.5,
+            flip = false, mode = CropMode.CENTER, outW = 1920, outH = 1080,
+        )
+        assertEquals("crop=1080:608:0:656,scale=1920:1080:flags=lanczos,setsar=1", expr16x9)
+
+        // Square 720x720 -> 4:5 (1080x1350) with BLUR_PAD
+        val src = RecreatorModels.SourceMeta("og_0", "og.mp4", "/tmp/og.mp4", 720, 720, 30.0, 10.0, false)
+        val shot = RecreatorModels.ShotPlan(0, 0.0, 2.0, "og_0", 0.0, 2.0)
+        val cfg = RecreatorModels.RenderConfig(
+            size = 1080,
+            aspect = RecreatorModels.OutputAspect.PORTRAIT_4_5,
+            fps = 30.0,
+            cropMode = CropMode.BLUR_PAD,
+        )
+        val blurArgs = RecreatorFilterBuilder.buildShotArgs(src, shot, cfg, "/tmp/seg.mp4")
+        val fc = blurArgs[blurArgs.indexOf("-filter_complex") + 1]
+        assertTrue("Expected 1080:1350 blur background: $fc", fc.contains("scale=1080:1350:force_original_aspect_ratio=increase"))
+        assertTrue("Expected 1080:1350 crop: $fc", fc.contains("crop=1080:1350"))
+        assertTrue("Expected 1080:1350 foreground: $fc", fc.contains("scale=1080:1350:force_original_aspect_ratio=decrease"))
+
+        // PAD mode 1920x1080 -> 4:3 (1440x1080)
+        val padExpr = RecreatorFilterBuilder.aspectCropExpr(
+            ogW = 1920, ogH = 1080, cxNorm = 0.5, cyNorm = 0.5,
+            flip = false, mode = CropMode.PAD, outW = 1440, outH = 1080,
+        )
+        assertTrue("Expected pad=1440:1080: $padExpr", padExpr.contains("pad=1440:1080:"))
+    }
 }
