@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -296,6 +297,7 @@ class ShotMatcher(
     private suspend fun lookCloser(
         matches: MutableList<Pair<Cut, Matched?>>, films: List<Indexed>, been: MutableList<Place>, autoTiming: Boolean,
     ) {
+        if (films.isEmpty()) return
         // Not found, or possibly only a lookalike.
         fun unsure() = matches.indices.filter { i -> matches[i].second.let { it == null || !it.isFound || it.confidence < SURE } }
         fun missing() = unsure().filter { matches[it].second?.isFound != true }
@@ -443,15 +445,25 @@ class ShotMatcher(
         val picked = if (options.size == 1) options.single() else {
             val step = max(1, layout.size / 6)
             val chosen = layout.indices.filter { it % step == step / 2 }.take(6)
+            val spotted = lookalikes(chosen.map { layout[it] }, options, indexed)
             options.map { b ->
                 val crops = layout.map { RecreatorVision.crop(it, b) }
                 val mask = RecreatorVision.buildTextIgnoreMask(crops)
                 // Summed, not averaged: a reference may well contain shots that
                 // aren't in the originals, and those say nothing about the box.
-                val evidence = chosen.sumOf { i ->
-                    val tpl = Template(crops[i], mask)
-                    val best = indexed.maxOfOrNull { src -> bestOverFrames(tpl, src, QUICK_ZOOMS, everyNth = max(2, src.times.size / 700)).maxOfOrNull { it.second } ?: 0f } ?: 0f
-                    max(0.0, best - 0.5)
+                val shot = RefShot(chosen.map { crops[it] }, mask, 1.0)
+                val evidence = chosen.indices.sumOf { i ->
+                    val tpl = Template(shot.frames[i], mask)
+                    // At a glance even the wrong box looks like something in a film.
+                    // Up close only the right one does.
+                    val best = spotted[i].flatMap { (src, at) ->
+                        bestOverFrames(tpl, src, QUICK_ZOOMS, at).mapIndexed { f, (place, score) ->
+                            Candidate(src, src.times[at[f]], i.toDouble(), place, score)
+                        }.sortedByDescending { it.score }.take(SHORTLIST)
+                    }.maxOfOrNull { closeness(shot, it) } ?: 0f
+                    // Most frames aren't near any keyframe of a film, so two that surely
+                    // fit have to outweigh six that vaguely do.
+                    max(0.0, best - 0.5).pow(3)
                 }
                 b to evidence
             }.sortedByDescending { it.first.w * it.first.h }
@@ -459,7 +471,7 @@ class ShotMatcher(
                 // picture is a loss; a smaller piece always matches a little easier.
                 .let { scored ->
                     val top = scored.maxOf { it.second }
-                    scored.first { it.second >= top - max(0.06, top * 0.08) }.first
+                    scored.first { it.second >= top * 0.75 }.first
                 }
         }
         val sx = ref.width.toDouble() / layout.first().width
@@ -467,6 +479,29 @@ class ShotMatcher(
         val x = (picked.x * sx).roundToInt().let { it - it % 2 }.coerceIn(0, max(0, ref.width - 16))
         val y = (picked.y * sy).roundToInt().let { it - it % 2 }.coerceIn(0, max(0, ref.height - 16))
         return ActiveBox(x, y, even((picked.w * sx).roundToInt().coerceIn(16, ref.width - x)), even((picked.h * sy).roundToInt().coerceIn(16, ref.height - y)))
+    }
+
+    /**
+     * The few pictures of each original that look most like each of [frames].
+     *
+     * Goes by the part all the [boxes] share, which is picture whichever is right,
+     * so that a long film has to be searched only once rather than for every box.
+     */
+    private suspend fun lookalikes(frames: List<RgbFrame>, boxes: List<ActiveBox>, indexed: List<Indexed>): List<List<Pair<Indexed, List<Int>>>> {
+        val x = boxes.maxOf { it.x }
+        val y = boxes.maxOf { it.y }
+        val shared = ActiveBox(x, y, boxes.minOf { it.x + it.w } - x, boxes.minOf { it.y + it.h } - y)
+            .takeIf { it.w >= frames.first().width * 0.25 && it.h >= frames.first().height * 0.12 }
+            ?: boxes.minBy { it.w * it.h }
+        val crops = frames.map { RecreatorVision.crop(it, shared) }
+        val mask = RecreatorVision.buildTextIgnoreMask(crops)
+        return crops.map { crop ->
+            val tpl = Template(crop, mask)
+            indexed.map { src ->
+                val scores = bestOverFrames(tpl, src, QUICK_ZOOMS).map { it.second }
+                src to scores.indices.sortedByDescending { scores[it] }.take(LONGLIST)
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -805,7 +840,18 @@ class ShotMatcher(
                 at = k
             }
         }
-        return if (at < 0) null else shot.picks[at].takeIf { it in 3..shot.frames.size - 3 }
+        if (at < 0 || fades(shot, 0 until at) || fades(shot, fit.size - 1 downTo at)) return null
+        return shot.picks[at].takeIf { it in 3..shot.frames.size - 3 }
+    }
+
+    /** Whether the picture comes gradually out of black over these frames and on, so was only too dark to fit. */
+    private fun fades(shot: RefShot, frames: IntProgression): Boolean {
+        val light = List(frames.count() * 2) { frames.first + it * frames.step }.filter { it in shot.picks.indices }
+            .map { i -> Plane.of(shot.frames[shot.picks[i]]).v.average() }
+        val steps = light.zipWithNext { a, b -> b - a }
+        val rise = light.last() - light.first()
+        // From one step to the next would be a cut.
+        return light.first() < 12 && rise > 6 && steps.min() > -1 && steps.max() < rise / 2
     }
 
     // ------------------------------------------------------------------
@@ -848,12 +894,12 @@ class ShotMatcher(
         return if (place.flip) RecreatorVision.flipHorizontal(c) else c
     }
 
-    private suspend fun bestOverFrames(tpl: Template, src: Indexed, zooms: DoubleArray, everyNth: Int = 1): List<Pair<Placement, Float>> =
+    private suspend fun bestOverFrames(tpl: Template, src: Indexed, zooms: DoubleArray, at: List<Int> = src.times.indices.toList()): List<Pair<Placement, Float>> =
         withContext(Dispatchers.Default) {
             val scaled = zooms.toList().mapNotNull { tpl.at(it, src.frames.w, src.frames.h) }
             // One job per core's worth rather than per frame; each is tiny.
-            src.times.indices.chunked(16).map { part ->
-                async { part.map { if (it % everyNth == 0) glance(scaled, src.frames.plane(it)) else Placement(0.5, 0.5, 1.0, false) to 0f } }
+            at.chunked(16).map { part ->
+                async { part.map { glance(scaled, src.frames.plane(it)) } }
             }.awaitAll().flatten()
         }
 
