@@ -130,7 +130,8 @@ class RecreatorFilterBuilderTest {
         val src = RecreatorModels.SourceMeta("og_0", "og.mp4", "/tmp/og.mp4", 1280, 720, 30.0, 20.0, false)
         val cfg = RecreatorModels.RenderConfig(size = 720, fps = 30.0)
         val subArgs = RecreatorFilterBuilder.buildFreezeSubClipArgs(src, shot, cfg, parts[1], "/tmp/sub.mp4")
-        assertTrue(subArgs.any { it.contains("tpad=stop_mode=clone") })
+        // Frozen on its first frame, or whatever follows would jump back.
+        assertTrue(subArgs.any { it.contains("trim=end_frame=1,") && it.contains("tpad=stop_mode=clone") })
         val catArgs = RecreatorFilterBuilder.buildFreezeConcatArgs("/tmp/list.txt", shot, cfg, "/tmp/seg.mp4")
         assertTrue(catArgs.contains("concat"))
         assertTrue(catArgs.contains("-t"))

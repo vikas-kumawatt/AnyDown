@@ -67,9 +67,9 @@ class ShotMatcherTest {
         "og_0", "og", "og", 640, 360, 30.0, 40.0, hasAudio = true, activeBox = ActiveBox.full(640, 360), isImage = false,
     )
 
-    private fun match(ref: Clip): ShotMatcher.Result = runBlocking {
-        ShotMatcher(reader(mapOf("ref" to ref, "og" to og)))
-            .match(VideoMeta("ref", ref.w, ref.h, 30.0, ref.sec, true, "aac", "h264"), listOf(ogMeta), autoTiming = true)
+    private fun match(ref: Clip, original: Clip = og): ShotMatcher.Result = runBlocking {
+        ShotMatcher(reader(mapOf("ref" to ref, "og" to original)))
+            .match(VideoMeta("ref", ref.w, ref.h, 30.0, ref.sec, true, "aac", "h264"), listOf(ogMeta.copy(durationSec = original.sec)), autoTiming = true)
     }
 
     private fun ShotPlan.isAt(from: Double, to: Double, within: Double = 0.1) {
@@ -125,6 +125,47 @@ class ShotMatcherTest {
         zoomed.isAt(6.5, 8.5)
         assertEquals(1.5, zoomed.crop.zoom, 0.08)
         assertEquals(0.3 + 0.5 / 1.5, zoomed.crop.centerXNorm, 0.03)
+    }
+
+    @Test
+    fun `a shot framed to show what the original cuts off is still found`() {
+        val result = match(
+            meme(6.0) { x, y, t ->
+                when {
+                    // Goes on past the right edge, then past the left one, mirrored.
+                    t < 2 -> scene(3, x + 0.33, y, 1 + t)
+                    t < 4 -> scene(6, 0.7 - x, y, t)
+                    else -> scene(99, x + 0.33, y, t)
+                }
+            },
+        )
+        assertEquals("${result.shots}", 3, result.shots.size)
+        val (right, left, foreign) = result.shots
+        right.isAt(11.0, 13.0)
+        assertFalse(right.flip)
+        // As near as the original goes.
+        assertEquals(1.0, right.crop.zoom, 0.05)
+        assertTrue("$right", right.crop.centerXNorm > 0.75)
+
+        left.isAt(27.0, 29.0)
+        assertTrue(left.flip)
+        assertTrue("$left", left.crop.centerXNorm < 0.25)
+
+        assertTrue("$foreign", foreign.isMissing)
+    }
+
+    @Test
+    fun `a scene the original cuts to a little late starts on its first frame`() {
+        // Swaying faster and faster, so that only one moment fits.
+        fun sway(seed: Int, x: Double, y: Double, t: Double) = place(seed, x + 0.1 * sin(2 * t * (1 + t)), y, t)
+        val late = Clip(640, 360, 20.0) { x, y, t -> sway((t / 5).toInt() + 1, x, y, t % 5) }
+        val shot = match(meme(3.0) { x, y, t -> sway(3, x + 0.33, y, t - 5 / 30.0) }, late).shots.single()
+
+        // Rather than on the scene before it.
+        shot.isAt(10.0, 12.83, within = 0.05)
+        val hold = shot.freezeSegments.single()
+        assertEquals("$shot", 0.0, hold.refOffsetSec, 0.0)
+        assertEquals("$shot", 5 / 30.0, hold.durationSec, 0.07)
     }
 
     @Test

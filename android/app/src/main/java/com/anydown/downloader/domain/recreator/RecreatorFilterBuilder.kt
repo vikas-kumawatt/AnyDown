@@ -463,7 +463,7 @@ object RecreatorFilterBuilder {
         val vFilters = mutableListOf<String>()
         if (shot.flip) vFilters += "hflip"
         if (sub.isFreeze) {
-            vFilters += "trim=start=0:duration=0.10,setpts=PTS-STARTPTS," +
+            vFilters += "trim=end_frame=1,setpts=PTS-STARTPTS," +
                 "tpad=stop_mode=clone:stop_duration=${f(sub.targetDurSec + 0.3, 3)}," +
                 "trim=duration=${f(sub.targetDurSec)}"
         } else {
