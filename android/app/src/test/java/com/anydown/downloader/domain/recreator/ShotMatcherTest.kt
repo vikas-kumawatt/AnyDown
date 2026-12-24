@@ -157,6 +157,27 @@ class ShotMatcherTest {
     }
 
     @Test
+    fun `several references share one reading of the original, and match as they would alone`() {
+        val first = meme(2.0) { x, y, t -> original(x, y, 10.2 + t) }
+        val second = meme(2.0) { x, y, t -> original(x, y, 26.5 + t) }
+        val refs = mapOf("first" to first, "second" to second)
+        val source = reader(refs + ("og" to og))
+        val reads = mutableListOf<String>()
+        val matcher = ShotMatcher({ path, w, h, fps, start, length, crop, skip, max, onFrame ->
+            // Without a length it's the whole video, not a look at one shot.
+            if (length == null) reads += path
+            source.read(path, w, h, fps, start, length, crop, skip, max, onFrame)
+        })
+        val shots = refs.mapValues { (name, ref) ->
+            runBlocking { matcher.match(VideoMeta(name, ref.w, ref.h, 30.0, ref.sec, true, "aac", "h264"), listOf(ogMeta), true) }.shots
+        }
+        assertEquals("$reads", 1, reads.count { it == "og" })
+        assertEquals(match(first).shots, shots["first"])
+        assertEquals(match(second).shots, shots["second"])
+        shots.getValue("second").single().isAt(26.5, 28.5)
+    }
+
+    @Test
     fun `a clip playing on through a flash stays one shot`() {
         val result = match(
             meme(4.0) { x, y, t ->

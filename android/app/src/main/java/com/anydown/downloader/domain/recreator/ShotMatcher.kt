@@ -28,6 +28,9 @@ import kotlin.math.sqrt
  * dark scene looks like a black bar, and a caption on a bar looks like picture.
  * So every plausible answer is tried, and the one the originals agree with wins.
  *
+ * One matcher can do several references cut from the same originals, and then
+ * only reads the originals through once.
+ *
  * Frames arrive through [FrameReader], which keeps this free of Android and lets
  * the whole thing be tested on the JVM.
  */
@@ -35,6 +38,8 @@ class ShotMatcher(
     private val reader: FrameReader,
     private val log: (percent: Float, stage: String, line: String) -> Unit = { _, _, _ -> },
 ) {
+
+    private val indexes = HashMap<SourceMeta, Indexed>()
 
     fun interface FrameReader {
         /** Passes on each frame; frame `i` is what's on screen at [startSec] + i / [fps]. */
@@ -133,7 +138,7 @@ class ShotMatcher(
         if (layout.isEmpty()) error("Couldn't read any frames from the reference video.")
 
         log(26f, "Indexing OG source(s)…", "[3/5] Indexing OG frames & matching shots…")
-        val indexed = sources.mapIndexed { i, src -> index(src, sources).also {
+        val indexed = sources.mapIndexed { i, src -> indexes.getOrPut(src) { index(src, sources) }.also {
             log(28f + 6f * (i + 1) / sources.size, "Indexed ${src.id}", "      Indexed ${it.frames.size} frame(s) for ${src.id}")
         } }
 

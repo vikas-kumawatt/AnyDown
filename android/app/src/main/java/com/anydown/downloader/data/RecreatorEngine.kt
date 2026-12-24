@@ -53,17 +53,27 @@ object RecreatorEngine {
     /** A WAV no bigger than this holds no sound. */
     private const val WAV_HEADER_BYTES = 100L
 
+    /** An edit to recreate, and the project it becomes. */
+    data class Reference(val projectId: String, val name: String, val uri: Uri)
+
     data class RecreateRequest(
         val jobId: String,
-        val projectId: String,
-        val name: String,
-        val refUri: Uri,
+        val refs: List<Reference>,
         val ogUris: List<Uri>,
         val preset: QualityPreset,
         val aspect: OutputAspect = OutputAspect.SQUARE,
         val cropMode: CropMode,
         val audioMode: AudioMode,
         val autoTiming: Boolean = true,
+    )
+
+    /** A run's videos, copied in and looked over. */
+    class Prepared(
+        /** By project. A reference that can't be opened mustn't stop the others. */
+        val refs: Map<String, Result<File>>,
+        val sources: List<SourceMeta>,
+        /** One for the whole run, so the originals are only read through once. */
+        val matcher: ShotMatcher,
     )
 
     data class RecreateResult(
@@ -146,27 +156,36 @@ object RecreatorEngine {
         return meta.durationSec <= 0.1 && meta.videoCodec.lowercase() in setOf("mjpeg", "png", "webp", "bmp", "heif", "av1")
     }
 
-    /** Works out which part of which source each shot of the meme came from. */
-    suspend fun buildPlan(
+    /**
+     * Copies in everything a run needs. All of it up front: a long run can outlast
+     * the permission to read the files that were picked.
+     */
+    suspend fun prepare(
         context: Context,
         req: RecreateRequest,
         onProgress: (percent: Float, stage: String, log: String) -> Unit,
-    ): EditPlan {
-        RecreatorProjects.cleanUp(context, openId = req.projectId)
-        val inputsDir = RecreatorProjects.inputs(context, req.projectId)
-        checkSpace(context, req.ogUris + req.refUri, inputsDir)
+    ): Prepared {
+        RecreatorProjects.cleanUp(context)
+        val originalsDir = RecreatorProjects.originals(context, req.jobId)
+        checkSpace(context, req.ogUris + req.refs.map { it.uri }, originalsDir)
 
         onProgress(2f, "Preparing media…", "[1/5] Preparing reference and OG source(s)…")
-        val refLocal = copyUriToWork(context, req.refUri, File(inputsDir, "ref_input.mp4"))
-        val refMeta = FfmpegRunner.probeVideo(context, req.jobId, refLocal.absolutePath)
-        onProgress(6f, "Probed reference", "      Reference: ${refMeta.width}x${refMeta.height}, ${"%.2f".format(refMeta.durationSec)}s, audio=${refMeta.audioCodec.ifBlank { "none" }}")
+        val refs = req.refs.associate { ref ->
+            ref.projectId to try {
+                val dest = File(RecreatorProjects.inputs(context, ref.projectId), "ref_input.mp4")
+                Result.success(copyUriToWork(context, ref.uri, dest))
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                Result.failure(e)
+            }
+        }
 
         val sources = mutableListOf<SourceMeta>()
         req.ogUris.forEachIndexed { idx, uri ->
             val mime = runCatching { context.contentResolver.getType(uri).orEmpty() }.getOrDefault("")
             val name = queryDisplayName(context, uri, if (mime.startsWith("image/")) "og_$idx.jpg" else "og_$idx.mp4")
             val ext = resolveSourceExtension(context, uri, name, mime)
-            val local = copyUriToWork(context, uri, File(inputsDir, "og_${idx}.$ext"))
+            val local = copyUriToWork(context, uri, File(originalsDir, "og_${idx}.$ext"))
             val meta = FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath)
             val isImg = isImageSource(ext, mime, meta)
             val ab = if (isImg) {
@@ -189,7 +208,7 @@ object RecreatorEngine {
                 path = local.absolutePath,
                 width = meta.width,
                 height = meta.height,
-                fps = if (isImg) refMeta.fps else meta.fps,
+                fps = meta.fps,
                 durationSec = if (isImg) 0.0 else meta.durationSec,
                 hasAudio = if (isImg) false else meta.hasAudio,
                 activeBox = ab,
@@ -214,7 +233,23 @@ object RecreatorEngine {
             },
             log = onProgress,
         )
-        val matched = matcher.match(refMeta, sources, req.autoTiming)
+        return Prepared(refs, sources, matcher)
+    }
+
+    /** Works out which part of which source each shot of the meme came from. */
+    suspend fun buildPlan(
+        context: Context,
+        req: RecreateRequest,
+        ref: Reference,
+        prepared: Prepared,
+        onProgress: (percent: Float, stage: String, log: String) -> Unit,
+    ): EditPlan {
+        val refLocal = prepared.refs.getValue(ref.projectId).getOrThrow()
+        val refMeta = FfmpegRunner.probeVideo(context, req.jobId, refLocal.absolutePath)
+        onProgress(18f, "Probed reference", "      Reference: ${refMeta.width}x${refMeta.height}, ${"%.2f".format(refMeta.durationSec)}s, audio=${refMeta.audioCodec.ifBlank { "none" }}")
+        // A still has no frame rate of its own.
+        val sources = prepared.sources.map { if (it.isImage) it.copy(fps = refMeta.fps) else it }
+        val matched = prepared.matcher.match(refMeta, sources, req.autoTiming)
 
         val plan = EditPlan(
             refPath = refMeta.path,
@@ -238,7 +273,7 @@ object RecreatorEngine {
             ),
             shots = matched.shots,
         )
-        RecreatorProjects.save(context, req.projectId, plan, name = req.name)
+        RecreatorProjects.save(context, ref.projectId, plan, name = ref.name)
         return plan
     }
 

@@ -24,6 +24,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -41,7 +42,8 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
     data class PickedVideo(val uri: Uri, val name: String)
 
     data class UiState(
-        val refVideo: PickedVideo? = null,
+        /** Each becomes its own video, all made from the same originals. */
+        val refVideos: List<PickedVideo> = emptyList(),
         val ogVideos: List<PickedVideo> = emptyList(),
         val preset: QualityPreset = QualityPreset.MAX_QUALITY,
         val aspect: OutputAspect = OutputAspect.SQUARE,
@@ -65,9 +67,9 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         viewModelScope.launch {
-            RecreatorBus.state.map { it.projectId to it.status }.distinctUntilChanged().collectLatest {
-                refreshProjects()
-            }
+            combine(RecreatorBus.state, RecreatorBus.batch) { job, batch ->
+                listOf(job.projectId, job.status) + batch.map { it.status }
+            }.distinctUntilChanged().collectLatest { refreshProjects() }
         }
         viewModelScope.launch {
             RecreatorBus.state.map { it.projectId }.distinctUntilChanged().collectLatest { clearUndo() }
@@ -98,22 +100,19 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment ?: fallback
     }
 
-    fun setRefVideo(uri: Uri) {
-        val name = displayName(uri, "reference.mp4")
-        _state.update { it.copy(refVideo = PickedVideo(uri, name)) }
+    private fun List<PickedVideo>.adding(uris: List<Uri>, fallbackName: String): List<PickedVideo> =
+        (this + uris.map { PickedVideo(it, displayName(it, fallbackName)) }).distinctBy { it.uri }
+
+    fun addRefVideos(uris: List<Uri>) {
+        _state.update { it.copy(refVideos = it.refVideos.adding(uris, "reference.mp4")) }
     }
 
-    fun clearRefVideo() {
-        _state.update { it.copy(refVideo = null) }
+    fun removeRefVideo(uri: Uri) {
+        _state.update { cur -> cur.copy(refVideos = cur.refVideos.filterNot { it.uri == uri }) }
     }
 
     fun addOgVideos(uris: List<Uri>) {
-        if (uris.isEmpty()) return
-        val added = uris.mapIndexed { i, u -> PickedVideo(u, displayName(u, "og_$i.mp4")) }
-        _state.update { cur ->
-            val existing = cur.ogVideos.map { it.uri.toString() }.toSet()
-            cur.copy(ogVideos = cur.ogVideos + added.filterNot { it.uri.toString() in existing })
-        }
+        _state.update { it.copy(ogVideos = it.ogVideos.adding(uris, "original.mp4")) }
     }
 
     fun removeOgVideo(uri: Uri) {
@@ -167,14 +166,20 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
     // Running
     // ------------------------------------------------------------------
 
-    fun startRecreate() {
+    fun startRecreate() = start(_state.value.refVideos)
+
+    /** Goes again with those of the batch that never got as far as being matched. */
+    fun retryBatch() = start(
+        RecreatorBus.batch.value.filter { it.needsRetry }.map { PickedVideo(Uri.parse(it.refUri), it.name) },
+    )
+
+    private fun start(refs: List<PickedVideo>) {
         val s = _state.value
-        val ref = s.refVideo ?: return
-        if (s.ogVideos.isEmpty()) return
+        if (refs.isEmpty() || s.ogVideos.isEmpty()) return
         _state.update { it.copy(message = null) }
         RecreatorService.startPipeline(
             context = getApplication(),
-            refUri = ref.uri,
+            refs = refs.map { it.uri to it.name.substringBeforeLast('.').ifBlank { it.name } },
             ogUris = s.ogVideos.map { it.uri },
             preset = s.preset,
             aspect = s.aspect,
@@ -182,8 +187,22 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
             audioMode = s.audioMode,
             autoTiming = s.autoTiming,
             reviewFirst = s.reviewFirst,
-            name = ref.name.substringBeforeLast('.').ifBlank { ref.name },
         )
+    }
+
+    /** Renders everything in the batch that's matched and has no shots missing. */
+    fun renderBatch() {
+        val job = RecreatorBus.state.value
+        if (job.status == RecreatorBus.Status.RUNNING) return
+        val ids = RecreatorBus.batch.value.filter { it.canRender }.map { it.id }
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            // Each is read back from disk, and the last edit may still be waiting to be saved.
+            if (job.projectId != null && job.plan != null) withContext(Dispatchers.IO) {
+                runCatching { RecreatorProjects.save(getApplication(), job.projectId, job.plan) }
+            }
+            RecreatorService.startBatchRender(getApplication(), ids)
+        }
     }
 
     fun cancelRecreate() {
@@ -286,8 +305,7 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteProject(id: String) {
-        val job = RecreatorBus.state.value
-        if (job.status == RecreatorBus.Status.RUNNING && job.projectId == id) return
+        if (RecreatorBus.state.value.status == RecreatorBus.Status.RUNNING) return
         RecreatorBus.close(id)
         viewModelScope.launch {
             withContext(NonCancellable + Dispatchers.IO) { RecreatorProjects.delete(getApplication(), id) }

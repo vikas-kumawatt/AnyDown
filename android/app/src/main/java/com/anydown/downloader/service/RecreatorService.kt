@@ -10,15 +10,19 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.anydown.downloader.MainActivity
 import com.anydown.downloader.R
 import com.anydown.downloader.data.FfmpegRunner
 import com.anydown.downloader.data.RecreatorEngine
+import com.anydown.downloader.data.RecreatorProjects
 import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
+import com.anydown.downloader.domain.recreator.RecreatorModels.EditPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.OutputAspect
 import com.anydown.downloader.domain.recreator.RecreatorModels.QualityPreset
+import com.anydown.downloader.service.RecreatorBus.ItemStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,11 +30,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+
+private typealias Progress = (percent: Float, stage: String, log: String) -> Unit
 
 /**
  * Foreground service for Meme Compilation Recreator so Android doesn't kill
@@ -45,10 +53,11 @@ class RecreatorService : Service() {
 
         const val ACTION_RUN = "com.anydown.downloader.RECREATE_RUN"
         const val ACTION_RERENDER = "com.anydown.downloader.RECREATE_RERENDER"
+        const val ACTION_RENDER_BATCH = "com.anydown.downloader.RECREATE_RENDER_BATCH"
         const val ACTION_CANCEL = "com.anydown.downloader.RECREATE_CANCEL"
 
         private const val EXTRA_JOB_ID = "jobId"
-        private const val EXTRA_REF_URI = "refUri"
+        private const val EXTRA_REF_URIS = "refUris"
         private const val EXTRA_OG_URIS = "ogUris"
         private const val EXTRA_PRESET = "preset"
         private const val EXTRA_ASPECT = "aspect"
@@ -56,7 +65,11 @@ class RecreatorService : Service() {
         private const val EXTRA_AUDIO_MODE = "audioMode"
         private const val EXTRA_AUTO_TIMING = "autoTiming"
         private const val EXTRA_REVIEW = "review"
-        private const val EXTRA_NAME = "name"
+        private const val EXTRA_NAMES = "names"
+        private const val EXTRA_PROJECT_IDS = "projectIds"
+
+        /** Longer than any run Android allows; only there in case one hangs. */
+        private const val MAX_AWAKE_MS = 12 * 60 * 60 * 1000L
 
         /**
          * Jobs share one working folder. Held process-wide because a stopped job
@@ -66,7 +79,8 @@ class RecreatorService : Service() {
 
         fun startPipeline(
             context: Context,
-            refUri: Uri,
+            /** Each with the name its project gets. */
+            refs: List<Pair<Uri, String>>,
             ogUris: List<Uri>,
             preset: QualityPreset,
             aspect: OutputAspect = OutputAspect.SQUARE,
@@ -74,14 +88,21 @@ class RecreatorService : Service() {
             audioMode: AudioMode,
             autoTiming: Boolean = true,
             reviewFirst: Boolean = false,
-            name: String = "Untitled",
         ): String {
             val jobId = "rec-${System.currentTimeMillis()}"
-            RecreatorBus.reset(jobId, "Preparing…")
+            if (refs.size == 1) {
+                RecreatorBus.reset(jobId, "Preparing…")
+            } else {
+                val items = refs.mapIndexed { i, (uri, name) ->
+                    RecreatorBus.BatchItem(projectId(jobId, i), name, uri.toString())
+                }
+                RecreatorBus.startBatch(jobId, items, "Preparing…")
+            }
             val intent = Intent(context, RecreatorService::class.java).apply {
                 action = ACTION_RUN
                 putExtra(EXTRA_JOB_ID, jobId)
-                putExtra(EXTRA_REF_URI, refUri.toString())
+                putStringArrayListExtra(EXTRA_REF_URIS, ArrayList(refs.map { it.first.toString() }))
+                putStringArrayListExtra(EXTRA_NAMES, ArrayList(refs.map { it.second }))
                 putStringArrayListExtra(EXTRA_OG_URIS, ArrayList(ogUris.map { it.toString() }))
                 putExtra(EXTRA_PRESET, preset.name)
                 putExtra(EXTRA_ASPECT, aspect.name)
@@ -89,10 +110,23 @@ class RecreatorService : Service() {
                 putExtra(EXTRA_AUDIO_MODE, audioMode.name)
                 putExtra(EXTRA_AUTO_TIMING, autoTiming)
                 putExtra(EXTRA_REVIEW, reviewFirst)
-                putExtra(EXTRA_NAME, name)
             }
             startForegroundCompat(context, intent)
             return jobId
+        }
+
+        private fun projectId(jobId: String, index: Int) = "$jobId-${index + 1}"
+
+        /** Renders projects of the current batch, one after another. */
+        fun startBatchRender(context: Context, projectIds: List<String>) {
+            val jobId = "rerender-${System.currentTimeMillis()}"
+            RecreatorBus.startBatchRender(jobId, projectIds, "Rendering…")
+            val intent = Intent(context, RecreatorService::class.java).apply {
+                action = ACTION_RENDER_BATCH
+                putExtra(EXTRA_JOB_ID, jobId)
+                putStringArrayListExtra(EXTRA_PROJECT_IDS, ArrayList(projectIds))
+            }
+            startForegroundCompat(context, intent)
         }
 
         fun startRerender(context: Context): String {
@@ -127,6 +161,9 @@ class RecreatorService : Service() {
     @Volatile private var activeJobId: String? = null
     private var lastStartId = 0
 
+    /** Such as "2 of 5 · ", for in front of what's being done. Only the job holding [workLock] sets it. */
+    @Volatile private var batchCount = ""
+
     private val notifications: NotificationManager
         get() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
@@ -149,9 +186,10 @@ class RecreatorService : Service() {
             ACTION_RUN -> {
                 startForeground(FOREGROUND_ID, buildNotification("Recreating video…", 0))
                 val jobId = intent.getStringExtra(EXTRA_JOB_ID)
-                val refStr = intent.getStringExtra(EXTRA_REF_URI)
+                val refStrs = intent.getStringArrayListExtra(EXTRA_REF_URIS).orEmpty()
+                val names = intent.getStringArrayListExtra(EXTRA_NAMES).orEmpty()
                 val ogStrs = intent.getStringArrayListExtra(EXTRA_OG_URIS).orEmpty()
-                if (jobId == null || refStr == null || ogStrs.isEmpty()) {
+                if (jobId == null || refStrs.isEmpty() || ogStrs.isEmpty()) {
                     RecreatorBus.fail("Missing reference or OG source(s).")
                     if (activeJobId == null) stopWork()
                     return START_NOT_STICKY
@@ -170,31 +208,39 @@ class RecreatorService : Service() {
                 }.getOrDefault(AudioMode.REF)
                 val autoTiming = intent.getBooleanExtra(EXTRA_AUTO_TIMING, true)
                 val reviewFirst = intent.getBooleanExtra(EXTRA_REVIEW, false)
-                val name = intent.getStringExtra(EXTRA_NAME) ?: "Untitled"
-                // One project per run, so the job's own id names it.
-                val projectId = jobId
-
+                val req = RecreatorEngine.RecreateRequest(
+                    jobId = jobId,
+                    refs = refStrs.mapIndexed { i, uri ->
+                        RecreatorEngine.Reference(projectId(jobId, i), names.getOrElse(i) { "Untitled" }, Uri.parse(uri))
+                    },
+                    ogUris = ogStrs.map(Uri::parse),
+                    preset = preset,
+                    aspect = aspect,
+                    cropMode = cropMode,
+                    audioMode = audioMode,
+                    autoTiming = autoTiming,
+                )
                 launchJob(jobId, "Recreate failed.") { onProgress ->
-                    val plan = RecreatorEngine.buildPlan(
-                        context = this@RecreatorService,
-                        req = RecreatorEngine.RecreateRequest(
-                            jobId = jobId,
-                            projectId = projectId,
-                            name = name,
-                            refUri = Uri.parse(refStr),
-                            ogUris = ogStrs.map(Uri::parse),
-                            preset = preset,
-                            aspect = aspect,
-                            cropMode = cropMode,
-                            audioMode = audioMode,
-                            autoTiming = autoTiming,
-                        ),
-                        onProgress = onProgress,
-                    )
-                    RecreatorBus.planReady(plan, projectId, name, jobId)
-                    // Shots that aren't in the originals need a person, whatever was asked for.
-                    if (reviewFirst || plan.shots.any { it.isMissing }) null
-                    else RecreatorEngine.renderPlan(this@RecreatorService, jobId, projectId, plan, onProgress)
+                    if (req.refs.size == 1) recreateOne(req, reviewFirst, onProgress)
+                    else recreateBatch(req, reviewFirst, onProgress)
+                }
+            }
+
+            ACTION_RENDER_BATCH -> {
+                startForeground(FOREGROUND_ID, buildNotification("Rendering videos…", 0))
+                val jobId = intent.getStringExtra(EXTRA_JOB_ID)
+                val ids = intent.getStringArrayListExtra(EXTRA_PROJECT_IDS).orEmpty()
+                if (jobId == null || ids.isEmpty()) {
+                    RecreatorBus.fail("Nothing to render.")
+                    if (activeJobId == null) stopWork()
+                    return START_NOT_STICKY
+                }
+                launchJob(jobId, "Render failed.") { onProgress ->
+                    runBatch(jobId, ids) { id ->
+                        val project = RecreatorProjects.load(this@RecreatorService, id)
+                            ?: error("Its files are missing or damaged.")
+                        renderItem(jobId, id, project.plan, onProgress)
+                    }
                 }
             }
 
@@ -209,50 +255,107 @@ class RecreatorService : Service() {
                     return START_NOT_STICKY
                 }
                 launchJob(jobId, "Re-render failed.") { onProgress ->
-                    RecreatorEngine.renderPlan(
-                        context = this@RecreatorService,
-                        jobId = jobId,
-                        projectId = projectId,
-                        plan = plan,
-                        onProgress = onProgress,
-                    )
+                    showFinished(jobId, RecreatorEngine.renderPlan(this@RecreatorService, jobId, projectId, plan, onProgress))
                 }
             }
         }
         return START_NOT_STICKY
     }
 
-    /** [block] returns null when it stops short of rendering, for review. */
+    /** Shots that aren't in the originals need a person, whatever was asked for. */
+    private fun needsReview(plan: EditPlan, reviewFirst: Boolean) = reviewFirst || plan.shots.any { it.isMissing }
+
+    private suspend fun recreateOne(req: RecreatorEngine.RecreateRequest, reviewFirst: Boolean, onProgress: Progress) {
+        val ref = req.refs.single()
+        val prepared = RecreatorEngine.prepare(this, req, onProgress)
+        val plan = RecreatorEngine.buildPlan(this, req, ref, prepared, onProgress)
+        RecreatorBus.planReady(plan, ref.projectId, ref.name, req.jobId)
+        if (needsReview(plan, reviewFirst)) {
+            RecreatorBus.review(req.jobId)
+            notifyResult(req.jobId, "Shots are ready to check", "Tap to look them over, then render.")
+        } else {
+            showFinished(req.jobId, RecreatorEngine.renderPlan(this, req.jobId, ref.projectId, plan, onProgress))
+        }
+    }
+
+    private fun showFinished(jobId: String, res: RecreatorEngine.RecreateResult) {
+        RecreatorBus.complete(
+            plan = res.plan,
+            outputPath = res.outputPath,
+            verifyGridPath = res.verifyGridPath,
+            durationSec = res.durationSec,
+            refDurationSec = res.refDurationSec,
+            jobId = jobId,
+        )
+        notifyResult(jobId, "Your video is ready", File(res.outputPath).name)
+    }
+
+    private suspend fun recreateBatch(req: RecreatorEngine.RecreateRequest, reviewFirst: Boolean, onProgress: Progress) {
+        val jobId = req.jobId
+        val prepared = RecreatorEngine.prepare(this, req, onProgress)
+        val refs = req.refs.associateBy { it.projectId }
+        runBatch(jobId, refs.keys.toList()) { id ->
+            val plan = RecreatorEngine.buildPlan(this, req, refs.getValue(id), prepared, onProgress)
+            RecreatorBus.updateItem(jobId, id) { item ->
+                item.copy(isMatched = true, missing = plan.shots.count { it.isMissing })
+            }
+            if (needsReview(plan, reviewFirst)) RecreatorBus.updateItem(jobId, id) { it.copy(status = ItemStatus.REVIEW) }
+            else renderItem(jobId, id, plan, onProgress)
+        }
+    }
+
+    private suspend fun renderItem(jobId: String, id: String, plan: EditPlan, onProgress: Progress) {
+        val res = RecreatorEngine.renderPlan(this, jobId, id, plan, onProgress)
+        // Kept for the open project only, or a batch would fill the phone with them.
+        RecreatorProjects.dropSegments(this, id)
+        RecreatorBus.updateItem(jobId, id) { it.copy(status = ItemStatus.DONE, outputPath = res.outputPath) }
+    }
+
+    /** One after another. A video that fails is noted, and the rest carry on. */
+    private suspend fun runBatch(jobId: String, ids: List<String>, work: suspend (id: String) -> Unit) {
+        ids.forEachIndexed { i, id ->
+            if (ids.size > 1) batchCount = "${i + 1} of ${ids.size} · "
+            RecreatorBus.updateItem(jobId, id) { it.copy(status = ItemStatus.RUNNING) }
+            try {
+                work(id)
+            } catch (e: Exception) {
+                // Stopping kills ffmpeg, which looks like any other failure.
+                currentCoroutineContext().ensureActive()
+                RecreatorBus.updateItem(jobId, id) { it.copy(status = ItemStatus.FAILED, error = e.message ?: "Something went wrong.") }
+            }
+        }
+        RecreatorBus.batchFinished(jobId)
+        val items = RecreatorBus.batch.value
+        val title = if (items.any { it.status == ItemStatus.REVIEW }) "Videos are ready to check" else "Your videos are done"
+        notifyResult(jobId, title, RecreatorBus.summary(items))
+    }
+
     private fun launchJob(
         jobId: String,
         failMessage: String,
-        block: suspend (onProgress: (Float, String, String) -> Unit) -> RecreatorEngine.RecreateResult?,
+        block: suspend (onProgress: Progress) -> Unit,
     ) {
         stopCurrentJob()
         activeJobId = jobId
         currentJob = scope.launch {
             try {
-                val res = workLock.withLock {
-                    block { pct, stage, log ->
-                        RecreatorBus.progress(pct, stage, log, jobId)
-                        if (activeJobId == jobId) {
-                            notifications.notify(FOREGROUND_ID, buildNotification(stage, pct.toInt()))
+                workLock.withLock {
+                    // Otherwise the phone dozes off partway once its screen is off.
+                    val awake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AnyDown:recreate")
+                    awake.acquire(MAX_AWAKE_MS)
+                    batchCount = ""
+                    try {
+                        block { pct, step, log ->
+                            val stage = batchCount + step
+                            RecreatorBus.progress(pct, stage, log, jobId)
+                            if (activeJobId == jobId) {
+                                notifications.notify(FOREGROUND_ID, buildNotification(stage, pct.toInt()))
+                            }
                         }
+                    } finally {
+                        if (awake.isHeld) awake.release()
                     }
-                }
-                if (res == null) {
-                    RecreatorBus.review(jobId)
-                    notifyResult(jobId, "Shots are ready to check", "Tap to look them over, then render.")
-                } else {
-                    RecreatorBus.complete(
-                        plan = res.plan,
-                        outputPath = res.outputPath,
-                        verifyGridPath = res.verifyGridPath,
-                        durationSec = res.durationSec,
-                        refDurationSec = res.refDurationSec,
-                        jobId = jobId,
-                    )
-                    notifyResult(jobId, "Your video is ready", File(res.outputPath).name)
                 }
             } catch (e: CancellationException) {
                 throw e

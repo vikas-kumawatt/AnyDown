@@ -9,6 +9,7 @@
          process partway through. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Runtime permission on Android 13+; the service notification needs it. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 

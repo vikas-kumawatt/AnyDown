@@ -110,6 +110,10 @@ time or the crop, split, join or remove shots, then render. Later changes only
 re-render the shots they touch. Projects are kept in the app, with copies of
 their videos, until you delete them.
 
+Pick several references cut from the same originals and each becomes its own
+video. They're done one after another, and one that fails or needs checking
+doesn't hold up the rest. The originals are copied and read only once.
+
 Downloads run in a foreground service with a progress notification. That isn't
 decoration: Android freezes background processes, and without it any download
 longer than a few seconds dies as soon as you leave the app.
