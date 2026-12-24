@@ -177,6 +177,53 @@ class ShotMatcherTest {
         shots.getValue("second").single().isAt(26.5, 28.5)
     }
 
+    /** A new place every 5 seconds, which the camera drifts across. */
+    private fun place(seed: Int, x: Double, y: Double, t: Double): IntArray {
+        val r = Random(seed)
+        val l = 110 + List(6) { sin((r.nextDouble() - 0.5) * 40 * (x + t * 0.1) + (r.nextDouble() - 0.5) * 24 * y + r.nextDouble() * 6) }.sum() * 22
+        return intArrayOf(l.toInt(), (l * 0.9).toInt(), (l * 0.8).toInt())
+    }
+
+    @Test
+    fun `scenes between a long film's keyframes are found without reading all of it`() {
+        val colour = { x: Double, y: Double, t: Double -> place((t / 5).toInt() + 1, x, y, t % 5) }
+        val film = Clip(640, 360, 1500.0, colour)
+        val meta = ogMeta.copy(durationSec = 1500.0, fps = 10.0)
+        // The scene from 960 s has a keyframe. The one from 970 s doesn't, and the last isn't in the film.
+        val ref = Clip(640, 360, 6.0) { x, y, t ->
+            when {
+                t < 2 -> colour(x, y, 961.0 + t)
+                t < 4 -> colour(x, y, 970.5 + t - 2)
+                else -> place(9001, x, y, t - 4)
+            }
+        }
+        val source = reader(mapOf("ref" to ref, "film" to film))
+        val stretches = mutableListOf<Double>()
+        val matcher = ShotMatcher({ path, w, h, fps, start, length, crop, skip, max, onFrame ->
+            if (skip == "nokey") {
+                // One every 8 seconds, each repeated until the next.
+                var last: RgbFrame? = null
+                for (i in 0 until minOf(max, (1500 * fps).toInt())) {
+                    if (last == null || (i / fps / 8).toInt() != ((i - 1) / fps / 8).toInt()) {
+                        source.read(path, w, h, 1.0, (i / fps / 8).toInt() * 8.0, 1.0, crop, null, 1) { last = it }
+                    }
+                    onFrame(last!!)
+                }
+            } else {
+                if (path == "film") stretches += length ?: film.sec
+                source.read(path, w, h, fps, start, length, crop, skip, max, onFrame)
+            }
+        })
+        val shots = runBlocking {
+            matcher.match(VideoMeta("ref", ref.w, ref.h, 30.0, ref.sec, true, "aac", "h264"), listOf(meta.copy(path = "film")), true)
+        }.shots
+        assertEquals("$shots", 3, shots.size)
+        shots[0].isAt(961.0, 963.0)
+        shots[1].isAt(970.5, 972.5)
+        assertTrue("$shots", shots[2].isMissing)
+        assertTrue("$stretches", stretches.max() <= 150)
+    }
+
     @Test
     fun `a clip playing on through a flash stays one shot`() {
         val result = match(

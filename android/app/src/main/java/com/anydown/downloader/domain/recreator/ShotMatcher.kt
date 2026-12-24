@@ -81,20 +81,27 @@ class ShotMatcher(
     private class Indexed(
         val meta: SourceMeta,
         val box: ActiveBox,
-        val frames: List<Plane>,
+        /** Small pictures to look for a shot in, taken at [times]. */
+        val frames: Stills,
         val times: List<Double>,
         val keyframesOnly: Boolean,
         val film: Film?,
     )
 
+    /** Pictures in brightness only, a byte a pixel, so that thousands fit in memory. */
+    private class Stills(val w: Int, val h: Int, val data: List<ByteArray>) {
+        fun plane(i: Int): Plane = data[i].let { b -> Plane(w, h, FloatArray(b.size) { (b[it].toInt() and 0xFF).toFloat() }) }
+    }
+
     /**
-     * A whole original in brightness only, a byte a pixel. Every shot looks at it
-     * many times over, and decoding is by far the slowest part of looking.
+     * An original, or a stretch of a long one from [startSec]. Every shot looks at
+     * it many times over, and decoding is by far the slowest part of looking.
      */
-    private class Film(val w: Int, val h: Int, val fps: Double, val frames: List<ByteArray>) {
-        fun plane(i: Int): Plane = frames[i.coerceIn(0, frames.lastIndex)].let { b ->
-            Plane(w, h, FloatArray(b.size) { (b[it].toInt() and 0xFF).toFloat() })
-        }
+    private class Film(val fps: Double, val stills: Stills, val startSec: Double = 0.0) {
+        val lastIndex: Int get() = stills.data.lastIndex
+        val endSec: Double get() = startSec + stills.data.size / fps
+        fun index(sec: Double): Int = ((sec - startSec) * fps).roundToInt().coerceIn(0, lastIndex)
+        fun time(i: Int): Double = startSec + i / fps
     }
 
     private class Matched(
@@ -139,7 +146,7 @@ class ShotMatcher(
 
         log(26f, "Indexing OG source(s)…", "[3/5] Indexing OG frames & matching shots…")
         val indexed = sources.mapIndexed { i, src -> indexes.getOrPut(src) { index(src, sources) }.also {
-            log(28f + 6f * (i + 1) / sources.size, "Indexed ${src.id}", "      Indexed ${it.frames.size} frame(s) for ${src.id}")
+            log(28f + 6f * (i + 1) / sources.size, "Indexed ${src.id}", "      Indexed ${it.times.size} frame(s) for ${src.id}")
         } }
 
         val box = choosePictureBox(layout, ref, indexed)
@@ -161,6 +168,17 @@ class ShotMatcher(
             if (range.last == refFrames.lastIndex) max(ref.durationSec, range.first / refFps + 0.04) else (range.last + 1) / refFps,
             RefShot(refFrames.subList(range.first, range.last + 1), mask, refFps),
         )
+        val films = indexed.filter { it.keyframesOnly }
+        val been = mutableListOf<Place>()
+        val near = if (films.isEmpty()) indexed else {
+            log(40f, "Finding the scene…", "      Looking for where in the film this came from…")
+            val place = likelyPlace(cuts.map(::cut), films, been, 40f)
+            if (place != null) {
+                been += place
+                log(41f, "Reading around ${clock(place.startSec + place.lengthSec / 2)}…", "      Most likely from ${clock(place.startSec)} on")
+            }
+            indexed - films.toSet() + listOfNotNull(place?.let { read(it) })
+        }
         val matches = mutableListOf<Pair<Cut, Matched?>>()
         val pending = ArrayDeque(cuts)
         var splits = 0
@@ -168,7 +186,7 @@ class ShotMatcher(
             val range = pending.removeFirst()
             val cut = cut(range)
             val previous = matches.lastOrNull()?.second?.takeIf { it.isFound }
-            val found = matchShot(cut, indexed, previous, autoTiming)
+            val found = matchShot(cut, near, previous, autoTiming)
 
             // Part of the shot fits and the rest is somewhere else: a cut was missed.
             val split = found?.let { missedCut(cut.shot, it) }
@@ -184,7 +202,8 @@ class ShotMatcher(
                 "      Shot ${matches.size} (${"%.2f".format(cut.startSec)}s): ${describe(found)}",
             )
         }
-        lookCloser(matches, indexed.filter { it.keyframesOnly }, autoTiming)
+        for (i in matches.indices) matches[i] = matches[i].first to matches[i].second?.onWhole(films)
+        lookCloser(matches, films, been, autoTiming)
 
         val shots = mutableListOf<ShotPlan>()
         for ((cut, rough) in matches) {
@@ -206,33 +225,117 @@ class ShotMatcher(
         "not found so far, best conf=${"%.2f".format(m?.confidence ?: 0f)}"
     }
 
+    /** A stretch of a film that's worth reading in full. */
+    private class Place(val film: Indexed, val startSec: Double, val lengthSec: Double) {
+        fun has(sec: Double) = sec in startSec + 10..startSec + lengthSec - 10
+    }
+
+    /** As much as fits in memory, with [sec] in the middle. */
+    private fun placeAround(film: Indexed, sec: Double): Place {
+        val length = min(MAX_STRETCH_SEC, STRETCH_BYTES / (filmFps(film.meta) * FINE_W * planeHeight(film.box, FINE_W)))
+        return Place(film, (sec - length / 2).coerceIn(0.0, max(0.0, film.meta.durationSec - length)), length)
+    }
+
+    private suspend fun read(place: Place): Indexed? =
+        film(place.film.meta, place.film.box, place.startSec, place.lengthSec)?.let { indexed(place.film.meta, place.film.box, it) }
+
     /**
-     * Goes back for shots that weren't found in [films].
+     * Where in [films] these shots most likely came from, going by the keyframes.
      *
-     * Those are only looked at by keyframe, which can be many seconds apart, so a
-     * short shot can fall between them. It's usually near its neighbours, and
-     * looking there is far quicker than going through the whole film.
+     * One keyframe that looks like one shot means little. But an edit mostly uses
+     * a single scene, so the place where several of its shots have a lookalike is
+     * nearly always it, even when none of them is certain.
      */
-    private suspend fun lookCloser(matches: MutableList<Pair<Cut, Matched?>>, films: List<Indexed>, autoTiming: Boolean) {
-        if (films.isEmpty()) return
-        fun missing(i: Int) = matches[i].second?.isFound != true
-        suspend fun retry(i: Int, sources: List<Indexed>) {
-            val (cut, before) = matches[i]
-            val found = tryAll(cut, sources, before, autoTiming)
-            matches[i] = cut to found
-            log(70f, "Looking closer…", "      Shot ${i + 1}, looking closer: ${describe(found)}")
+    private suspend fun likelyPlace(cuts: List<Cut>, films: List<Indexed>, been: List<Place>, percent: Float): Place? {
+        var best = 0.0
+        var place: Place? = null
+        for (film in films) {
+            val length = placeAround(film, 0.0).lengthSec
+            val scores = cuts.mapIndexed { i, cut ->
+                cut.looks.getOrPut(film) {
+                    log(percent, "Finding the scene… shot ${i + 1} of ${cuts.size}", "      Comparing shot ${i + 1} with the film…")
+                    looks(cut.shot, film)
+                }
+            }
+            var from = 0.0
+            while (from < film.meta.durationSec) {
+                val within = film.times.indices.filter { film.times[it] in from..from + length * 0.8 }
+                val tops = if (within.isEmpty()) emptyList() else scores.map { s -> within.maxBy { s[it] } to s }
+                val total = tops.sumOf { (i, s) -> s[i].toDouble() }
+                val middle = tops.filter { (i, s) -> s[i] > 0 }.map { (i, _) -> film.times[i] }.let { if (it.isEmpty()) 0.0 else (it.min() + it.max()) / 2 }
+                if (total > best && been.none { it.film === film && it.has(middle) }) {
+                    best = total
+                    place = placeAround(film, middle)
+                }
+                from += length / 4
+            }
         }
-        suspend fun near(i: Int, neighbour: Int) {
-            val m = matches.getOrNull(neighbour)?.second?.takeIf { it.isFound } ?: return
-            val film = films.firstOrNull { it.meta.id == m.candidate.source.meta.id } ?: return
-            retry(i, listOf(scan(film, max(0.0, m.startSec - 70), 140.0, budget = 560)))
+        return place
+    }
+
+    /**
+     * How much more each of the film's keyframes looks like the shot than most do.
+     * A dark or blurry shot looks a bit like half the film, which says nothing.
+     */
+    private suspend fun looks(shot: RefShot, film: Indexed): FloatArray {
+        val best = FloatArray(film.times.size)
+        for (i in RecreatorVision.pickInformativeIndices(shot.frames, shot.mask, k = 2)) {
+            bestOverFrames(Template(shot.frames[i], shot.mask), film, QUICK_ZOOMS).forEachIndexed { f, (_, score) -> best[f] = max(best[f], score) }
         }
-        for (i in matches.indices) if (missing(i)) near(i, i - 1)
-        for (i in matches.indices.reversed()) if (missing(i)) near(i, i + 1)
-        if (matches.indices.none(::missing)) return
-        log(70f, "Looking closer…", "      Going through the whole film for the shots still missing. This can take a while…")
-        val swept = films.map { sweep(it, films.size) }
-        for (i in matches.indices) if (missing(i)) retry(i, swept)
+        if (best.isEmpty()) return best
+        val usual = max(0.5f, best.sorted()[(best.size - 1) * 19 / 20])
+        return FloatArray(best.size) { max(0f, best[it] - usual) }
+    }
+
+    /**
+     * Goes back for shots that weren't found in the first place looked at in [films].
+     *
+     * Always a handful of short stretches, never a whole film: reading through two
+     * hours takes a phone far longer than anyone waits.
+     */
+    private suspend fun lookCloser(
+        matches: MutableList<Pair<Cut, Matched?>>, films: List<Indexed>, been: MutableList<Place>, autoTiming: Boolean,
+    ) {
+        // Not found, or possibly only a lookalike.
+        fun unsure() = matches.indices.filter { i -> matches[i].second.let { it == null || !it.isFound || it.confidence < SURE } }
+        fun missing() = unsure().filter { matches[it].second?.isFound != true }
+        suspend fun retry(shots: List<Int>, sources: List<Indexed>) {
+            for (i in shots) {
+                log(70f, "Looking closer at shot ${i + 1}…", "      Looking closer at shot ${i + 1}…")
+                val (cut, before) = matches[i]
+                val found = tryAll(cut, sources, before, autoTiming)
+                matches[i] = cut to found?.onWhole(films)
+                log(70f, "Looking closer at shot ${i + 1}…", "      Shot ${i + 1}, looking closer: ${describe(found)}")
+            }
+        }
+        suspend fun look(place: Place) {
+            been += place
+            log(70f, "Looking closer around ${clock(place.startSec + place.lengthSec / 2)}…", "      Looking from ${clock(place.startSec)}…")
+            read(place)?.let { retry(unsure(), listOf(it)) }
+        }
+
+        repeat(MAX_LOOKS) {
+            if (missing().isNotEmpty()) likelyPlace(missing().map { matches[it].first }, films, been, 70f)?.let { look(it) }
+        }
+        if (unsure().isEmpty()) return
+        log(70f, "Looking closer…", "      Trying the closest keyframes for ${unsure().size} shot(s)…")
+        retry(unsure(), films)
+        // Next to what that found, or nearly found, is where the others may be.
+        repeat(MAX_LOOKS) {
+            val next = matches.map { it.second }.sortedByDescending { it?.confidence ?: 0f }.firstNotNullOfOrNull { m ->
+                val film = films.firstOrNull { it.meta === m?.candidate?.source?.meta }
+                if (m == null || m.confidence < NEARLY || film == null || been.any { it.film === film && it.has(m.startSec) }) null
+                else placeAround(film, m.startSec)
+            }
+            if (next != null && missing().isNotEmpty()) look(next)
+        }
+    }
+
+    /** Lets go of the stretch of film this was found in, which is big. */
+    private fun Matched.onWhole(films: List<Indexed>): Matched {
+        val whole = films.firstOrNull { it.meta === candidate.source.meta } ?: return this
+        val c = Candidate(whole, candidate.atSec, candidate.refSec, candidate.place, candidate.score)
+        return Matched(c, place, startSec, endSec, speed, reverse, freezes, fit, motion, at)
     }
 
     /** The same clip playing on, so really one shot. */
@@ -251,48 +354,80 @@ class ShotMatcher(
         val box = src.activeBox ?: ActiveBox.full(src.width, src.height)
         val h = planeHeight(box, COARSE_W)
         if (src.isImage) {
-            val frame = read(src.path, FINE_W, planeHeight(box, FINE_W), 0.0, 0.0, null, null, null, 1).map { Plane.of(it) }
-            val film = Film(FINE_W, planeHeight(box, FINE_W), 1.0, frame.map(::bytes))
-            return Indexed(src, box, frame.map { it.resized(COARSE_W, h) }, frame.map { 0.0 }, false, film)
+            val fineH = planeHeight(box, FINE_W)
+            val frame = read(src.path, FINE_W, fineH, 0.0, 0.0, null, null, null, 1).map { Plane.of(it) }
+            return Indexed(
+                src, box, Stills(COARSE_W, h, frame.map { bytes(it.resized(COARSE_W, h)) }), frame.map { 0.0 }, false,
+                Film(1.0, Stills(FINE_W, fineH, frame.map(::bytes))),
+            )
         }
-        film(src, box, all)?.let { film ->
-            val fps = min(4.0, 400 / src.durationSec.coerceAtLeast(0.1))
-            val times = generateSequence(0.0) { it + 1 / fps }.takeWhile { it < film.frames.size / film.fps }.toList()
-            return Indexed(src, box, times.map { film.plane((it * film.fps).roundToInt()).resized(COARSE_W, h) }, times, false, film)
+        val seconds = all.filter { !it.isImage }.sumOf { it.durationSec * filmFps(it) }
+        if (seconds * FINE_W * planeHeight(box, FINE_W) <= FILM_BYTES) {
+            film(src, box, 0.0, null)?.let { return indexed(src, box, it) }
         }
         val long = src.durationSec >= LONG_SEC
-        val longCount = all.count { !it.isImage && it.durationSec >= LONG_SEC }.coerceAtLeast(1)
-        val budget = if (long) {
-            RecreatorSampling.frameBudget(COARSE_W, h, INDEX_BYTES / longCount, min = 200, max = 1400)
-        } else 400
-        val fps = RecreatorSampling.evenFps(src.durationSec, budget, maxFps = 4.0)
-        // Decoding every frame of a film would take longer than the rest put together.
-        val frames = read(src.path, COARSE_W, h, fps, 0.0, null, box, if (long) "nokey" else null, budget)
-        return Indexed(
-            src, box, frames.map { Plane.of(it) },
-            RecreatorSampling.frameTimes(frames.size, fps, 0.0, src.durationSec), long, null,
-        )
+        if (!long) {
+            val fps = RecreatorSampling.evenFps(src.durationSec, 400, maxFps = 4.0)
+            val frames = read(src.path, COARSE_W, h, fps, 0.0, null, box, null, 400).map { bytes(Plane.of(it)) }
+            return Indexed(
+                src, box, Stills(COARSE_W, h, frames),
+                RecreatorSampling.frameTimes(frames.size, fps, 0.0, src.durationSec), false, null,
+            )
+        }
+
+        // Decoding every frame of a film would take longer than the rest put together,
+        // but its keyframes are quick. Every one is kept: they tend to fall on cuts,
+        // so leaving some out means whole scenes are never seen.
+        val films = all.count { !it.isImage && it.durationSec >= LONG_SEC }
+        val budget = (INDEX_BYTES / films / (COARSE_W * h)).toInt()
+        val fps = RecreatorSampling.evenFps(src.durationSec, budget, maxFps = 2.0)
+        val frames = ArrayList<ByteArray>()
+        val times = ArrayList<Double>()
+        var last: ByteArray? = null
+        var count = 0
+        val tenth = max(1, (src.durationSec * fps / 10).toInt())
+        reader.read(src.path, COARSE_W, h, fps, 0.0, null, box, "nokey", budget) { frame ->
+            // Each is repeated until the next one.
+            if (last?.contentEquals(frame.data) != true) {
+                frames += bytes(Plane.of(frame))
+                times += count / fps
+            }
+            last = frame.data
+            if (++count % tenth == 0) log(28f, "Reading the film… ${min(100, count / tenth * 10)}%", "      Read up to ${clock(count / fps)}")
+        }
+        return Indexed(src, box, Stills(COARSE_W, h, frames), times, true, null)
     }
 
-    /** The whole of [src], if all the originals together are short enough to hold. */
-    private suspend fun film(src: SourceMeta, box: ActiveBox, all: List<SourceMeta>): Film? {
+    private fun filmFps(src: SourceMeta) = src.fps.coerceIn(5.0, 30.0)
+
+    /** All of [src], or a stretch of it. */
+    private suspend fun film(src: SourceMeta, box: ActiveBox, from: Double, lengthSec: Double?): Film? {
         val h = planeHeight(box, FINE_W)
-        val fps = src.fps.coerceIn(5.0, 30.0)
-        val total = all.filter { !it.isImage }.sumOf { it.durationSec * it.fps.coerceIn(5.0, 30.0) } * FINE_W * h
-        if (total > FILM_BYTES) return null
+        val fps = filmFps(src)
         val frames = ArrayList<ByteArray>()
-        reader.read(src.path, FINE_W, h, fps, 0.0, null, box, null, Int.MAX_VALUE) { frames += bytes(Plane.of(it)) }
-        return if (frames.isEmpty()) null else Film(FINE_W, h, fps, frames)
+        reader.read(src.path, FINE_W, h, fps, from, lengthSec, box, null, Int.MAX_VALUE) { frames += bytes(Plane.of(it)) }
+        return if (frames.isEmpty()) null else Film(fps, Stills(FINE_W, h, frames), from)
+    }
+
+    private fun indexed(src: SourceMeta, box: ActiveBox, film: Film): Indexed {
+        val h = planeHeight(box, COARSE_W)
+        val length = film.endSec - film.startSec
+        val fps = min(4.0, 400 / length.coerceAtLeast(0.1))
+        val picks = generateSequence(0.0) { it + 1 / fps }.takeWhile { it < length }.map { film.index(film.startSec + it) }.toList()
+        val frames = picks.map { bytes(film.stills.plane(it).resized(COARSE_W, h)) }
+        return Indexed(src, box, Stills(COARSE_W, h, frames), picks.map(film::time), false, film)
     }
 
     /** Brightness between two moments, as close to [fps] as there is. */
     private suspend fun window(src: Indexed, from: Double, to: Double, fps: Double, maxFrames: Int): Pair<List<Plane>, DoubleArray> {
         val film = src.film
-        if (film != null) {
+        // A stretch of a film may not reach far enough; the whole of a short one always does.
+        val covers = film != null && (film.startSec == 0.0 || from >= film.startSec) &&
+            (to <= film.endSec || film.endSec >= src.meta.durationSec - 0.5)
+        if (film != null && covers) {
             val step = max(1, (film.fps / fps).roundToInt())
-            val first = (from * film.fps).roundToInt().coerceIn(0, film.frames.lastIndex)
-            val picks = (first..min(film.frames.lastIndex, (to * film.fps).roundToInt()) step step).take(maxFrames)
-            return picks.map(film::plane) to DoubleArray(picks.size) { picks[it] / film.fps }
+            val picks = (film.index(from)..film.index(to) step step).take(maxFrames)
+            return picks.map(film.stills::plane) to DoubleArray(picks.size) { film.time(picks[it]) }
         }
         val frames = read(src.meta.path, FINE_W, planeHeight(src.box, FINE_W), fps, from, to - from, src.box, null, maxFrames)
         return frames.map { Plane.of(it) } to DoubleArray(frames.size) { from + it / fps }
@@ -315,7 +450,7 @@ class ShotMatcher(
                 // aren't in the originals, and those say nothing about the box.
                 val evidence = chosen.sumOf { i ->
                     val tpl = Template(crops[i], mask)
-                    val best = indexed.maxOfOrNull { src -> bestOverFrames(tpl, src, QUICK_ZOOMS, everyNth = 2).maxOfOrNull { it.second } ?: 0f } ?: 0f
+                    val best = indexed.maxOfOrNull { src -> bestOverFrames(tpl, src, QUICK_ZOOMS, everyNth = max(2, src.times.size / 700)).maxOfOrNull { it.second } ?: 0f } ?: 0f
                     max(0.0, best - 0.5)
                 }
                 b to evidence
@@ -340,6 +475,9 @@ class ShotMatcher(
 
     private class Cut(val startSec: Double, val endSec: Double, val shot: RefShot) {
         val durationSec: Double get() = endSec - startSec
+
+        /** How much each keyframe of a film looks like this, once worked out. */
+        val looks = HashMap<Indexed, FloatArray>()
     }
 
     /** The frames of one shot, thinned to what the comparisons need. */
@@ -386,10 +524,13 @@ class ShotMatcher(
             // Compared by where the shot would start, so three frames of the same
             // true match count once.
             if (candidates.none { it.source === c.source && abs((it.atSec - it.refSec) - (c.atSec - c.refSec)) < gap }) candidates += c
-            if (candidates.size >= SHORTLIST) break
+            if (candidates.size >= LONGLIST) break
         }
+        val shortlist = if (sources.none { it.keyframesOnly }) candidates.take(SHORTLIST)
+        // Out of thousands of keyframes, plenty look alike at a glance.
+        else candidates.map { it to closeness(shot, it) }.sortedByDescending { it.second }.take(FILM_SHORTLIST).map { it.first }
         var best = before
-        for (c in candidates) {
+        for (c in shortlist) {
             currentCoroutineContext().ensureActive()
             val m = refine(shot, cut.durationSec, c, autoTiming) ?: continue
             if (best == null || m.rank > best.rank) best = m
@@ -397,6 +538,13 @@ class ShotMatcher(
             if (c.source.film == null && best.confidence > 0.93f) break
         }
         return best
+    }
+
+    /** How well the picture [c] was spotted in fits up close. */
+    private fun closeness(shot: RefShot, c: Candidate): Float {
+        val anchor = shot.times.indices.minByOrNull { abs(shot.times[it] - c.refSec) } ?: return 0f
+        val sums = Sums(c.source.frames.plane(c.source.times.indexOf(c.atSec)))
+        return shot.fit(anchor, shot.grid.original(sums, settle(shot, listOf(anchor), listOf(sums), c.place), shot.gridMask))
     }
 
     /** [previous] simply continuing, for when a flash or fast move was taken for a cut. */
@@ -416,34 +564,13 @@ class ShotMatcher(
         )
     }
 
-    /** A second look at a film between its keyframes. Slow, so a last resort. */
-    private suspend fun sweep(src: Indexed, filmCount: Int): Indexed {
-        val budget = RecreatorSampling.frameBudget(
-            COARSE_W, planeHeight(src.box, COARSE_W), INDEX_BYTES / filmCount, min = 200, max = 1400,
-        )
-        // Halfway between the first look's samples.
-        val step = src.meta.durationSec / budget
-        return scan(src, step / 2, src.meta.durationSec, budget, "noref")
-    }
-
-    private suspend fun scan(src: Indexed, from: Double, lengthSec: Double, budget: Int, skipFrame: String? = null): Indexed {
-        val fps = RecreatorSampling.evenFps(min(lengthSec, src.meta.durationSec - from), budget, maxFps = 4.0)
-        val frames = read(
-            src.meta.path, COARSE_W, planeHeight(src.box, COARSE_W), fps, from, lengthSec, src.box, skipFrame, budget,
-        )
-        return Indexed(
-            src.meta, src.box, frames.map { Plane.of(it) },
-            RecreatorSampling.frameTimes(frames.size, fps, from, src.meta.durationSec), false, null,
-        )
-    }
-
     /** Settles the crop and timing around [c], and says how well it fits. */
     private suspend fun refine(shot: RefShot, durationSec: Double, c: Candidate, autoTiming: Boolean): Matched? {
         val src = c.source
         val anchor = shot.times.indices.minByOrNull { abs(shot.times[it] - c.refSec) } ?: return null
 
         if (src.meta.isImage) {
-            val sums = Sums(src.film?.plane(0) ?: return null)
+            val sums = Sums(src.film?.stills?.plane(0) ?: return null)
             val place = settle(shot, listOf(anchor), listOf(sums), c.place)
             val v = shot.grid.original(sums, place, shot.gridMask)
             return Matched(c, place, 0.0, durationSec, 1.0, false, emptyList(), shot.times.indices.map { shot.fit(it, v) }) { 0.0 }
@@ -723,11 +850,10 @@ class ShotMatcher(
 
     private suspend fun bestOverFrames(tpl: Template, src: Indexed, zooms: DoubleArray, everyNth: Int = 1): List<Pair<Placement, Float>> =
         withContext(Dispatchers.Default) {
-            if (src.frames.isEmpty()) return@withContext emptyList()
-            val scaled = zooms.toList().mapNotNull { tpl.at(it, src.frames.first().w, src.frames.first().h) }
+            val scaled = zooms.toList().mapNotNull { tpl.at(it, src.frames.w, src.frames.h) }
             // One job per core's worth rather than per frame; each is tiny.
-            src.frames.indices.chunked(16).map { part ->
-                async { part.map { if (it % everyNth == 0) glance(scaled, src.frames[it]) else Placement(0.5, 0.5, 1.0, false) to 0f } }
+            src.times.indices.chunked(16).map { part ->
+                async { part.map { if (it % everyNth == 0) glance(scaled, src.frames.plane(it)) else Placement(0.5, 0.5, 1.0, false) to 0f } }
             }.awaitAll().flatten()
         }
 
@@ -778,9 +904,18 @@ class ShotMatcher(
         private const val REF_BYTES = 32L * 1024 * 1024
         private const val INDEX_BYTES = 24L * 1024 * 1024
         private const val FILM_BYTES = 56L * 1024 * 1024
+        private const val STRETCH_BYTES = 40L * 1024 * 1024
+        private const val MAX_STRETCH_SEC = 150.0
+        private const val MAX_LOOKS = 2
+        /** Below this a match in a long film could still be a lookalike. */
+        private const val SURE = 0.9f
+        /** From here on it may be the right scene at the wrong moment. */
+        private const val NEARLY = 0.6f
         private const val MAX_REF_SAMPLES = 40
         private const val WINDOW_FRAMES = 220
         private const val SHORTLIST = 6
+        private const val LONGLIST = 40
+        private const val FILM_SHORTLIST = 3
         private const val MAX_SPLITS = 40
         private const val MAX_ZOOM = 3.2
         private const val MAX_LINE_UP = 6.0
@@ -797,6 +932,11 @@ class ShotMatcher(
         private val MOVES = listOf(
             Triple(1, 0, 0), Triple(-1, 0, 0), Triple(0, 1, 0), Triple(0, -1, 0), Triple(0, 0, 1), Triple(0, 0, -1),
         )
+
+        /** Such as 1:10:30. */
+        internal fun clock(sec: Double): String = sec.toInt().let {
+            if (it >= 3600) "%d:%02d:%02d".format(it / 3600, it / 60 % 60, it % 60) else "%d:%02d".format(it / 60, it % 60)
+        }
 
         private fun bytes(p: Plane) = ByteArray(p.v.size) { p.v[it].roundToInt().coerceIn(0, 255).toByte() }
 

@@ -360,6 +360,8 @@ class RecreatorService : Service() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // Stopping kills ffmpeg. Whoever stopped it says why.
+                currentCoroutineContext().ensureActive()
                 RecreatorBus.fail(e.message ?: failMessage, jobId)
                 notifyResult(jobId, failMessage, e.message.orEmpty())
             } finally {
@@ -422,6 +424,8 @@ class RecreatorService : Service() {
     }
 
     override fun onDestroy() {
+        // Nothing is left running when the app itself ends the service.
+        activeJobId?.let { RecreatorBus.fail("Android stopped this before it finished. Start it again.", it) }
         stopCurrentJob()
         scope.cancel()
         super.onDestroy()
