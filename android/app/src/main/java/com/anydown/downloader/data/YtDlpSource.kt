@@ -8,6 +8,7 @@ import com.anydown.downloader.domain.Errors
 import com.anydown.downloader.domain.Filenames
 import com.anydown.downloader.domain.FormatPlanner
 import com.anydown.downloader.domain.HeaderBlob
+import com.anydown.downloader.domain.Playlists
 import com.anydown.downloader.domain.UrlNormalizer
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -20,6 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONException
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -56,6 +59,16 @@ object YtDlpSource {
     private const val REDIRECT_TIMEOUT_MS = 12_000
     private const val CACHE_SUBDIR = "yt-dlp"
     private const val INFO_SUBDIR = "info"
+
+    /**
+     * Where downloads wait until they're whole, inside Downloads/AnyDown. On the
+     * same storage as the finished files, so finishing is a rename and not a second
+     * copy of a large video.
+     */
+    private const val UNFINISHED_SUBDIR = "Unfinished"
+
+    /** Pieces fetched at once, for sites that serve video in pieces. */
+    private const val PARALLEL_FRAGMENTS = 4
     /** Media URLs in a saved info file outlive this comfortably (YouTube's last hours). */
     private const val INFO_MAX_AGE_MS = 30L * 60 * 1000
 
@@ -88,8 +101,8 @@ object YtDlpSource {
     }
 
     /** Options applied to every request: proxy, geo-bypass, playlist guard, cache. */
-    private fun YoutubeDLRequest.applyCommonOptions(context: Context) {
-        addOption("--no-playlist")
+    private fun YoutubeDLRequest.applyCommonOptions(context: Context, wholePlaylist: Boolean = false) {
+        addOption(if (wholePlaylist) "--yes-playlist" else "--no-playlist")
         // youtubedl-android passes --no-cache-dir unless a cache dir is given,
         // so every YouTube link re-downloaded a ~2.5 MB player and re-solved
         // its JS challenges in QuickJS — the slowest part of a YouTube fetch on
@@ -117,7 +130,12 @@ object YtDlpSource {
         val durationSeconds: Int?,
         val uploader: String?,
         val options: List<FormatPlanner.Option>,
+        /** Filled instead of [options] when the link holds several videos. */
+        val playlist: List<Playlists.Entry> = emptyList(),
     )
+
+    /** [note] says what was left out, if anything. */
+    data class Downloaded(val file: File, val note: String?)
 
     data class Progress(val percent: Float, val etaSeconds: Long, val line: String)
 
@@ -271,7 +289,17 @@ object YtDlpSource {
         return UrlNormalizer.normalize(resolved)
     }
 
-    suspend fun resolve(context: Context, rawUrl: String): Resolved =
+    /**
+     * Reads a link. [item] picks one video of a page with several, and
+     * [wholePlaylist] asks for the list that a single video was opened from.
+     */
+    suspend fun resolve(
+        context: Context,
+        rawUrl: String,
+        item: Int? = null,
+        wholePlaylist: Boolean = false,
+        processId: String? = null,
+    ): Resolved =
         withContext(Dispatchers.IO) {
             ensureInitialised(context)
             val url = prepareUrl(rawUrl)
@@ -287,7 +315,7 @@ object YtDlpSource {
                         thumbnail = direct.thumbnail,
                         durationSeconds = direct.durationSeconds,
                         uploader = direct.uploader,
-                        options = FormatPlanner.fromDirect(direct),
+                        options = FormatPlanner.withMp3(FormatPlanner.fromDirect(direct), canMerge),
                     )
                 }
                 Log.i(TAG, "custom resolver found nothing; falling back to yt-dlp")
@@ -295,13 +323,16 @@ object YtDlpSource {
 
             // What getInfo does, minus throwing the raw JSON away: download()
             // hands it back to yt-dlp so it needn't extract the page again.
+            // Flat, or a playlist would mean reading every video in it first.
             val request = YoutubeDLRequest(url).apply {
-                applyCommonOptions(context)
-                addOption("--dump-json")
+                applyCommonOptions(context, wholePlaylist)
+                addOption("--dump-single-json")
+                addOption("--flat-playlist")
+                addOption("--playlist-items", item?.toString() ?: "1:${Playlists.MAX_ENTRIES}")
             }
 
-            val json = try {
-                YoutubeDL.getInstance().execute(request, null, null).out
+            val output = try {
+                YoutubeDL.getInstance().execute(request, processId, null).out
             } catch (e: Exception) {
                 val classified = Errors.classify(e.message)
                 // When the built-in resolver tried first, its reasons matter more
@@ -312,18 +343,48 @@ object YtDlpSource {
                 ).joinToString("\n\n")
                 throw SourceException(classified.copy(detail = detail), e)
             }
+            val root = try {
+                JSONObject(output)
+            } catch (e: JSONException) {
+                throw SourceException(Errors.classify("Unable to parse video information"), e)
+            }
+            var json = output
+            if (Playlists.isPlaylist(root)) {
+                val entries = Playlists.entries(root, url)
+                val embedded = Playlists.embeddedVideos(root)
+                when {
+                    entries.size > 1 -> return@withContext Resolved(
+                        title = root.optString("title").ifBlank { "Playlist" },
+                        thumbnail = null,
+                        durationSeconds = null,
+                        uploader = info(root, "uploader") ?: info(root, "channel"),
+                        options = emptyList(),
+                        playlist = entries,
+                    )
+                    // A page with one video on it, which is just a video.
+                    embedded.size == 1 -> json = embedded.single().toString()
+                    entries.size == 1 && entries.single().url != url ->
+                        return@withContext resolve(context, entries.single().url, processId = processId)
+                    else -> throw SourceException(
+                        Errors.Classified(Errors.Code.GONE, "There are no videos to download on that page."),
+                    )
+                }
+            }
+
             val info: VideoInfo = try {
                 YoutubeDL.objectMapper.readValue(json, VideoInfo::class.java)
             } catch (e: Exception) {
                 throw SourceException(Errors.classify("Unable to parse video information"), e)
             }
-            saveInfo(context, url, json)
+            saveInfo(context, url, item, json)
 
             val duration = info.duration.takeIf { it > 0 }
             val raw = (info.formats ?: emptyList()).mapNotNull(::toRawFormat)
             // The planner now owns the ffmpeg decision, so merge-dependent
             // options are never offered when they couldn't succeed.
-            val options = FormatPlanner.plan(raw, duration?.toDouble(), canMerge)
+            val options = FormatPlanner.withMp3(
+                FormatPlanner.plan(raw, duration?.toDouble(), canMerge), canMerge,
+            )
 
             if (options.isEmpty()) {
                 // Distinguish "nothing here" from "everything here needs ffmpeg
@@ -361,6 +422,9 @@ object YtDlpSource {
             )
         }
 
+    private fun info(root: JSONObject, key: String): String? =
+        if (root.isNull(key)) null else root.optString(key).ifBlank { null }
+
     /**
      * Maps the library's [VideoFormat] onto our own model.
      *
@@ -395,29 +459,123 @@ object YtDlpSource {
         return dir
     }
 
+    private fun unfinishedDir(key: String) = File(File(outputDirectory(), UNFINISHED_SUBDIR), key)
+
+    /** Deletes half-finished downloads that nothing in the list can resume. */
+    fun pruneUnfinished(isNeeded: (key: String) -> Boolean) {
+        val parent = File(outputDirectory(), UNFINISHED_SUBDIR)
+        parent.listFiles().orEmpty()
+            // Only folders this app names, in case someone keeps their own in here.
+            .filter { it.isDirectory && it.name.matches(Regex("[0-9a-f]{24}")) && !isNeeded(it.name) }
+            .forEach { it.deleteRecursively() }
+        // Fails, as it should, while there's anything left in it.
+        parent.delete()
+    }
+
     /**
-     * Runs the download. Returns the finished file.
+     * Runs the download and returns the finished file.
      *
-     * The output template uses a base name we generated, so the finished file is
-     * found by globbing rather than by parsing yt-dlp's stdout.
+     * Everything happens in a folder named after [resumeKey]. A download that
+     * fails or is stopped leaves its pieces there, and the next attempt with the
+     * same key carries on from them.
      */
     suspend fun download(
         context: Context,
         rawUrl: String,
         title: String?,
         option: FormatPlanner.Option,
+        resumeKey: String,
+        item: Int? = null,
+        subtitles: String? = null,
         processId: String,
         isCancelled: () -> Boolean = { false },
         onProgress: (Progress) -> Unit,
-    ): File = withContext(Dispatchers.IO) {
+    ): Downloaded = withContext(Dispatchers.IO) {
         ensureInitialised(context)
 
         // Same normalisation as resolve, or the format ids won't match the page
         // that produced them.
         val url = prepareUrl(rawUrl)
-        val dir = outputDirectory()
-        val base = uniqueBase(dir, Filenames.sanitizeBase(title))
+        val work = unfinishedDir(resumeKey).apply { mkdirs() }
+        val pathFile = File(context.cacheDir, "finished-$resumeKey.txt")
 
+        val isVideo = option.kind != FormatPlanner.Kind.AUDIO && option.kind != FormatPlanner.Kind.IMAGE
+        val wantSubtitles = subtitles != null && isVideo && canMerge && option.directUrl == null
+        val wantCover = option.audioFormat != null && option.directUrl == null
+
+        fun run(withExtras: Boolean) {
+            pathFile.delete()
+            val request = downloadRequest(context, url, option, item, work, pathFile).apply {
+                if (withExtras && wantSubtitles) {
+                    addOption("--embed-subs")
+                    addOption("--write-subs")
+                    // Most videos only have the automatic ones.
+                    addOption("--write-auto-subs")
+                    addOption("--sub-langs", subtitles!!)
+                }
+                if (withExtras && wantCover) {
+                    addOption("--embed-metadata")
+                    addOption("--embed-thumbnail")
+                    // Music players rarely show WebP, which is what YouTube sends.
+                    addOption("--convert-thumbnails", "jpg")
+                }
+            }
+            // Stop pressed while the link was still being prepared: there was no
+            // process to kill then, so it has to be honoured here and below.
+            if (isCancelled()) throw CancellationException("stopped before starting")
+            YoutubeDL.getInstance().execute(request, processId) { progress, etaSeconds, line ->
+                if (isCancelled()) cancel(processId)
+                onProgress(Progress(progress, etaSeconds, line))
+            }
+            if (isCancelled()) throw CancellationException("stopped while finishing")
+        }
+
+        var note: String? = null
+        try {
+            try {
+                run(withExtras = true)
+            } catch (e: YoutubeDLException) {
+                val droppable = (wantSubtitles || wantCover) && Errors.isAboutExtras(e.message)
+                if (!droppable || isCancelled()) throw e
+                Log.i(TAG, "retrying without subtitles or cover: ${e.message}")
+                run(withExtras = false)
+                note = if (wantSubtitles) "without subtitles" else "without cover art"
+            }
+
+            val made = finishedFile(work, pathFile)
+                ?: throw SourceException(
+                    Errors.Classified(
+                        Errors.Code.FAILED,
+                        "The download finished but the file couldn't be found.",
+                    )
+                )
+            val saved = moveToDownloads(made, title)
+            work.deleteRecursively()
+            work.parentFile?.delete()
+
+            // Files written with direct file I/O don't show up in the Downloads UI
+            // or the gallery until the media scanner indexes them.
+            indexForGallery(context, saved)
+            Downloaded(saved, note)
+        } catch (e: Exception) {
+            // Only goes if nothing was fetched; see above for what stays.
+            work.delete()
+            work.parentFile?.delete()
+            if (e is CancellationException || e is SourceException) throw e
+            throw SourceException(Errors.classify(e.message), e)
+        } finally {
+            pathFile.delete()
+        }
+    }
+
+    private fun downloadRequest(
+        context: Context,
+        url: String,
+        option: FormatPlanner.Option,
+        item: Int?,
+        work: File,
+        pathFile: File,
+    ): YoutubeDLRequest {
         // A direct URL from a custom resolver is handed to yt-dlp in place of the
         // page, so downloads keep the same progress, notifications and output
         // handling as every other site.
@@ -427,16 +585,15 @@ object YtDlpSource {
         // media URLs have expired, yt-dlp re-extracts from the page by itself —
         // but only with --abort-on-error. By default the CLI swallows the failed
         // download and that fallback never runs.
-        val savedInfo = if (option.directUrl == null) freshInfo(context, url) else null
-        val request = (
+        val savedInfo = if (option.directUrl == null) freshInfo(context, url, item) else null
+        return (
             if (savedInfo != null) YoutubeDLRequest(emptyList())
             else YoutubeDLRequest(option.directUrl ?: url)
             ).apply {
             applyCommonOptions(context)
-            savedInfo?.let {
-                addOption("--load-info-json", it.absolutePath)
-                addOption("--abort-on-error")
-            }
+            savedInfo?.let { addOption("--load-info-json", it.absolutePath) }
+            addOption("--abort-on-error")
+            item?.let { addOption("--playlist-items", it.toString()) }
             if (option.directUrl != null) {
                 HeaderBlob.decode(option.headerBlob).forEach { (key, value) ->
                     addOption("--add-header", "$key:$value")
@@ -445,55 +602,54 @@ object YtDlpSource {
                 addOption("-f", option.selector)
                 option.mergeContainer?.let { addOption("--merge-output-format", it) }
             }
-            addOption("-o", File(dir, "$base.%(ext)s").absolutePath)
+            option.audioFormat?.let {
+                addOption("--extract-audio")
+                addOption("--audio-format", it)
+                addOption("--audio-quality", "0")
+            }
+            addOption("--concurrent-fragments", PARALLEL_FRAGMENTS)
+            // The option and format are in the name so that resuming can never
+            // continue one file with the bytes of another.
+            val name = option.id.filter { it.isLetterOrDigit() }.take(20)
+            addOption("-o", File(work, "media-$name.f%(format_id)s.%(ext)s").absolutePath)
+            // Two values, which addOption can't pass.
+            addCommands(listOf("--print-to-file", "after_move:filepath", pathFile.absolutePath))
             // Keep the download timestamp rather than the upload date, so new
             // files sort to the top of the Downloads list.
             addOption("--no-mtime")
         }
+    }
 
-        try {
-            // Stop pressed while the link was still being prepared: there was no
-            // process to kill then, so it has to be honoured here and below.
-            if (isCancelled()) throw CancellationException("stopped before starting")
-            YoutubeDL.getInstance().execute(request, processId) { progress, etaSeconds, line ->
-                if (isCancelled()) cancel(processId)
-                onProgress(Progress(progress, etaSeconds, line))
-            }
-            if (isCancelled()) throw CancellationException("stopped while finishing")
-        } catch (e: Exception) {
-            cleanUpPartials(dir, base)
-            if (e is CancellationException) throw e
-            throw SourceException(Errors.classify(e.message), e)
+    /** The file yt-dlp says it made, or failing that the likeliest one there. */
+    private fun finishedFile(work: File, pathFile: File): File? {
+        val named = runCatching { pathFile.readLines().lastOrNull { it.isNotBlank() } }.getOrNull()
+        return named?.let(::File)?.takeIf { it.isFile }
+            ?: work.listFiles { f -> f.isFile && f.extension.lowercase() !in setOf("part", "ytdl", "vtt", "srt") }
+                ?.maxByOrNull { it.length() }
+    }
+
+    private fun moveToDownloads(made: File, title: String?): File {
+        val dir = outputDirectory()
+        val target = File(dir, "${uniqueBase(dir, Filenames.sanitizeBase(title))}.${made.extension}")
+        if (!made.renameTo(target)) {
+            made.copyTo(target)
+            made.delete()
         }
-
-        val finished = dir.listFiles { file ->
-            file.name.startsWith("$base.") && !file.name.endsWith(".part")
-        }?.maxByOrNull { it.length() }
-            ?: throw SourceException(
-                Errors.Classified(
-                    Errors.Code.FAILED,
-                    "The download finished but the file couldn't be found.",
-                )
-            )
-
-        // Files written with direct file I/O don't show up in the Downloads UI
-        // or the gallery until the media scanner indexes them.
-        indexForGallery(context, finished)
-        finished
+        return target
     }
 
     // ----------------------------------------------------------------------
     // Saved info, so a download doesn't extract the page a second time
     // ----------------------------------------------------------------------
 
-    private fun infoFile(context: Context, url: String): File {
-        val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+    private fun infoFile(context: Context, url: String, item: Int?): File {
+        val digest = MessageDigest.getInstance("SHA-256").digest("$url#${item ?: ""}".toByteArray())
         val name = digest.joinToString("") { "%02x".format(it) }.take(32)
         return File(File(context.cacheDir, INFO_SUBDIR), "$name.json")
     }
 
-    private fun saveInfo(context: Context, url: String, json: String) {
-        val file = infoFile(context, url)
+    private fun saveInfo(context: Context, url: String, item: Int?, json: String) {
+        val file = infoFile(context, url, item)
         try {
             val dir = file.parentFile ?: return
             dir.mkdirs()
@@ -508,8 +664,8 @@ object YtDlpSource {
         }
     }
 
-    private fun freshInfo(context: Context, url: String): File? =
-        infoFile(context, url).takeIf {
+    private fun freshInfo(context: Context, url: String, item: Int?): File? =
+        infoFile(context, url, item).takeIf {
             it.isFile && System.currentTimeMillis() - it.lastModified() < INFO_MAX_AGE_MS
         }
 
@@ -533,12 +689,6 @@ object YtDlpSource {
             suffix++
         }
         return "$base ${System.currentTimeMillis()}"
-    }
-
-    private fun cleanUpPartials(dir: File, base: String) {
-        dir.listFiles { file -> file.name.startsWith("$base.") }?.forEach { file ->
-            if (!file.delete()) Log.w(TAG, "couldn't remove partial ${file.name}")
-        }
     }
 
     private fun indexForGallery(context: Context, file: File) {

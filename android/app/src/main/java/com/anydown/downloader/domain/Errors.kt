@@ -47,6 +47,15 @@ object Errors {
         "failed to resolve",
     )
 
+    /**
+     * True when only the trimmings failed: subtitles or cover art. yt-dlp drops the
+     * whole download over those, and the video is worth having without them.
+     */
+    fun isAboutExtras(raw: String?): Boolean =
+        raw != null && EXTRAS.containsMatchIn(raw)
+
+    private val EXTRAS = Regex("subtitle|thumbnail|embed", RegexOption.IGNORE_CASE)
+
     private val ANSI = Regex("\\[[0-9;]*m")
 
     fun classify(raw: String?): Classified {

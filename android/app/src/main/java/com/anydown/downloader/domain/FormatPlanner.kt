@@ -44,7 +44,34 @@ object FormatPlanner {
         val directUrl: String? = null,
         /** Headers the host requires, as `K: V` lines. */
         val headerBlob: String? = null,
+        /** Known resolution, for picking an option without anyone looking. */
+        val height: Int? = null,
+        /** Passed as `--audio-format`: the download is converted to this. */
+        val audioFormat: String? = null,
     )
+
+    /**
+     * Adds MP3 to anything with sound. It's a conversion on the phone, not
+     * something a site offers, so it needs ffmpeg and has no known size.
+     */
+    fun withMp3(options: List<Option>, canConvert: Boolean): List<Option> {
+        val source = options.firstOrNull { it.kind == Kind.AUDIO }
+            ?: options.firstOrNull { it.kind != Kind.IMAGE }
+        if (!canConvert || source == null || options.any { it.ext == "mp3" }) return options
+        val mp3 = source.copy(
+            id = "mp3",
+            label = "MP3",
+            ext = "mp3",
+            sizeBytes = null,
+            kind = Kind.AUDIO,
+            selector = "ba/b",
+            mergeContainer = null,
+            height = null,
+            audioFormat = "mp3",
+        )
+        val at = options.indexOfFirst { it.kind == Kind.IMAGE }.takeIf { it >= 0 } ?: options.size
+        return options.take(at) + mp3 + options.drop(at)
+    }
 
     /** Turns custom-resolver output into offerable options. */
     fun fromDirect(result: DirectResult): List<Option> =
@@ -182,6 +209,7 @@ object FormatPlanner {
                     kind = Kind.PROGRESSIVE,
                     selector = prog.formatId,
                     mergeContainer = null,
+                    height = prog.height?.takeIf { it > 0 },
                 )
                 continue
             }
@@ -201,6 +229,7 @@ object FormatPlanner {
                 kind = Kind.MERGE,
                 selector = "${video.formatId}+${bestAudio.formatId}",
                 mergeContainer = container,
+                height = video.height?.takeIf { it > 0 },
             )
         }
 

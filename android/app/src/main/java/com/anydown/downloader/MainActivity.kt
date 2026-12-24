@@ -47,6 +47,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.anydown.downloader.data.GoogleDriveClient
 import com.anydown.downloader.domain.GoogleDrive
+import com.anydown.downloader.domain.Links
 import com.anydown.downloader.service.AppVisibility
 import com.anydown.downloader.service.DownloadBus
 import com.anydown.downloader.service.DownloadService
@@ -67,6 +68,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_TAB = "tab"
+        const val EXTRA_OPEN_JOB = "openJob"
         const val TAB_DOWNLOAD = "download"
         const val TAB_RECREATE = "recreate"
     }
@@ -174,7 +176,16 @@ class MainActivity : ComponentActivity() {
                                         state = state,
                                         jobs = jobs,
                                         onUrlChange = viewModel::onUrlChange,
-                                        onFetch = viewModel::resolve,
+                                        onFetch = { viewModel.resolve() },
+                                        onFetchPlaylist = { viewModel.resolve(wholePlaylist = true) },
+                                        onDownloadEntries = { entries, quality ->
+                                            withStorageAccess { viewModel.downloadEntries(entries, quality) }
+                                        },
+                                        onToggleSettings = viewModel::toggleSettings,
+                                        onQualityChange = viewModel::setQuality,
+                                        onSubtitlesChange = viewModel::setSubtitles,
+                                        onSubtitleLanguagesChange = viewModel::setSubtitleLanguages,
+                                        onStopAll = viewModel::stopAll,
                                         onDownload = { option ->
                                             withStorageAccess { viewModel.download(option) }
                                         },
@@ -290,6 +301,9 @@ class MainActivity : ComponentActivity() {
         // Reopened from Recents, which replays the original intent.
         if (intent == null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         intent.getStringExtra(EXTRA_TAB)?.let { requestedTab = it }
+        intent.getStringExtra(EXTRA_OPEN_JOB)?.let { jobId ->
+            DownloadBus.get(jobId)?.filePath?.let { FileActions.open(this, it) }
+        }
         handleShareIntent(intent)
     }
 
@@ -334,13 +348,19 @@ class MainActivity : ComponentActivity() {
     /**
      * Handles Share → AnyDown from another app, so you don't have to copy and
      * paste the link. Shared text often has a title and other noise around the
-     * URL, so pull the first URL out rather than taking it wholesale.
+     * URL, so pull the links out rather than taking it wholesale. With a default
+     * quality chosen, the download starts without another tap.
      */
     private fun handleShareIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_SEND) return
         val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
-        val url = Regex("https?://\\S+").find(text)?.value ?: return
-        viewModel.onUrlChange(url)
-        viewModel.resolve()
+        val links = Links.extract(text).ifEmpty { return }
+        requestedTab = TAB_DOWNLOAD
+        if (viewModel.downloadsSharedLinks) {
+            withStorageAccess { viewModel.downloadShared(links) }
+        } else {
+            viewModel.onUrlChange(links.joinToString(" "))
+            viewModel.resolve()
+        }
     }
 }

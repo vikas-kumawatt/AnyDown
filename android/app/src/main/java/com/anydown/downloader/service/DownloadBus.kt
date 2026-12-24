@@ -1,17 +1,17 @@
 package com.anydown.downloader.service
 
 import com.anydown.downloader.domain.FormatPlanner
+import com.anydown.downloader.domain.QualityPref
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import java.security.MessageDigest
 
 /**
  * Progress channel between [DownloadService] and the UI.
  *
- * A process-wide singleton rather than a bound service or a database: downloads
- * are short-lived, there's at most a handful at a time, and nothing needs to
- * survive the process dying. If persistence across restarts is ever wanted,
- * this is the seam to replace.
+ * A process-wide singleton rather than a bound service. [DownloadHistory] keeps
+ * a copy on disk; nothing else needs to know that it does.
  */
 object DownloadBus {
 
@@ -23,8 +23,25 @@ object DownloadBus {
     data class Request(
         val url: String,
         val title: String,
-        val option: FormatPlanner.Option,
-    )
+        /** Null when the link hasn't been read yet, and [quality] will choose. */
+        val option: FormatPlanner.Option?,
+        val quality: QualityPref? = null,
+        /** Which video of the page; see [com.anydown.downloader.domain.Playlists.Entry]. */
+        val item: Int? = null,
+        /** Value for `--sub-langs`, or null for no subtitles. */
+        val subtitles: String? = null,
+        /** Read the link again first; what was read before may have expired. */
+        val refresh: Boolean = false,
+    ) {
+        /**
+         * Names the folder an unfinished download waits in. The same for every
+         * attempt at the same thing, which is what lets a retry carry on.
+         */
+        val resumeKey: String
+            get() = MessageDigest.getInstance("SHA-256")
+                .digest("$url|$item|${option?.id ?: quality?.name}|${option?.selector}".toByteArray())
+                .joinToString("") { "%02x".format(it) }.take(24)
+    }
 
     data class Job(
         val id: String,
@@ -84,6 +101,16 @@ object DownloadBus {
     fun remove(id: String) = _jobs.update { current -> current.filterNot { it.id == id } }
 
     fun get(id: String): Job? = _jobs.value.firstOrNull { it.id == id }
+
+    /** Puts back what an earlier run left, ahead of anything already queued. */
+    fun restore(jobs: List<Job>) = _jobs.update { current ->
+        val known = current.map { it.id }.toSet()
+        jobs.filterNot { it.id in known } + current
+    }
+
+    /** True while something in the list could carry on from what's saved under [key]. */
+    fun canResume(key: String): Boolean =
+        _jobs.value.any { (it.isActive || it.canRetry) && it.request?.resumeKey == key }
 
     /** Drops finished entries; the active ones stay. */
     fun clearFinished() = _jobs.update { current ->

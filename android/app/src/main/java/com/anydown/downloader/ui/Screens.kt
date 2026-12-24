@@ -1,5 +1,8 @@
 package com.anydown.downloader.ui
 
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -32,6 +36,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,6 +44,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -50,7 +57,11 @@ import com.anydown.downloader.data.YtDlpSource
 import com.anydown.downloader.domain.Filenames
 import com.anydown.downloader.domain.FormatPlanner
 import com.anydown.downloader.domain.GoogleDrive
+import com.anydown.downloader.domain.Links
 import com.anydown.downloader.domain.Platforms
+import com.anydown.downloader.domain.Playlists
+import com.anydown.downloader.domain.QualityPref
+import com.anydown.downloader.domain.Subtitles
 import com.anydown.downloader.service.DownloadBus
 
 /* ------------------------------------------------------------------------ */
@@ -129,6 +140,13 @@ fun HomeScreen(
     jobs: List<DownloadBus.Job>,
     onUrlChange: (String) -> Unit,
     onFetch: () -> Unit,
+    onFetchPlaylist: () -> Unit,
+    onDownloadEntries: (List<Playlists.Entry>, QualityPref) -> Unit,
+    onToggleSettings: () -> Unit,
+    onQualityChange: (QualityPref) -> Unit,
+    onSubtitlesChange: (Boolean) -> Unit,
+    onSubtitleLanguagesChange: (String) -> Unit,
+    onStopAll: () -> Unit,
     onDownload: (FormatPlanner.Option) -> Unit,
     onUpdateEngine: () -> Unit,
     onDismissMessages: () -> Unit,
@@ -177,6 +195,18 @@ fun HomeScreen(
             )
 
             Spacer(Modifier.height(14.dp))
+            DownloadSettingsPanel(
+                open = state.settingsOpen,
+                quality = state.quality,
+                subtitles = state.subtitles,
+                languages = state.subtitleLanguages,
+                onToggle = onToggleSettings,
+                onQualityChange = onQualityChange,
+                onSubtitlesChange = onSubtitlesChange,
+                onLanguagesChange = onSubtitleLanguagesChange,
+            )
+
+            Spacer(Modifier.height(4.dp))
             GoogleDrivePanel(
                 open = state.driveOpen,
                 connected = state.driveConnected,
@@ -235,8 +265,15 @@ fun HomeScreen(
 
             (state.stage as? DownloaderViewModel.Stage.Ready)?.let { ready ->
                 Spacer(Modifier.height(34.dp))
-                ResultBlock(
+                if (ready.media.playlist.isNotEmpty()) {
+                    PlaylistBlock(
+                        media = ready.media,
+                        initialQuality = state.quality,
+                        onDownload = onDownloadEntries,
+                    )
+                } else ResultBlock(
                     media = ready.media,
+                    onShowPlaylist = onFetchPlaylist.takeIf { Links.isVideoInPlaylist(ready.url) },
                     driveAutoUpload = state.driveConnected && state.driveEnabled,
                     driveFolderName = state.driveFolderName,
                     onDownload = onDownload,
@@ -254,6 +291,7 @@ fun HomeScreen(
                     onShareFile = onShareFile,
                     onUploadJobToDrive = onUploadJobToDrive,
                     onClearFinished = onClearFinished,
+                    onStopAll = onStopAll,
                 )
             }
 
@@ -307,9 +345,11 @@ private fun UrlField(
     onSubmit: () -> Unit,
     enabled: Boolean,
 ) {
+    val context = LocalContext.current
     var focused by remember { mutableStateOf(false) }
+    val links = remember(url) { Links.extract(url) }
     val platform = remember(url) {
-        url.takeIf { it.isNotBlank() }?.let(Platforms::detectPlatform)
+        (links.firstOrNull() ?: url).takeIf { it.isNotBlank() && links.size < 2 }?.let(Platforms::detectPlatform)
     }
 
     val selectionColors = TextSelectionColors(
@@ -361,9 +401,11 @@ private fun UrlField(
                 )
             }
 
+            Spacer(Modifier.width(10.dp))
             if (url.isNotEmpty()) {
-                Spacer(Modifier.width(10.dp))
                 CloseButton(onClick = { onUrlChange("") })
+            } else {
+                TextAction("Paste", { pasteLinks(context)?.let(onUrlChange) }, color = Palette.text)
             }
         }
 
@@ -381,6 +423,7 @@ private fun UrlField(
             Text(
                 when {
                     platform != null -> platform.label
+                    links.size > 1 -> "${links.size} links"
                     // Empty, not absent, so the button below doesn't jump on typing.
                     url.isBlank() -> ""
                     else -> "Unrecognised site — will still try"
@@ -703,9 +746,197 @@ private fun AdvancedPanel(
     }
 }
 
+/** Links from the clipboard, or its text if there are none in it. */
+private fun pasteLinks(context: Context): String? {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }
+        ?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+    if (text.isNullOrEmpty()) {
+        Toast.makeText(context, "There's nothing copied to paste.", Toast.LENGTH_SHORT).show()
+        return null
+    }
+    return Links.extract(text).joinToString(" ").ifEmpty { text.take(2_000) }
+}
+
+/** What to do when nobody is asked, collapsed like the panels below it. */
+@Composable
+private fun DownloadSettingsPanel(
+    open: Boolean,
+    quality: QualityPref,
+    subtitles: Boolean,
+    languages: String,
+    onToggle: () -> Unit,
+    onQualityChange: (QualityPref) -> Unit,
+    onSubtitlesChange: (Boolean) -> Unit,
+    onLanguagesChange: (String) -> Unit,
+) {
+    Column {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onToggle)
+                .padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                if (open) "HIDE DOWNLOAD SETTINGS" else "DOWNLOAD SETTINGS",
+                style = Type.label.copy(color = Palette.textSecondary),
+            )
+            Spacer(Modifier.weight(1f))
+            val active = listOfNotNull(
+                quality.label.takeIf { quality != QualityPref.ASK },
+                "Subtitles".takeIf { subtitles },
+            )
+            if (active.isNotEmpty() && !open) {
+                Text(active.joinToString(" · ").uppercase(), style = Type.label.copy(color = Palette.success))
+            }
+        }
+
+        AnimatedVisibility(open) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(CardRadius))
+                    .background(Palette.surface)
+                    .padding(16.dp)
+            ) {
+                Text("Default quality", style = Type.bodyBright)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Links shared to AnyDown start downloading in this quality straight away. " +
+                        "With Ask me, you choose each time.",
+                    style = Type.small.copy(color = Palette.textTertiary),
+                )
+                Spacer(Modifier.height(12.dp))
+                ChipRow(QualityPref.entries, quality, { it.label }, onSelect = onQualityChange)
+
+                Spacer(Modifier.height(14.dp))
+                ToggleRow(
+                    title = "Subtitles",
+                    subtitle = "Added to the video when there are any",
+                    checked = subtitles,
+                    onCheckedChange = onSubtitlesChange,
+                )
+                if (subtitles) {
+                    Spacer(Modifier.height(8.dp))
+                    BasicTextField(
+                        value = languages,
+                        onValueChange = onLanguagesChange,
+                        singleLine = true,
+                        textStyle = Type.inputText.copy(fontSize = 14.sp),
+                        cursorBrush = SolidColor(Palette.text),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Ascii,
+                            imeAction = ImeAction.Done,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Palette.base)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    val codes = remember(languages) { Subtitles.parse(languages) }
+                    Text(
+                        if (codes.isEmpty()) "Add at least one language code, such as en or hi."
+                        else "Language codes, such as en, hi or es. Looking for: ${codes.joinToString(", ")}",
+                        style = Type.small.copy(
+                            color = if (codes.isEmpty()) Palette.warning else Palette.textTertiary,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Choosing from a playlist, or from several pasted links. */
+@Composable
+private fun PlaylistBlock(
+    media: YtDlpSource.Resolved,
+    initialQuality: QualityPref,
+    onDownload: (List<Playlists.Entry>, QualityPref) -> Unit,
+) {
+    val entries = media.playlist
+    var picked by remember(media) { mutableStateOf(entries.indices.toSet()) }
+    var showAll by remember(media) { mutableStateOf(false) }
+    var quality by remember(media) {
+        mutableStateOf(initialQuality.takeIf { it != QualityPref.ASK } ?: QualityPref.BEST)
+    }
+
+    Column {
+        Text(media.title, style = Type.title, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        media.uploader?.let { Text(it, style = Type.small) }
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("${picked.size} OF ${entries.size} CHOSEN", style = Type.labelBright, modifier = Modifier.weight(1f))
+            TextAction("All", { picked = entries.indices.toSet() })
+            TextAction("None", { picked = emptySet() })
+        }
+        if (entries.size >= Playlists.MAX_ENTRIES) {
+            Text("Only the first ${Playlists.MAX_ENTRIES} are listed.", style = Type.small)
+        }
+        Spacer(Modifier.height(8.dp))
+
+        entries.take(if (showAll) entries.size else LIST_PREVIEW).forEachIndexed { index, entry ->
+            val on = index in picked
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .toggleable(on, role = Role.Checkbox) { picked = if (on) picked - index else picked + index }
+                    .padding(vertical = 9.dp, horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(18.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(if (on) Palette.accent else Palette.surface)
+                        .border(1.dp, if (on) Palette.accent else Palette.borderStrong, RoundedCornerShape(5.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (on) Text("✓", style = Type.label.copy(color = Palette.onAccent))
+                }
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    entry.title,
+                    style = Type.small.copy(color = if (on) Palette.text else Palette.textTertiary),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Filenames.formatDuration(entry.durationSeconds)?.let {
+                    Spacer(Modifier.width(10.dp))
+                    Text(it, style = Type.mono)
+                }
+            }
+        }
+        if (entries.size > LIST_PREVIEW) {
+            TextAction(if (showAll) "Show fewer" else "Show all ${entries.size}", { showAll = !showAll })
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Text("QUALITY", style = Type.label)
+        Spacer(Modifier.height(8.dp))
+        ChipRow(QualityPref.entries - QualityPref.ASK, quality, { it.label }, onSelect = { quality = it })
+        Spacer(Modifier.height(16.dp))
+        PrimaryButton(
+            label = if (picked.size == 1) "Download 1" else "Download ${picked.size}",
+            onClick = { onDownload(entries.filterIndexed { i, _ -> i in picked }, quality) },
+            enabled = picked.isNotEmpty(),
+        )
+    }
+}
+
+/** Rows shown before "Show all", here and in the activity list. */
+private const val LIST_PREVIEW = 12
+
 @Composable
 private fun ResultBlock(
     media: YtDlpSource.Resolved,
+    onShowPlaylist: (() -> Unit)?,
     driveAutoUpload: Boolean,
     driveFolderName: String,
     onDownload: (FormatPlanner.Option) -> Unit,
@@ -749,6 +980,11 @@ private fun ResultBlock(
             MetaRow("Options", media.options.size.toString())
         }
 
+        if (onShowPlaylist != null) {
+            Spacer(Modifier.height(12.dp))
+            GhostButton("This is part of a playlist. Show all of it", onShowPlaylist, color = Palette.text)
+        }
+
         Spacer(Modifier.height(28.dp))
         Text("CHOOSE QUALITY", style = Type.labelBright)
         Spacer(Modifier.height(12.dp))
@@ -756,7 +992,7 @@ private fun ResultBlock(
         media.options.forEach { option ->
             QualityCard(
                 headline = option.label,
-                note = when (option.kind) {
+                note = if (option.audioFormat != null) "Made on your phone, with title and cover" else when (option.kind) {
                     FormatPlanner.Kind.BEST -> "Recommended — yt-dlp picks"
                     FormatPlanner.Kind.MERGE -> "Video + audio, combined on device"
                     FormatPlanner.Kind.AUDIO -> "Audio only"
@@ -791,17 +1027,24 @@ private fun ActivityBlock(
     onShareFile: (String) -> Unit,
     onUploadJobToDrive: (DownloadBus.Job) -> Unit,
     onClearFinished: () -> Unit,
+    onStopAll: () -> Unit,
 ) {
-    val hasFinished = jobs.any { !it.isActive }
+    val active = jobs.filter { it.isActive }
+    val finished = jobs.filterNot { it.isActive }.asReversed()
+    var showAll by rememberSaveable { mutableStateOf(false) }
+    val shown = active.take(if (showAll) active.size else LIST_PREVIEW) +
+        finished.take(if (showAll) finished.size else LIST_PREVIEW)
 
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("ACTIVITY", style = Type.labelBright, modifier = Modifier.weight(1f))
-            if (hasFinished) TextAction("Clear", onClearFinished, color = Palette.textTertiary)
+            if (active.size > 1) TextAction("Stop all", onStopAll, color = Palette.danger)
+            // The list only. Downloaded files are never touched.
+            if (finished.isNotEmpty()) TextAction("Clear list", onClearFinished, color = Palette.textTertiary)
         }
         Spacer(Modifier.height(12.dp))
 
-        jobs.forEach { job ->
+        shown.forEach { job ->
             val canUpload = driveConnected &&
                 job.status == DownloadBus.Status.DONE &&
                 job.filePath != null &&
@@ -874,6 +1117,9 @@ private fun ActivityBlock(
                 }
             }
             Spacer(Modifier.height(10.dp))
+        }
+        if (shown.size < jobs.size || showAll && jobs.size > LIST_PREVIEW) {
+            TextAction(if (showAll) "Show fewer" else "Show all ${jobs.size}", { showAll = !showAll })
         }
     }
 }

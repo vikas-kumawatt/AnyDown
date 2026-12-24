@@ -3,6 +3,7 @@ package com.anydown.downloader
 import android.app.Application
 import android.util.Log
 import com.anydown.downloader.data.YtDlpSource
+import com.anydown.downloader.service.DownloadHistory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -12,6 +13,7 @@ class DownloaderApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        DownloadHistory.attach(this)
         // First init unpacks the bundled Python runtime and yt-dlp into app
         // storage, which takes a few seconds. Warming it here off the main
         // thread means the first paste-and-fetch isn't the one that pays for it.
