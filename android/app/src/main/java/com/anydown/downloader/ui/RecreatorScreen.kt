@@ -314,6 +314,17 @@ fun RecreatorScreen(
             )
         }
 
+        val missing = job.plan?.shots.orEmpty().count { it.isMissing }
+        if (missing > 0 && !running) {
+            Spacer(Modifier.height(10.dp))
+            Notice(
+                if (missing == 1) "1 shot isn't in the videos you added" else "$missing shots aren't in the videos you added",
+                tone = NoticeTone.WARNING,
+                detail = "The meme may be using another clip there. Start again with that video added too, " +
+                    "or set the shot's start time yourself, or delete it. Left as it is, it will be black.",
+            )
+        }
+
         if (job.status == RecreatorBus.Status.DONE && job.outputPath != null) {
             val savedRender = job.plan?.render
             Spacer(Modifier.height(16.dp))
@@ -688,7 +699,9 @@ private fun ShotEditorCard(
             }
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (isImageSource) {
+                    if (shot.isMissing) {
+                        "Shot $number · ${"%.1f".format(shot.refDurationSec)}s"
+                    } else if (isImageSource) {
                         "Shot $number · Image (${"%.1f".format(shot.refDurationSec)}s)"
                     } else {
                         "Shot $number · ${Timecode.format(shot.ogStartSec)}"
@@ -705,13 +718,14 @@ private fun ShotEditorCard(
             }
             StatusChip(
                 label = when {
+                    shot.isMissing -> "Not found"
                     shot.matchMethod == "manual" -> "Manual"
-                    shot.confidence >= 0.6 -> "Match"
+                    shot.confidence >= ShotPlan.GOOD_MATCH -> "Match"
                     else -> "Check"
                 },
                 tone = when {
                     shot.matchMethod == "manual" -> NoticeTone.NEUTRAL
-                    shot.confidence >= 0.6 -> NoticeTone.SUCCESS
+                    shot.confidence >= ShotPlan.GOOD_MATCH -> NoticeTone.SUCCESS
                     else -> NoticeTone.WARNING
                 },
             )

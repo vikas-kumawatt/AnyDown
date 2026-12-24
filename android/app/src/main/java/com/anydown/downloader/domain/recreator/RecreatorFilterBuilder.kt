@@ -179,6 +179,7 @@ object RecreatorFilterBuilder {
         frames: Int? = null,
     ): List<String> {
         val fps = cfg.fps.coerceIn(12.0, 60.0)
+        if (shot.isMissing) return buildBlankArgs(shot, cfg, segOutPath, frames)
         val ogStart = max(0.0, shot.ogStartSec)
         val ogEnd = max(ogStart + 0.04, shot.ogEndSec)
         val rawDur = ogEnd - ogStart
@@ -220,6 +221,18 @@ object RecreatorFilterBuilder {
         args += listOf("-c:v", "libx264", "-preset", cfg.preset, "-crf", cfg.crf.toString())
         args += listOf("-movflags", "+faststart", segOutPath)
         return args
+    }
+
+    /** Black, to keep everything after a shot nobody has found in time with the sound. */
+    private fun buildBlankArgs(shot: ShotPlan, cfg: RenderConfig, segOutPath: String, frames: Int?): List<String> {
+        val length = if (frames != null) listOf("-frames:v", frames.toString()) else listOf("-t", f(max(0.04, shot.refDurationSec)))
+        return listOf(
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=${even(cfg.outWidth)}x${even(cfg.outHeight)}:r=${f(cfg.fps.coerceIn(12.0, 60.0))}",
+        ) + length + listOf(
+            "-vf", "format=yuv420p,setsar=1", "-c:v", "libx264", "-preset", cfg.preset, "-crf", cfg.crf.toString(),
+            "-movflags", "+faststart", segOutPath,
+        )
     }
 
     /**
@@ -315,7 +328,7 @@ object RecreatorFilterBuilder {
      * and the caller fills the gap with silence.
      */
     fun buildShotAudioArgs(src: SourceMeta, shot: ShotPlan, durationSec: Double, outPath: String): List<String>? {
-        if (src.isImage || !src.hasAudio) return null
+        if (src.isImage || !src.hasAudio || shot.isMissing) return null
         val start = max(0.0, shot.ogStartSec)
         val speed = max(0.1, shot.speed)
         val length = if (shot.freezeSegments.isEmpty()) max(0.04, shot.ogEndSec - start) else durationSec * speed

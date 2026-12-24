@@ -18,53 +18,40 @@ import com.anydown.downloader.domain.recreator.RecreatorModels
 import com.anydown.downloader.domain.recreator.RecreatorModels.ActiveBox
 import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
-import com.anydown.downloader.domain.recreator.RecreatorModels.CropSpec
 import com.anydown.downloader.domain.recreator.RecreatorModels.EditPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.OutputAspect
 import com.anydown.downloader.domain.recreator.RecreatorModels.QualityPreset
 import com.anydown.downloader.domain.recreator.RecreatorModels.RenderConfig
 import com.anydown.downloader.domain.recreator.RecreatorModels.RgbFrame
-import com.anydown.downloader.domain.recreator.RecreatorModels.ShotEffects
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.SourceMeta
 import com.anydown.downloader.domain.recreator.RecreatorModels.VideoMeta
 import com.anydown.downloader.domain.recreator.RecreatorModels.even
 import com.anydown.downloader.domain.recreator.RecreatorSampling
-import com.anydown.downloader.domain.recreator.RecreatorVision
+import com.anydown.downloader.domain.recreator.ShotMatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * Pure on-device orchestrator for Meme Compilation Recreator inside AnyDown.
  *
  * Zero AI, zero network, zero extra native binaries — runs entirely through
- * [RecreatorVision] + [RecreatorFilterBuilder] + AnyDown's bundled [FfmpegRunner].
+ * [ShotMatcher] + [RecreatorFilterBuilder] + AnyDown's bundled [FfmpegRunner].
  */
 object RecreatorEngine {
 
-    private const val LONG_MOVIE_THRESHOLD_SEC = 1200.0 // 20+ min uses nokey/noref fast scan
-    private const val ANALYSIS_W = 160
-    private const val SEARCH_W = 144
+    private const val LONG_MOVIE_THRESHOLD_SEC = 1200.0
+    private const val BOX_W = 480
 
     /** A WAV no bigger than this holds no sound. */
     private const val WAV_HEADER_BYTES = 100L
-
-    /**
-     * Memory allowed for each set of decoded frames. Several sets are held at
-     * once, inside an app heap that can be as small as 256 MB.
-     */
-    private const val REF_FRAMES_BYTES = 48L * 1024 * 1024
-    private const val LONG_INDEX_BYTES = 32L * 1024 * 1024
 
     data class RecreateRequest(
         val jobId: String,
@@ -159,34 +146,6 @@ object RecreatorEngine {
         return meta.durationSec <= 0.1 && meta.videoCodec.lowercase() in setOf("mjpeg", "png", "webp", "bmp", "heif", "av1")
     }
 
-    private fun candidateRankScore(c: RecreatorVision.CandidateMatch): Float =
-        c.score - 0.045f * (c.zoom - 1.0).toFloat()
-
-    /**
-     * Best match of a shot's [anchors] within each frame, best frame first.
-     *
-     * This is where most of a recreate goes, and frames don't depend on each
-     * other, so it runs on every core.
-     */
-    private suspend fun scoreFrames(
-        frames: List<RgbFrame>,
-        times: List<Double>,
-        sourceId: String,
-        anchors: List<Pair<RgbFrame, BooleanArray>>,
-        scales: DoubleArray,
-    ): List<RecreatorVision.CandidateMatch> = withContext(Dispatchers.Default) {
-        frames.indices.map { fi ->
-            async {
-                anchors.map { (ref, mask) ->
-                    val m = RecreatorVision.matchTemplateMultiZoom(ref, mask, frames[fi], scales)
-                    RecreatorVision.CandidateMatch(
-                        sourceId, times[fi], m.cxNorm, m.cyNorm, m.zoom, m.flipped, m.score,
-                    )
-                }.maxByOrNull(::candidateRankScore)
-            }
-        }.awaitAll().filterNotNull().sortedByDescending(::candidateRankScore)
-    }
-
     /** Works out which part of which source each shot of the meme came from. */
     suspend fun buildPlan(
         context: Context,
@@ -213,14 +172,16 @@ object RecreatorEngine {
             val ab = if (isImg) {
                 ActiveBox.full(meta.width, meta.height)
             } else {
-                // Detect OG letterbox/pillarbox bars from sparse samples
-                val abW = 128
-                val abH = even((meta.height * abW / meta.width.toDouble()).roundToInt()).coerceAtLeast(32)
-                val abFps = (12.0 / meta.durationSec.coerceAtLeast(1.0)).coerceIn(0.02, 2.0)
-                val abSamples = FfmpegRunner.decodeRgbFrames(
-                    context, req.jobId, local.absolutePath, abW, abH, fps = abFps, maxFrames = 14,
-                )
-                RecreatorVision.detectActiveBox(abSamples, meta.width, meta.height)
+                // Enough to tell black bars from a dark scene.
+                val sampleH = even((meta.height * BOX_W / meta.width.toDouble()).roundToInt()).coerceAtLeast(32)
+                val samples = mutableListOf<RgbFrame>()
+                FfmpegRunner.readFrames(
+                    context, req.jobId, local.absolutePath, BOX_W, sampleH,
+                    fps = RecreatorSampling.evenFps(meta.durationSec, 24, maxFps = 2.0),
+                    skipFrame = if (meta.durationSec >= LONG_MOVIE_THRESHOLD_SEC) "nokey" else null,
+                    maxFrames = 24,
+                ) { samples += it }
+                ShotMatcher.sourceBox(samples, meta.width, meta.height)
             }
             sources += SourceMeta(
                 id = "og_$idx",
@@ -245,400 +206,15 @@ object RecreatorEngine {
             )
         }
 
-        // Step 2: Analyze reference (active box, text ignore mask, shot cuts)
-        onProgress(20f, "Analyzing reference…", "[2/5] Detecting active box, meme-text mask & cuts…")
-        val refSampleH = even((refMeta.height * ANALYSIS_W / refMeta.width.toDouble()).roundToInt()).coerceAtLeast(48)
-        val layoutFps = (24.0 / refMeta.durationSec.coerceAtLeast(1.0)).coerceAtMost(4.0)
-        val layoutFrames = FfmpegRunner.decodeRgbFrames(
-            context, req.jobId, refLocal.absolutePath, ANALYSIS_W, refSampleH, fps = layoutFps, maxFrames = 32,
+        val matcher = ShotMatcher(
+            reader = { path, width, height, fps, startSec, durationSec, crop, skipFrame, maxFrames, onFrame ->
+                FfmpegRunner.readFrames(
+                    context, req.jobId, path, width, height, fps, startSec, durationSec, crop, skipFrame, maxFrames, onFrame,
+                )
+            },
+            log = onProgress,
         )
-        val refActiveBox = RecreatorVision.detectActiveBox(layoutFrames, refMeta.width, refMeta.height)
-        val cropStr = "crop=${even(refActiveBox.w)}:${even(refActiveBox.h)}:${(refActiveBox.x - refActiveBox.x % 2).coerceAtLeast(0)}:${(refActiveBox.y - refActiveBox.y % 2).coerceAtLeast(0)}"
-        val actH = even((refActiveBox.h * ANALYSIS_W / refActiveBox.w.toDouble()).roundToInt()).coerceAtLeast(48)
-        val refBudget = RecreatorSampling.frameBudget(ANALYSIS_W, actH, REF_FRAMES_BYTES, min = 360, max = 900)
-        val analysisFps = RecreatorSampling.evenFps(
-            refMeta.durationSec, refBudget, maxFps = min(6.0, refMeta.fps).coerceAtLeast(3.0),
-        )
-        val refFrames = FfmpegRunner.decodeRgbFrames(
-            context, req.jobId, refLocal.absolutePath,
-            outW = ANALYSIS_W, outH = actH,
-            fps = analysisFps,
-            cropFilter = cropStr,
-            maxFrames = refBudget,
-        )
-        val effFps = if (refFrames.isNotEmpty()) refFrames.size / refMeta.durationSec.coerceAtLeast(0.1) else analysisFps
-        val textMask = RecreatorVision.buildTextIgnoreMask(refFrames)
-        val maskRatio = textMask.count { it }.toDouble() / max(1, textMask.size)
-        val shotRanges = RecreatorVision.detectShots(refFrames, effFps, textMask, minShotSec = 0.25)
-        onProgress(
-            32f,
-            "Found ${shotRanges.size} shot(s)",
-            "      Found ${shotRanges.size} shot(s), active=${refActiveBox.w}x${refActiveBox.h} @ y=${refActiveBox.y}, mask=${"%.1f".format(maskRatio * 100)}%",
-        )
-
-        // Step 3: Index OG source frames for fast search (nokey for long movies >= 20 min, 1 frame for images)
-        onProgress(36f, "Indexing OG source(s)…", "[3/5] Indexing OG frames & matching shots…")
-        data class IndexedSource(
-            val meta: SourceMeta,
-            val frames: List<RgbFrame>,
-            val times: List<Double>,
-            val usedNokey: Boolean,
-        )
-        val longSourceCount = sources.count { !it.isImage && it.durationSec >= LONG_MOVIE_THRESHOLD_SEC }
-        fun longBudget(height: Int): Int = RecreatorSampling.frameBudget(
-            SEARCH_W, height, LONG_INDEX_BYTES / max(1, longSourceCount), min = 120, max = 900,
-        )
-        val indexedSources = sources.mapIndexed { sIdx, src ->
-            val srcAb = src.activeBox ?: ActiveBox.full(src.width, src.height)
-            val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
-            val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
-            val isLong = !src.isImage && src.durationSec >= LONG_MOVIE_THRESHOLD_SEC
-            val idxBudget = if (isLong) longBudget(sH) else 320
-            // Clips aim for about 180 frames, at least one every 2 s.
-            val idxFps = if (isLong) {
-                RecreatorSampling.evenFps(src.durationSec, idxBudget, maxFps = 2.5)
-            } else {
-                RecreatorSampling.evenFps(
-                    src.durationSec, idxBudget, maxFps = (180.0 / src.durationSec.coerceAtLeast(1.0)).coerceIn(0.5, 2.5),
-                )
-            }
-            val frames = when {
-                src.isImage -> FfmpegRunner.decodeRgbFrames(
-                    context, req.jobId, src.path, SEARCH_W, sH, maxFrames = 1,
-                )
-                isLong -> {
-                    onProgress(
-                        38f + sIdx * 8f,
-                        "Keyframe scan (${src.displayName.take(18)})…",
-                        "      Long movie (>=20m): using fast -skip_frame nokey index for ${src.id}…",
-                    )
-                    FfmpegRunner.decodeRgbFrames(
-                        context, req.jobId, src.path, SEARCH_W, sH,
-                        fps = idxFps, skipFrame = "nokey", cropFilter = sCrop, maxFrames = idxBudget,
-                    )
-                }
-                else -> FfmpegRunner.decodeRgbFrames(
-                    context, req.jobId, src.path, SEARCH_W, sH,
-                    fps = idxFps, cropFilter = sCrop, maxFrames = idxBudget,
-                )
-            }
-            val times = if (src.isImage) List(frames.size) { 0.0 }
-            else RecreatorSampling.frameTimes(frames.size, idxFps, startSec = 0.0, durationSec = src.durationSec)
-            onProgress(
-                46f + sIdx * 4f,
-                "Indexed ${src.id}",
-                if (src.isImage) "      Indexed still image for ${src.id}" else "      Indexed ${frames.size} frame(s) for ${src.id} (nokey=$isLong)",
-            )
-            IndexedSource(src, frames, times, isLong)
-        }
-
-        // Step 4: Match each shot (coarse top-K -> dense speed/reverse/freeze DP alignment -> effects)
-        val shots = mutableListOf<ShotPlan>()
-        val topK = 5
-        val fineFps = 10.0
-        val zoomScales = doubleArrayOf(1.0, 0.83, 0.69, 0.57, 0.48) // zooms ~1.0x .. 2.08x
-        val refTimeStep = 1.0 / effFps.coerceAtLeast(0.01)
-
-        // The second look at a long movie decodes all of it, so it happens at most
-        // once, and only if some shot needs it. Its samples fall halfway between
-        // the index's, which doubles how closely the movie is covered.
-        val sweeps = HashMap<String, Pair<List<RgbFrame>, List<Double>>>()
-        suspend fun sweepOf(src: SourceMeta): Pair<List<RgbFrame>, List<Double>> {
-            sweeps[src.id]?.let { return it }
-            val srcAb = src.activeBox ?: ActiveBox.full(src.width, src.height)
-            val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
-            val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
-            val budget = longBudget(sH)
-            val fps = RecreatorSampling.evenFps(src.durationSec, budget, maxFps = 2.5)
-            val start = 0.5 / fps
-            val frames = FfmpegRunner.decodeRgbFrames(
-                context, req.jobId, src.path, SEARCH_W, sH,
-                fps = fps, startSec = start, skipFrame = "noref", cropFilter = sCrop, maxFrames = budget,
-            )
-            return (frames to RecreatorSampling.frameTimes(frames.size, fps, start, src.durationSec))
-                .also { sweeps[src.id] = it }
-        }
-
-        shotRanges.forEachIndexed { i, range ->
-            val sStart = range.startIdx.coerceIn(0, refFrames.lastIndex)
-            val sEnd = (range.endIdx + 1).coerceIn(sStart + 1, refFrames.size)
-            val sFrames = refFrames.subList(sStart, sEnd)
-            val shotBox = RecreatorVision.detectShotActiveBox(sFrames, refActiveBox)
-            val (croppedShotFrames, shotMask) = if (shotBox != refActiveBox) {
-                val relX = ((shotBox.x - refActiveBox.x).toDouble() / refActiveBox.w * ANALYSIS_W).roundToInt().coerceIn(0, ANALYSIS_W - 2)
-                val relY = ((shotBox.y - refActiveBox.y).toDouble() / refActiveBox.h * actH).roundToInt().coerceIn(0, actH - 2)
-                val relW = (shotBox.w.toDouble() / refActiveBox.w * ANALYSIS_W).roundToInt().coerceIn(2, ANALYSIS_W - relX)
-                val relH = (shotBox.h.toDouble() / refActiveBox.h * actH).roundToInt().coerceIn(2, actH - relY)
-                val relBox = ActiveBox(relX, relY, relW, relH)
-                val slicedMask = BooleanArray(relW * relH)
-                for (yy in 0 until relH) {
-                    for (xx in 0 until relW) {
-                        slicedMask[yy * relW + xx] = textMask[(relY + yy) * ANALYSIS_W + (relX + xx)]
-                    }
-                }
-                sFrames.map { RecreatorVision.crop(it, relBox) } to slicedMask
-            } else {
-                sFrames to textMask
-            }
-
-            // Pick informative (non-flash, non-black) anchor frames for coarse & keyframe matching
-            val anchorIdxs = RecreatorVision.pickInformativeIndices(croppedShotFrames, shotMask, k = 3)
-            val smallAnchors = anchorIdxs.map { ai ->
-                val rf = croppedShotFrames[ai]
-                val tw = min(64, rf.width)
-                val th = min(64, max(24, (rf.height * tw / max(1, rf.width))))
-                RecreatorVision.resize(rf, tw, th) to
-                    RecreatorVision.resizeMask(shotMask, rf.width, rf.height, tw, th)
-            }
-
-            val shotDur = (range.endSec - range.startSec).coerceAtLeast(0.08)
-            val minGap = max(2.0, shotDur * 1.2)
-            val allCands = mutableListOf<RecreatorVision.CandidateMatch>()
-
-            for (idxSrc in indexedSources) {
-                val scored = scoreFrames(idxSrc.frames, idxSrc.times, idxSrc.meta.id, smallAnchors, zoomScales)
-                val picked = mutableListOf<RecreatorVision.CandidateMatch>()
-                for (c in scored) {
-                    if (idxSrc.meta.isImage || picked.none { kotlin.math.abs(it.ogCenterSec - c.ogCenterSec) < minGap }) {
-                        picked += c
-                        if (picked.size >= if (idxSrc.meta.isImage) 1 else topK) break
-                    }
-                }
-                allCands += picked
-            }
-            allCands.sortByDescending(::candidateRankScore)
-            val topCands = allCands.take(topK).toMutableList()
-            var bestCoarseScore = topCands.firstOrNull()?.score ?: -1f
-
-            // Automatic -skip_frame noref fallback sweep if long movie confidence < 0.58
-            var matchMethod = if (indexedSources.any { it.usedNokey }) "nokey_fine_dp" else "coarse_fine_dp"
-            if (bestCoarseScore < 0.58f && indexedSources.any { it.usedNokey }) {
-                onProgress(
-                    50f + 22f * i / max(1, shotRanges.size),
-                    "Sweeping shot ${i + 1}…",
-                    "      Shot $i low keyframe conf (${"%.2f".format(bestCoarseScore)}); running -skip_frame noref sweep…",
-                )
-                for (idxSrc in indexedSources.filter { it.usedNokey }) {
-                    val (sweep, sweepTimes) = sweepOf(idxSrc.meta)
-                    val scored = scoreFrames(sweep, sweepTimes, idxSrc.meta.id, smallAnchors, zoomScales)
-                    val picked = mutableListOf<RecreatorVision.CandidateMatch>()
-                    for (c in scored) {
-                        if (picked.none { kotlin.math.abs(it.ogCenterSec - c.ogCenterSec) < minGap }) {
-                            picked += c
-                            if (picked.size >= topK) break
-                        }
-                    }
-                    if ((picked.firstOrNull()?.score ?: -1f) > bestCoarseScore) {
-                        matchMethod = "noref_fine_dp"
-                        bestCoarseScore = picked.first().score
-                    }
-                    topCands += picked
-                }
-                topCands.sortByDescending(::candidateRankScore)
-            }
-
-            // Refine top candidate windows with dense speed / reverse / freeze-frame DP alignment
-            val refTimesArr = DoubleArray(croppedShotFrames.size) { k -> range.startSec + k * refTimeStep }
-            val candidatesToRefine = topCands.take(if (indexedSources.any { it.usedNokey }) 3 else topK)
-            data class RefinedMatch(
-                val cand: RecreatorVision.CandidateMatch,
-                val align: RecreatorVision.TimingAlignment,
-                val combinedScore: Float,
-                val ogAlignedFrames: List<RgbFrame>,
-                val cropBox: ActiveBox,
-                val isImage: Boolean,
-            )
-            var bestRefined: RefinedMatch? = null
-            val refAr = croppedShotFrames.first().width.toDouble() / max(1, croppedShotFrames.first().height)
-
-            if (req.autoTiming) {
-                for (cand in candidatesToRefine) {
-                    val srcMeta = sources.first { it.id == cand.sourceId }
-                    if (srcMeta.isImage) {
-                        val imgFrames = indexedSources.firstOrNull { it.meta.id == cand.sourceId }?.frames.orEmpty()
-                        val imgFr = imgFrames.firstOrNull() ?: continue
-                        val cropBox = RecreatorVision.aspectCropBox(imgFr.width, imgFr.height, refAr, cand.cxNorm, cand.cyNorm, cand.zoom)
-                        val c = RecreatorVision.crop(imgFr, cropBox)
-                        val aligned = listOf(if (cand.flipped) RecreatorVision.flipHorizontal(c) else c)
-                        val combinedScore = candidateRankScore(cand)
-                        if (bestRefined == null || combinedScore > bestRefined.combinedScore) {
-                            val imgAlign = RecreatorVision.TimingAlignment(
-                                speed = 1.0,
-                                reverse = false,
-                                freezeSegments = emptyList(),
-                                ogStartSec = 0.0,
-                                ogEndSec = shotDur,
-                                confidence = cand.score,
-                                rankScore = combinedScore,
-                            )
-                            bestRefined = RefinedMatch(cand, imgAlign, combinedScore, aligned, cropBox, isImage = true)
-                        }
-                        continue
-                    }
-                    val srcAb = srcMeta.activeBox ?: ActiveBox.full(srcMeta.width, srcMeta.height)
-                    val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
-                    val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
-                    // A keyframe stands in for everything until the next one, so the
-                    // real moment can be a few seconds away from where it was indexed.
-                    val fromKeyframes = indexedSources.any { it.meta.id == srcMeta.id && it.usedNokey }
-                    val pad = max(if (fromKeyframes) 6.0 else 2.0, shotDur * 2.2)
-                    val winStart = (cand.ogCenterSec - pad).coerceAtLeast(0.0)
-                    val winEnd = (cand.ogCenterSec + pad).coerceAtMost(srcMeta.durationSec)
-                    val winDur = (winEnd - winStart).coerceAtLeast(0.2)
-                    val winFps = RecreatorSampling.evenFps(winDur, maxFrames = 220, maxFps = fineFps)
-                    val ogWin = FfmpegRunner.decodeRgbFrames(
-                        context, req.jobId, srcMeta.path, SEARCH_W, sH,
-                        fps = winFps, startSec = winStart, durationSec = winDur,
-                        cropFilter = sCrop, maxFrames = 220,
-                    )
-                    if (ogWin.size < 2) continue
-                    val ogTimesArr = DoubleArray(ogWin.size) { j -> winStart + j / winFps }
-
-                    // Localize exact crop only if zoom-adjusted template score matches/beats the coarse candidate
-                    val (midRef, midMask) = smallAnchors[smallAnchors.size / 2]
-                    val midDesc = RecreatorVision.makeDescriptor(midRef, size = 24, mask = midMask)
-                    val coarseBox = RecreatorVision.aspectCropBox(SEARCH_W, sH, refAr, cand.cxNorm, cand.cyNorm, cand.zoom)
-                    var bestWinIdx = 0
-                    var bestRough = -2f
-                    ogWin.forEachIndexed { j, fr ->
-                        val c = RecreatorVision.crop(fr, coarseBox)
-                        val o = if (cand.flipped) RecreatorVision.flipHorizontal(c) else c
-                        val d = RecreatorVision.dot(midDesc, RecreatorVision.makeDescriptor(o, size = 24))
-                        if (d > bestRough) { bestRough = d; bestWinIdx = j }
-                    }
-                    val loc = RecreatorVision.matchTemplateMultiZoom(
-                        refFrame = midRef,
-                        mask = midMask,
-                        ogFrame = ogWin[bestWinIdx],
-                        scales = zoomScales,
-                    )
-                    val locAdj = loc.score - 0.045f * (loc.zoom - 1.0).toFloat()
-                    val refinedCand = if (locAdj >= candidateRankScore(cand) - 0.02f) {
-                        cand.copy(
-                            cxNorm = loc.cxNorm,
-                            cyNorm = loc.cyNorm,
-                            zoom = loc.zoom,
-                            flipped = loc.flipped,
-                            score = max(cand.score, loc.score),
-                        )
-                    } else {
-                        cand
-                    }
-                    val align = RecreatorVision.alignShotTiming(
-                        refFrames = croppedShotFrames,
-                        refTimes = refTimesArr,
-                        ogFrames = ogWin,
-                        ogTimes = ogTimesArr,
-                        mask = shotMask,
-                        flipped = refinedCand.flipped,
-                        cxNorm = refinedCand.cxNorm,
-                        cyNorm = refinedCand.cyNorm,
-                        zoom = refinedCand.zoom,
-                    )
-                    // Keep strong color+gray template weight so wrong-color scenes cannot hijack Candidate #1
-                    val combinedScore = 0.55f * candidateRankScore(refinedCand) + 0.45f * align.confidence +
-                        if (!align.reverse) 0.02f else 0f
-                    if (bestRefined == null || combinedScore > bestRefined.combinedScore) {
-                        val cropBox = RecreatorVision.aspectCropBox(SEARCH_W, sH, refAr, refinedCand.cxNorm, refinedCand.cyNorm, refinedCand.zoom)
-                        val sIdx0 = ogTimesArr.indexOfFirst { it >= align.ogStartSec - 0.05 }.coerceAtLeast(0)
-                        val sIdx1 = ogTimesArr.indexOfLast { it <= align.ogEndSec + 0.05 }.coerceAtLeast(sIdx0)
-                        val span = ogWin.subList(sIdx0, (sIdx1 + 1).coerceAtMost(ogWin.size))
-                            .map { fr ->
-                                val c = RecreatorVision.crop(fr, cropBox)
-                                if (refinedCand.flipped) RecreatorVision.flipHorizontal(c) else c
-                            }
-                        val aligned = if (align.reverse) span.reversed() else span
-                        bestRefined = RefinedMatch(refinedCand, align, combinedScore, aligned, cropBox, isImage = false)
-                    }
-                }
-            }
-
-            val finalShot = if (bestRefined != null && (bestRefined.isImage || bestRefined.align.confidence >= 0.45f)) {
-                val rc = bestRefined.cand
-                val al = bestRefined.align
-                val effects = RecreatorVision.detectShotEffects(
-                    refShotFrames = croppedShotFrames,
-                    ogShotFrames = bestRefined.ogAlignedFrames,
-                    mask = shotMask,
-                    refFps = effFps,
-                )
-                ShotPlan(
-                    id = i,
-                    refStartSec = range.startSec,
-                    refEndSec = range.endSec,
-                    sourceId = rc.sourceId,
-                    ogStartSec = if (bestRefined.isImage) 0.0 else al.ogStartSec,
-                    ogEndSec = if (bestRefined.isImage) shotDur else al.ogEndSec,
-                    speed = if (bestRefined.isImage) 1.0 else al.speed,
-                    reverse = if (bestRefined.isImage) false else al.reverse,
-                    flip = rc.flipped,
-                    freezeSegments = if (bestRefined.isImage) emptyList() else al.freezeSegments,
-                    crop = CropSpec(rc.cxNorm, rc.cyNorm, rc.zoom.coerceIn(1.0, 2.2)),
-                    activeBox = shotBox,
-                    confidence = if (bestRefined.isImage) rc.score.toDouble().coerceIn(0.0, 1.0)
-                    else (0.55 * rc.score + 0.45 * al.confidence).coerceIn(0.0, 1.0),
-                    matchMethod = if (bestRefined.isImage) "image_match" else matchMethod,
-                    effects = effects,
-                )
-            } else {
-                // Direct color+gray match (v1.8.1 behavior) when autoTiming is off or alignment confidence is weak
-                val fallback = topCands.firstOrNull() ?: RecreatorVision.CandidateMatch(sources.first().id, 0.0, 0.5, 0.5, 1.0, false, 0f)
-                val srcMeta = sources.first { it.id == fallback.sourceId }
-                val ogStart = if (srcMeta.isImage) 0.0 else {
-                    (fallback.ogCenterSec - shotDur / 2.0).coerceIn(0.0, (srcMeta.durationSec - 0.1).coerceAtLeast(0.0))
-                }
-                val ogEnd = if (srcMeta.isImage) shotDur else (ogStart + shotDur).coerceAtMost(srcMeta.durationSec)
-                val srcAb = srcMeta.activeBox ?: ActiveBox.full(srcMeta.width, srcMeta.height)
-                val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
-                val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
-                val ogDirect = if (srcMeta.isImage) {
-                    FfmpegRunner.decodeRgbFrames(
-                        context, req.jobId, srcMeta.path, SEARCH_W, sH, maxFrames = 1,
-                    )
-                } else {
-                    FfmpegRunner.decodeRgbFrames(
-                        context, req.jobId, srcMeta.path, SEARCH_W, sH,
-                        fps = effFps.coerceIn(2.0, 6.0), startSec = ogStart, durationSec = (ogEnd - ogStart).coerceAtLeast(0.2),
-                        cropFilter = sCrop, maxFrames = 60,
-                    )
-                }
-                val cropBox = RecreatorVision.aspectCropBox(SEARCH_W, sH, refAr, fallback.cxNorm, fallback.cyNorm, fallback.zoom)
-                val ogAligned = ogDirect.map { fr ->
-                    val c = RecreatorVision.crop(fr, cropBox)
-                    if (fallback.flipped) RecreatorVision.flipHorizontal(c) else c
-                }
-                val effects = if (ogAligned.isNotEmpty()) {
-                    RecreatorVision.detectShotEffects(croppedShotFrames, ogAligned, shotMask, refFps = effFps)
-                } else ShotEffects()
-                ShotPlan(
-                    id = i,
-                    refStartSec = range.startSec,
-                    refEndSec = range.endSec,
-                    sourceId = fallback.sourceId,
-                    ogStartSec = ogStart,
-                    ogEndSec = ogEnd,
-                    speed = 1.0,
-                    reverse = false,
-                    flip = fallback.flipped,
-                    crop = CropSpec(fallback.cxNorm, fallback.cyNorm, fallback.zoom.coerceIn(1.0, 2.2)),
-                    activeBox = shotBox,
-                    confidence = fallback.score.toDouble().coerceIn(0.0, 1.0),
-                    matchMethod = when {
-                        srcMeta.isImage -> "image_match"
-                        !req.autoTiming -> "direct_color_ncc"
-                        else -> "direct_fallback"
-                    },
-                    effects = effects,
-                )
-            }
-            shots += finalShot
-            onProgress(
-                52f + 22f * (i + 1) / max(1, shotRanges.size),
-                "Matched shot ${i + 1}/${shotRanges.size}",
-                "      Shot ${i + 1}/${shotRanges.size}: ${finalShot.sourceId} ${"%.2f".format(finalShot.ogStartSec)}-${"%.2f".format(finalShot.ogEndSec)}s " +
-                    "spd=${finalShot.speed}x z=${"%.2f".format(finalShot.crop.zoom)} flip=${finalShot.flip} rev=${finalShot.reverse} frz=${finalShot.freezeSegments.size} conf=${"%.2f".format(finalShot.confidence)} [${finalShot.matchMethod}]",
-            )
-        }
+        val matched = matcher.match(refMeta, sources, req.autoTiming)
 
         val plan = EditPlan(
             refPath = refMeta.path,
@@ -648,8 +224,8 @@ object RecreatorEngine {
             refDurationSec = refMeta.durationSec,
             refHasAudio = refMeta.hasAudio,
             refAudioCodec = refMeta.audioCodec,
-            refActiveBox = refActiveBox,
-            textMaskRatio = maskRatio,
+            refActiveBox = matched.pictureBox,
+            textMaskRatio = matched.textMaskRatio,
             sources = sources,
             render = RenderConfig(
                 size = req.preset.size,
@@ -660,7 +236,7 @@ object RecreatorEngine {
                 crf = req.preset.crf,
                 preset = req.preset.x264Preset,
             ),
-            shots = shots,
+            shots = matched.shots,
         )
         RecreatorProjects.save(context, req.projectId, plan, name = req.name)
         return plan
@@ -881,7 +457,7 @@ object RecreatorEngine {
             val barPaint = Paint().apply { color = Color.rgb(24, 24, 30) }
             canvas.drawRect(0f, yTop.toFloat(), (tile * 3).toFloat(), (yTop + headH).toFloat(), barPaint)
             val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = if (shot.confidence >= 0.6) Color.rgb(74, 222, 128) else Color.rgb(251, 191, 36)
+                color = if (shot.confidence >= ShotPlan.GOOD_MATCH) Color.rgb(74, 222, 128) else Color.rgb(251, 191, 36)
                 textSize = 13f
                 typeface = Typeface.MONOSPACE
             }
@@ -897,7 +473,7 @@ object RecreatorEngine {
                 if (shot.effects.fadeIn.type != "none") add("IN:${shot.effects.fadeIn.type}")
                 if (shot.effects.fadeOut.type != "none") add("OUT:${shot.effects.fadeOut.type}")
             }.joinToString(" ").ifBlank { "clean" }
-            val ogLabel = if (ogSrc?.isImage == true) "OG IMG" else "OG ${"%.1f".format(shot.ogStartSec)}-${"%.1f".format(shot.ogEndSec)}s"
+            val ogLabel = if (shot.isMissing) "NOT FOUND" else if (ogSrc?.isImage == true) "OG IMG" else "OG ${"%.1f".format(shot.ogStartSec)}-${"%.1f".format(shot.ogEndSec)}s"
             canvas.drawText(
                 "Shot ${i + 1} | $ogLabel | conf=${"%.2f".format(shot.confidence)} | $tags",
                 8f,
@@ -910,7 +486,7 @@ object RecreatorEngine {
             val cMid = outCursor + shot.refDurationSec / 2.0
             outCursor += shot.refDurationSec
 
-            val ogPath = ogSrc?.path
+            val ogPath = ogSrc?.path?.takeUnless { shot.isMissing }
             listOf(
                 FfmpegRunner.decodeSingleFrame(context, jobId, plan.refPath, rMid, tile, tile),
                 ogPath?.let { FfmpegRunner.decodeSingleFrame(context, jobId, it, oMid, tile, tile) },

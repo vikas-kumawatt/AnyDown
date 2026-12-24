@@ -1,6 +1,5 @@
 package com.anydown.downloader.domain.recreator
 
-import com.anydown.downloader.domain.recreator.RecreatorModels.RgbFrame
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -30,18 +29,6 @@ class RecreatorSamplingTest {
         assertEquals(900, RecreatorSampling.frameBudget(144, 60, 32 * mb, min = 120, max = 900))
         assertEquals(655, RecreatorSampling.frameBudget(160, 160, 48 * mb, min = 360, max = 900))
         assertEquals(360, RecreatorSampling.frameBudget(160, 480, 48 * mb, min = 360, max = 900))
-    }
-
-    @Test
-    fun `cuts are timed correctly below one frame per second`() {
-        // 40 frames over 80 s, cutting from black to white halfway.
-        val frames = List(40) { i ->
-            RgbFrame(16, 16, ByteArray(16 * 16 * 3) { if (i < 20) 0 else 0xFF.toByte() })
-        }
-        val shots = RecreatorVision.detectShots(frames, fps = 0.5, mask = BooleanArray(256))
-        assertEquals(2, shots.size)
-        assertEquals(40.0, shots[1].startSec, 1e-6)
-        assertEquals(80.0, shots[1].endSec, 1e-6)
     }
 
     @Test

@@ -43,6 +43,15 @@ class RecreatorEditingTest {
     }
 
     @Test
+    fun `a shot nobody found becomes manual once it's given a time`() {
+        val missing = shot(0, 0.0, 2.0).copy(matchMethod = ShotPlan.NOT_FOUND)
+        assertTrue(ShotPlan.fromJson(missing.toJson()).isMissing)
+        assertFalse(RecreatorEditing.withStart(missing, 5.0, clip).isMissing)
+        assertFalse(RecreatorEditing.withSource(missing, photo).isMissing)
+        assertEquals("matched", RecreatorEditing.withStart(shot(0, 0.0, 2.0).copy(matchMethod = "matched"), 5.0, clip).matchMethod)
+    }
+
+    @Test
     fun `splitting a shot shows exactly the same frames`() {
         val moving = shot(0, 0.0, 2.0).retimed(speed = 2.0)
         val backwards = shot(0, 0.0, 2.0).copy(reverse = true)

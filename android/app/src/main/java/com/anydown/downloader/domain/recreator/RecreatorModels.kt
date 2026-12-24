@@ -287,7 +287,15 @@ object RecreatorModels {
             .put("match_method", matchMethod)
             .put("effects", effects.toJson())
 
+        /** Nothing in the originals looks like this shot; the source and time are a guess. */
+        val isMissing: Boolean get() = matchMethod == NOT_FOUND
+
         companion object {
+            const val NOT_FOUND = "not_found"
+
+            /** From here up, a match can be taken as right without a second look. */
+            const val GOOD_MATCH = 0.8
+
             fun fromJson(o: JSONObject) = ShotPlan(
                 id = o.getInt("id"),
                 refStartSec = o.getDouble("ref_start_sec"),

@@ -3,6 +3,7 @@ package com.anydown.downloader.data
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import com.anydown.downloader.domain.recreator.RecreatorModels.ActiveBox
 import com.anydown.downloader.domain.recreator.RecreatorModels.RgbFrame
 import com.anydown.downloader.domain.recreator.RecreatorModels.VideoMeta
 import kotlinx.coroutines.Dispatchers
@@ -175,39 +176,45 @@ object FfmpegRunner {
         }
 
     /**
-     * Decode video frames into compact RGB24 buffers straight from ffmpeg's stdout pipe.
-     * Supports optional [startSec]/[durationSec], [fps], and [skipFrame] ("nokey" / "noref").
+     * Decodes frames straight from ffmpeg's stdout and hands them over one by one,
+     * so a caller that only needs part of each doesn't have to hold them all.
+     *
+     * With an [fps], frame `i` is what's on screen at [startSec] + i / fps.
+     * [skipFrame] is ffmpeg's -skip_frame: "nokey" or "noref".
      */
-    suspend fun decodeRgbFrames(
+    suspend fun readFrames(
         context: Context,
         jobId: String,
         path: String,
         outW: Int,
         outH: Int,
-        fps: Double? = null,
-        startSec: Double? = null,
+        fps: Double = 0.0,
+        startSec: Double = 0.0,
         durationSec: Double? = null,
+        crop: ActiveBox? = null,
         skipFrame: String? = null,
-        cropFilter: String? = null,
-        maxFrames: Int = 600,
-    ): List<RgbFrame> = withContext(Dispatchers.IO) {
+        maxFrames: Int = 1,
+        onFrame: (RgbFrame) -> Unit,
+    ) = withContext(Dispatchers.IO) {
         YtDlpSource.ensureInitialised(context)
         val bin = ffmpegBinary(context)
         val args = mutableListOf(bin.absolutePath, "-hide_banner", "-loglevel", "error")
         if (!skipFrame.isNullOrBlank()) {
             args += listOf("-skip_frame", skipFrame)
         }
-        if (startSec != null && startSec > 0.0) {
-            args += listOf("-ss", "%.3f".format(java.util.Locale.US, startSec))
+        if (startSec > 0.0) {
+            args += listOf("-ss", "%.4f".format(java.util.Locale.US, startSec))
         }
         args += listOf("-i", path)
         if (durationSec != null && durationSec > 0.0) {
-            args += listOf("-t", "%.3f".format(java.util.Locale.US, durationSec))
+            args += listOf("-t", "%.4f".format(java.util.Locale.US, durationSec))
         }
         val vfParts = mutableListOf<String>()
-        if (!cropFilter.isNullOrBlank()) vfParts += cropFilter
-        if (fps != null && fps > 0.0) vfParts += "fps=%.6f".format(java.util.Locale.US, fps)
-        vfParts += "scale=$outW:$outH:flags=fast_bilinear"
+        if (crop != null) vfParts += "crop=${crop.w}:${crop.h}:${crop.x}:${crop.y}"
+        // Rounded to nearest, as it is by default, frames come out up to half a step late.
+        if (fps > 0.0) vfParts += "fps=%.6f:start_time=0:round=up".format(java.util.Locale.US, fps)
+        // The quicker scalers skip pixels, which turns fine detail into noise.
+        vfParts += "scale=$outW:$outH:flags=area"
         args += listOf(
             "-an",
             "-vf", vfParts.joinToString(","),
@@ -223,17 +230,17 @@ object FfmpegRunner {
         activeProcs[jobId] = proc
 
         val frameBytes = outW * outH * 3
-        val frames = ArrayList<RgbFrame>()
+        var count = 0
         try {
             val stderrThread = Thread {
                 runCatching {
                     val err = proc.errorStream.readBytes().toString(Charsets.UTF_8)
-                    if (err.isNotBlank()) Log.d(TAG, "decodeRgbFrames stderr: ${err.take(300)}")
+                    if (err.isNotBlank()) Log.d(TAG, "readFrames stderr: ${err.take(300)}")
                 }
             }
             stderrThread.start()
             BufferedInputStream(proc.inputStream, 64 * 1024).use { input ->
-                while (frames.size < maxFrames) {
+                while (count < maxFrames) {
                     val buf = ByteArray(frameBytes)
                     var read = 0
                     while (read < frameBytes) {
@@ -242,7 +249,8 @@ object FfmpegRunner {
                         read += n
                     }
                     if (read < frameBytes) break
-                    frames += RgbFrame(outW, outH, buf)
+                    onFrame(RgbFrame(outW, outH, buf))
+                    count++
                 }
             }
             stderrThread.join(3_000)
@@ -250,7 +258,6 @@ object FfmpegRunner {
         } finally {
             activeProcs.remove(jobId)
         }
-        frames
     }
 
     /** Decode a single frame at [tSec] into an RGB24 buffer (used for verify_grid.png). */
@@ -261,15 +268,11 @@ object FfmpegRunner {
         tSec: Double,
         outW: Int,
         outH: Int,
-    ): RgbFrame? = decodeRgbFrames(
-        context = context,
-        jobId = jobId,
-        path = path,
-        outW = outW,
-        outH = outH,
-        startSec = tSec.coerceAtLeast(0.0),
-        maxFrames = 1,
-    ).firstOrNull()
+    ): RgbFrame? {
+        var frame: RgbFrame? = null
+        readFrames(context, jobId, path, outW, outH, startSec = tSec.coerceAtLeast(0.0)) { frame = it }
+        return frame
+    }
 
     private fun parseFraction(raw: String): Double {
         val parts = raw.split('/')

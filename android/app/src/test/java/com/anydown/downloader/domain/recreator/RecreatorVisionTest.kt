@@ -27,29 +27,6 @@ class RecreatorVisionTest {
     }
 
     @Test
-    fun `detectShotActiveBox trims letterbox bars on mixed-ratio shot`() {
-        val sw = 80
-        val sh = 120
-        val rng = Random(42)
-        val frames = List(8) {
-            val d = ByteArray(sw * sh * 3)
-            for (y in 20 until 100) {
-                for (x in 0 until sw) {
-                    val i = (y * sw + x) * 3
-                    d[i] = rng.nextInt(40, 220).toByte()
-                    d[i + 1] = rng.nextInt(40, 220).toByte()
-                    d[i + 2] = rng.nextInt(40, 220).toByte()
-                }
-            }
-            RgbFrame(sw, sh, d)
-        }
-        val box = RecreatorVision.detectShotActiveBox(frames, ActiveBox(0, 0, 720, 1280))
-        assertTrue("Expected top bar trimmed, got $box", box.y in 180..250)
-        assertTrue("Expected bottom bar trimmed, got $box", box.h in 800..900)
-        assertEquals(720, box.w)
-    }
-
-    @Test
     fun `detectActiveBox strips static white meme header banner`() {
         val sw = 80
         val sh = 120
@@ -74,31 +51,6 @@ class RecreatorVisionTest {
         }
         val box = RecreatorVision.detectActiveBox(frames, 400, 600)
         assertTrue("Expected white header trimmed, got $box", box.y in 100..140)
-    }
-
-    @Test
-    fun `matchTemplateMultiZoom finds horizontally flipped crop`() {
-        val og = makePatternFrame(120, 72, seed = 9)
-        val crop = RecreatorVision.crop(og, ActiveBox(24, 6, 60, 60))
-        val flipped = RecreatorVision.flipHorizontal(crop)
-        val res = RecreatorVision.matchTemplateMultiZoom(
-            refFrame = flipped,
-            mask = BooleanArray(flipped.width * flipped.height),
-            ogFrame = og,
-            scales = doubleArrayOf(1.0, 0.83),
-        )
-        assertTrue("Expected flipped=true, got $res", res.flipped)
-        assertTrue("Expected strong NCC score > 0.75, got $res", res.score > 0.75f)
-    }
-
-    @Test
-    fun `detectShots splits hard cut cleanly`() {
-        val a = makePatternFrame(40, 40, seed = 1)
-        val bData = ByteArray(40 * 40 * 3) { 230.toByte() }
-        val b = RgbFrame(40, 40, bData)
-        val frames = List(6) { a } + List(6) { b }
-        val shots = RecreatorVision.detectShots(frames, fps = 6.0, mask = BooleanArray(40 * 40), minShotSec = 0.25)
-        assertEquals(2, shots.size)
     }
 
     private fun makeSimMatrix(nRef: Int, nOg: Int, refTimes: DoubleArray, ogTimes: DoubleArray, mapFn: (Double) -> Double): Array<FloatArray> =
@@ -178,21 +130,6 @@ class RecreatorVisionTest {
     }
 
     @Test
-    fun `makeMaskedWeightedPair ignores masked meme text region`() {
-        val og = makePatternFrame(48, 48, seed = 11)
-        val withTextData = og.data.copyOf()
-        val mask = BooleanArray(48 * 48)
-        for (y in 0 until 12) for (x in 0 until 48) {
-            mask[y * 48 + x] = true
-            val i = (y * 48 + x) * 3
-            withTextData[i] = 255.toByte(); withTextData[i + 1] = 0; withTextData[i + 2] = 0
-        }
-        val withText = RgbFrame(48, 48, withTextData)
-        val sim = RecreatorVision.makeMaskedWeightedPair(withText, og, mask = mask, size = 32)
-        assertTrue("Expected high masked similarity > 0.90, got $sim", sim > 0.90f)
-    }
-
-    @Test
     fun `fitTimingModel rejects false freeze on moving reference frames`() {
         val nOg = 50
         val ogTimes = DoubleArray(nOg) { it * 0.1 }
@@ -246,20 +183,4 @@ class RecreatorVisionTest {
         assertEquals("Expected 1.0x preserved within noise margin", 1.0, model.speed, 0.01)
     }
 
-    @Test
-    fun `matchTemplateMultiZoom keeps zoom 1_0 when landscape ref is wider than square OG`() {
-        val og = makePatternFrame(144, 144, seed = 21)
-        // Crop a wider 1.23:1 slice centered vertically at y=60 (like Shot 1 in AnyDown v1.9.1 bug report)
-        val wideRef = RecreatorVision.crop(og, ActiveBox(0, 12, 144, 117))
-        val res = RecreatorVision.matchTemplateMultiZoom(
-            refFrame = wideRef,
-            mask = BooleanArray(wideRef.width * wideRef.height),
-            ogFrame = og,
-            scales = doubleArrayOf(1.0, 0.83, 0.69, 0.57, 0.48),
-        )
-        assertEquals("Expected full-width zoom=1.0, got $res", 1.0, res.zoom, 0.02)
-        assertTrue("Expected centered cxNorm ~0.5, got $res", res.cxNorm in 0.45..0.55)
-        assertTrue("Expected cyNorm near 0.49, got $res", res.cyNorm in 0.42..0.56)
-        assertTrue("Expected strong NCC > 0.85, got $res", res.score > 0.85f)
-    }
 }

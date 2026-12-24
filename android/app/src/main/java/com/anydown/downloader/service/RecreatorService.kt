@@ -192,7 +192,8 @@ class RecreatorService : Service() {
                         onProgress = onProgress,
                     )
                     RecreatorBus.planReady(plan, projectId, name, jobId)
-                    if (reviewFirst) null
+                    // Shots that aren't in the originals need a person, whatever was asked for.
+                    if (reviewFirst || plan.shots.any { it.isMissing }) null
                     else RecreatorEngine.renderPlan(this@RecreatorService, jobId, projectId, plan, onProgress)
                 }
             }
