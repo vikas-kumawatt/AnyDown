@@ -176,7 +176,11 @@ object RecreatorEditing {
         val start = startSec.coerceIn(0.0, latest)
         val shift = start - shot.ogStartSec
         val moved = shot.freezeSegments.map { it.copy(ogSec = (it.ogSec + shift).coerceIn(0.0, latest)) }
-        return shot.retimed(startSec = start).copy(freezeSegments = moved)
+        return shot.retimed(startSec = start).copy(
+            freezeSegments = moved,
+            // Someone has now said where it's from.
+            matchMethod = if (shot.isMissing) "manual" else shot.matchMethod,
+        )
     }
 
     /** How much of the source's width and height is visible, each 0 to 1. */

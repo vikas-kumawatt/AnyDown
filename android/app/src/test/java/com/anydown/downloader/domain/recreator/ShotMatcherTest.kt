@@ -1,0 +1,205 @@
+package com.anydown.downloader.domain.recreator
+
+import com.anydown.downloader.domain.recreator.RecreatorModels.ActiveBox
+import com.anydown.downloader.domain.recreator.RecreatorModels.RgbFrame
+import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
+import com.anydown.downloader.domain.recreator.RecreatorModels.SourceMeta
+import com.anydown.downloader.domain.recreator.RecreatorModels.VideoMeta
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.random.Random
+
+/** Whole edits, drawn from formulas, matched the way the app matches real ones. */
+class ShotMatcherTest {
+
+    /** Red, green and blue at a point of the picture, across and down from 0 to 1. */
+    private class Clip(val w: Int, val h: Int, val sec: Double, val colour: (x: Double, y: Double, t: Double) -> IntArray)
+
+    private fun reader(clips: Map<String, Clip>) =
+        ShotMatcher.FrameReader { path, w, h, fps, start, length, crop, _, max, onFrame ->
+            val clip = clips.getValue(path)
+            val box = crop ?: ActiveBox.full(clip.w, clip.h)
+            val end = minOf(clip.sec, start + (length ?: clip.sec))
+            for (i in 0 until max) {
+                val t = start + if (fps > 0) i / fps else 0.0
+                if (clip.sec > 0 && t >= end - 1e-6 || clip.sec == 0.0 && i > 0) break
+                val shown = (t * 30 + 1e-6).toInt() / 30.0
+                val data = ByteArray(w * h * 3)
+                for (y in 0 until h) for (x in 0 until w) {
+                    val c = clip.colour(
+                        (box.x + (x + 0.5) * box.w / w) / clip.w, (box.y + (y + 0.5) * box.h / h) / clip.h, shown,
+                    )
+                    for (k in 0..2) data[(y * w + x) * 3 + k] = c[k].coerceIn(0, 255).toByte()
+                }
+                onFrame(RgbFrame(w, h, data))
+            }
+        }
+
+    /** A dim scene, black down one side, with something bright crossing it. */
+    private fun scene(seed: Int, x: Double, y: Double, t: Double): IntArray {
+        val r = Random(seed)
+        val a = 4 + r.nextDouble() * 10
+        val b = 4 + r.nextDouble() * 10
+        val c = r.nextDouble() * 6
+        val row = 0.2 + r.nextDouble() * 0.6
+        val from = r.nextDouble()
+        val pace = (0.08 + r.nextDouble() * 0.15) * if (r.nextBoolean()) 1 else -1
+        val size = 0.05 + r.nextDouble() * 0.06
+        val dark = if (x < 0.25) 0.0 else 1.0
+        val block = Random(seed * 7919 + (x * 14).toInt() * 31 + (y * 9).toInt()).nextInt(40)
+        val base = dark * (34 + 26 * sin(a * x + c) * sin(b * y + 2 * c) + 8 * sin((a + 9) * x - (b + 7) * y) + block)
+        val spot = if (hypot(x - 0.55 - 0.4 * sin(6 * (from + t * pace)), (y - row) * 0.56) < size) 120.0 else 0.0
+        val l = base + spot
+        return intArrayOf((l * 1.15).toInt(), (l * 0.95).toInt(), (l * 0.7).toInt())
+    }
+
+    private fun original(x: Double, y: Double, t: Double) = scene((t / 5).toInt() + 1, x, y, t % 5)
+
+    private val og = Clip(640, 360, 40.0, ::original)
+    private val ogMeta = SourceMeta(
+        "og_0", "og", "og", 640, 360, 30.0, 40.0, hasAudio = true, activeBox = ActiveBox.full(640, 360), isImage = false,
+    )
+
+    private fun match(ref: Clip): ShotMatcher.Result = runBlocking {
+        ShotMatcher(reader(mapOf("ref" to ref, "og" to og)))
+            .match(VideoMeta("ref", ref.w, ref.h, 30.0, ref.sec, true, "aac", "h264"), listOf(ogMeta), autoTiming = true)
+    }
+
+    private fun ShotPlan.isAt(from: Double, to: Double) {
+        assertFalse("$this", isMissing)
+        assertEquals("$this", from, ogStartSec, 0.1)
+        assertEquals("$this", to, ogEndSec, 0.1)
+    }
+
+    /** White letters-to-be on the black above the picture, which never move. */
+    private fun caption(x: Double, y: Double): Boolean = y in 0.25..0.29 && x in 0.15..0.85 && (x * 40).toInt() % 3 != 0
+
+    /** A phone-shaped meme: black, a caption, and the picture across the middle. */
+    private fun meme(sec: Double, picture: (x: Double, y: Double, t: Double) -> IntArray) = Clip(360, 640, sec) { x, y, t ->
+        val top = 218 / 640.0
+        val height = 202 / 640.0
+        when {
+            y >= top && y < top + height -> picture(x, (y - top) / height, t)
+            caption(x, y) -> intArrayOf(255, 255, 255)
+            else -> intArrayOf(0, 0, 0)
+        }
+    }
+
+    @Test
+    fun `dark scenes under a caption are found where they are, and a foreign one isn't`() {
+        val result = match(
+            meme(8.0) { x, y, t ->
+                when {
+                    t < 2 -> original(x, y, 11 + t)
+                    t < 4 -> scene(99, x, y, t)
+                    t < 6 -> original(1 - x, y, 21 + t - 4)
+                    else -> original(0.3 + x / 1.5, 0.2 + y / 1.5, 6.5 + t - 6)
+                }
+            },
+        )
+
+        assertEquals("${result.pictureBox}", 360.0, result.pictureBox.w.toDouble(), 12.0)
+        assertEquals("${result.pictureBox}", 202.0, result.pictureBox.h.toDouble(), 12.0)
+        assertEquals("${result.pictureBox}", 218.0, result.pictureBox.y.toDouble(), 8.0)
+
+        assertEquals(listOf(0.0, 2.0, 4.0, 6.0), result.shots.map { (it.refStartSec * 10).roundToInt() / 10.0 })
+        val (plain, foreign, mirrored, zoomed) = result.shots
+        plain.isAt(11.0, 13.0)
+        assertFalse(plain.flip)
+        assertEquals(1.0, plain.crop.zoom, 0.05)
+        assertEquals(RecreatorModels.ShotEffects(), plain.effects)
+
+        assertTrue("$foreign", foreign.isMissing)
+        assertEquals(RecreatorModels.ShotEffects(), foreign.effects)
+
+        mirrored.isAt(21.0, 23.0)
+        assertTrue(mirrored.flip)
+
+        zoomed.isAt(6.5, 8.5)
+        assertEquals(1.5, zoomed.crop.zoom, 0.08)
+        assertEquals(0.3 + 0.5 / 1.5, zoomed.crop.centerXNorm, 0.03)
+    }
+
+    @Test
+    fun `speed and direction are found`() {
+        val result = match(
+            meme(4.0) { x, y, t -> if (t < 2) original(x, y, 30.5 + t * 2) else original(x, y, 18.5 - (t - 2)) },
+        )
+        assertEquals(2, result.shots.size)
+        val (fast, backwards) = result.shots
+        fast.isAt(30.5, 34.5)
+        assertEquals(2.0, fast.speed, 0.05)
+        assertFalse(fast.reverse)
+        backwards.isAt(16.5, 18.5)
+        assertTrue("$backwards", backwards.reverse)
+    }
+
+    @Test
+    fun `a clip played slightly fast ends up in the right place`() {
+        val shot = match(meme(4.0) { x, y, t -> original(x, y, 10.2 + t * 1.06) }).shots.single()
+        shot.isAt(10.2, 14.44)
+        assertEquals(1.06, shot.speed, 0.015)
+    }
+
+    @Test
+    fun `a shot starting just after the last one ended isn't taken for it playing on`() {
+        // Scores from real edits. The first few frames here are still the old scene.
+        assertFalse(ShotMatcher.playsOn(List(3) { 0.09f } + List(37) { 0.93f }))
+        // Here only the join is a frame out.
+        assertTrue(ShotMatcher.playsOn(listOf(0.23f, 0.98f, 0.97f, 0.98f, 0.96f, 0.98f, 0.95f)))
+        assertFalse(ShotMatcher.playsOn(List(40) { 0.8f }))
+    }
+
+    @Test
+    fun `a clip playing on through a flash stays one shot`() {
+        val result = match(
+            meme(4.0) { x, y, t ->
+                if (t in 1.5..1.62) intArrayOf(255, 255, 255) else original(x, y, 25.4 + t)
+            },
+        )
+        assertEquals("${result.shots}", 25.4, result.shots.first().ogStartSec, 0.1)
+        assertTrue("${result.shots}", result.shots.filterNot { it.isMissing }.all { it.ogStartSec - it.refStartSec in 25.3..25.5 })
+    }
+
+    @Test
+    fun `a still picture is found among videos`() {
+        val still = Clip(400, 300, 0.0) { x, y, _ -> scene(77, x, y, 1.0) }
+        val stillMeta = SourceMeta(
+            "og_1", "photo", "still", 400, 300, 30.0, 0.0, hasAudio = false, activeBox = ActiveBox.full(400, 300), isImage = true,
+        )
+        val ref = meme(3.0) { x, y, t -> if (t < 1.5) original(x, y, 16 + t) else scene(77, x, 0.125 + y * 0.75, 1.0) }
+        val shots = runBlocking {
+            ShotMatcher(reader(mapOf("ref" to ref, "og" to og, "still" to still)))
+                .match(VideoMeta("ref", 360, 640, 30.0, 3.0, true, "aac", "h264"), listOf(ogMeta, stillMeta), autoTiming = true)
+        }.shots
+        assertEquals("$shots", listOf("og_0", "og_1"), shots.map { it.sourceId })
+        assertTrue("$shots", shots.none { it.isMissing })
+        assertEquals("image_match", shots[1].matchMethod)
+    }
+
+    @Test
+    fun `bars are cut off an original, dark scenes aren't`() {
+        fun frames(picture: (Int, Int, Int) -> Int) = List(12) { f ->
+            RgbFrame(96, 54, ByteArray(96 * 54 * 3) { picture(it / 3 % 96, it / 3 / 96, f).toByte() })
+        }
+        // A stray line along the bottom, which some encoders leave.
+        val barred = frames { x, y, f -> if (y == 53) 36 else if (y < 6 || y >= 48) 0 else 40 + (x * 3 + f * 20) % 90 }
+        assertEquals(ActiveBox(0, 140, 1920, 800), ShotMatcher.sourceBox(barred, 1920, 1080))
+
+        // A logo sitting in the bar beside the picture isn't part of the picture.
+        val logo = frames { x, y, f ->
+            if (x in 88..93 && y in 44..48) 60 + x % 2 * 150 else if (x < 8 || x >= 84) 0 else 40 + (x * 3 + y + f * 20) % 90
+        }
+        assertEquals(ActiveBox(180, 0, 1480, 1080), ShotMatcher.sourceBox(logo, 1920, 1080))
+
+        val dark = frames { x, y, f -> if (f % 4 == 0 || (y > 20 && x > 30)) 20 + (x + y + f) % 40 else 0 }
+        assertEquals(ActiveBox.full(1920, 1080), ShotMatcher.sourceBox(dark, 1920, 1080))
+        assertEquals(ActiveBox.full(1920, 1080), ShotMatcher.sourceBox(emptyList(), 1920, 1080))
+    }
+}

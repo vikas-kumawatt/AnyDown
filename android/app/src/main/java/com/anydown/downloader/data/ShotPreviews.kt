@@ -31,6 +31,7 @@ object ShotPreviews {
     }
 
     suspend fun result(context: Context, plan: EditPlan, shot: ShotPlan, offsetSec: Double): Bitmap? {
+        if (shot.isMissing) return null
         val source = plan.sources.firstOrNull { it.id == shot.sourceId } ?: return null
         return frame(context) { out ->
             RecreatorFilterBuilder.buildPreviewArgs(source, shot, plan.render, offsetSec, out)

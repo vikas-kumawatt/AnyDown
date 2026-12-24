@@ -1,0 +1,1200 @@
+package com.anydown.downloader.domain.recreator
+
+import com.anydown.downloader.domain.recreator.RecreatorModels.ActiveBox
+import com.anydown.downloader.domain.recreator.RecreatorModels.CropSpec
+import com.anydown.downloader.domain.recreator.RecreatorModels.FreezeSegment
+import com.anydown.downloader.domain.recreator.RecreatorModels.RgbFrame
+import com.anydown.downloader.domain.recreator.RecreatorModels.ShotEffects
+import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
+import com.anydown.downloader.domain.recreator.RecreatorModels.SourceMeta
+import com.anydown.downloader.domain.recreator.RecreatorModels.VideoMeta
+import com.anydown.downloader.domain.recreator.RecreatorModels.even
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+/**
+ * Works out which part of which original each shot of a reference came from.
+ *
+ * Nothing about a picture says for certain where its bars and captions end: a
+ * dark scene looks like a black bar, and a caption on a bar looks like picture.
+ * So every plausible answer is tried, and the one the originals agree with wins.
+ *
+ * Frames arrive through [FrameReader], which keeps this free of Android and lets
+ * the whole thing be tested on the JVM.
+ */
+class ShotMatcher(
+    private val reader: FrameReader,
+    private val log: (percent: Float, stage: String, line: String) -> Unit = { _, _, _ -> },
+) {
+
+    fun interface FrameReader {
+        /** Passes on each frame; frame `i` is what's on screen at [startSec] + i / [fps]. */
+        suspend fun read(
+            path: String,
+            width: Int,
+            height: Int,
+            fps: Double,
+            startSec: Double,
+            durationSec: Double?,
+            crop: ActiveBox?,
+            skipFrame: String?,
+            maxFrames: Int,
+            onFrame: (RgbFrame) -> Unit,
+        )
+    }
+
+    private suspend fun read(
+        path: String,
+        width: Int,
+        height: Int,
+        fps: Double,
+        startSec: Double,
+        durationSec: Double?,
+        crop: ActiveBox?,
+        skipFrame: String?,
+        maxFrames: Int,
+    ): List<RgbFrame> = mutableListOf<RgbFrame>().also { list ->
+        reader.read(path, width, height, fps, startSec, durationSec, crop, skipFrame, maxFrames) { list += it }
+    }
+
+    data class Result(val shots: List<ShotPlan>, val pictureBox: ActiveBox, val textMaskRatio: Double)
+
+    /** Where the reference's picture sits in an original. Centre is before mirroring. */
+    internal data class Placement(val cx: Double, val cy: Double, val zoom: Double, val flip: Boolean)
+
+    private class Candidate(val source: Indexed, val atSec: Double, val refSec: Double, val place: Placement, val score: Float)
+
+    private class Indexed(
+        val meta: SourceMeta,
+        val box: ActiveBox,
+        val frames: List<Plane>,
+        val times: List<Double>,
+        val keyframesOnly: Boolean,
+        val film: Film?,
+    )
+
+    /**
+     * A whole original in brightness only, a byte a pixel. Every shot looks at it
+     * many times over, and decoding is by far the slowest part of looking.
+     */
+    private class Film(val w: Int, val h: Int, val fps: Double, val frames: List<ByteArray>) {
+        fun plane(i: Int): Plane = frames[i.coerceIn(0, frames.lastIndex)].let { b ->
+            Plane(w, h, FloatArray(b.size) { (b[it].toInt() and 0xFF).toFloat() })
+        }
+    }
+
+    private class Matched(
+        val candidate: Candidate,
+        val place: Placement,
+        val startSec: Double,
+        val endSec: Double,
+        val speed: Double,
+        val reverse: Boolean,
+        val freezes: List<FreezeSegment>,
+        /** How well each sampled reference frame matches the original at its time. */
+        val fit: List<Float>,
+        /** Whether things happen when they should, from -1 to 1. 0 when nothing does. */
+        val motion: Float = 0f,
+        val at: (Double) -> Double,
+    ) {
+        val confidence: Float = typical(fit)
+
+        /**
+         * Extra certainty needed. With enough zooming, slowing and reversing,
+         * something can be made to look like nearly anything.
+         */
+        private val doubt: Float = 0.05f *
+            listOf(abs(speed - 1) > 0.12, reverse, freezes.isNotEmpty(), place.zoom > 1.7).count { it }
+
+        val isFound: Boolean get() = confidence >= FOUND + doubt
+
+        /** Originals often return to the same still scene, and then only movement tells which. */
+        val rank: Float get() = confidence - doubt + 0.12f * motion
+    }
+
+    suspend fun match(ref: VideoMeta, sources: List<SourceMeta>, autoTiming: Boolean): Result =
+        withContext(Dispatchers.Default) { matchAll(ref, sources, autoTiming) }
+
+    private suspend fun matchAll(ref: VideoMeta, sources: List<SourceMeta>, autoTiming: Boolean): Result {
+        log(20f, "Analyzing reference…", "[2/5] Finding the picture, captions & cuts…")
+        val layoutH = even((ref.height * LAYOUT_W / ref.width.toDouble()).roundToInt()).coerceAtLeast(48)
+        val layout = read(
+            ref.path, LAYOUT_W, layoutH, RecreatorSampling.evenFps(ref.durationSec, 40, 8.0), 0.0, null, null, null, 40,
+        )
+        if (layout.isEmpty()) error("Couldn't read any frames from the reference video.")
+
+        log(26f, "Indexing OG source(s)…", "[3/5] Indexing OG frames & matching shots…")
+        val indexed = sources.mapIndexed { i, src -> index(src, sources).also {
+            log(28f + 6f * (i + 1) / sources.size, "Indexed ${src.id}", "      Indexed ${it.frames.size} frame(s) for ${src.id}")
+        } }
+
+        val box = choosePictureBox(layout, ref, indexed)
+        val refH = even((box.h * REF_W / box.w.toDouble()).roundToInt()).coerceIn(24, REF_W * 3)
+        val budget = RecreatorSampling.frameBudget(REF_W, refH, REF_BYTES, min = 300, max = 3600)
+        val refFps = RecreatorSampling.evenFps(ref.durationSec, budget, maxFps = ref.fps.coerceIn(10.0, 30.0))
+        val refFrames = read(ref.path, REF_W, refH, refFps, 0.0, null, box, null, budget)
+        if (refFrames.isEmpty()) error("Couldn't read any frames from the reference video.")
+        val mask = RecreatorVision.buildTextIgnoreMask(refFrames)
+        val maskRatio = mask.count { it }.toDouble() / mask.size
+        val cuts = findCuts(refFrames.map { Plane.of(it) }, mask, refFps)
+        log(
+            40f, "Found ${cuts.size} shot(s)",
+            "      Found ${cuts.size} shot(s), picture=${box.w}x${box.h} @ ${box.x},${box.y}, mask=${"%.1f".format(maskRatio * 100)}%",
+        )
+
+        fun cut(range: IntRange) = Cut(
+            range.first / refFps,
+            if (range.last == refFrames.lastIndex) max(ref.durationSec, range.first / refFps + 0.04) else (range.last + 1) / refFps,
+            RefShot(refFrames.subList(range.first, range.last + 1), mask, refFps),
+        )
+        val matches = mutableListOf<Pair<Cut, Matched?>>()
+        val pending = ArrayDeque(cuts)
+        var splits = 0
+        while (pending.isNotEmpty()) {
+            val range = pending.removeFirst()
+            val cut = cut(range)
+            val previous = matches.lastOrNull()?.second?.takeIf { it.isFound }
+            val found = matchShot(cut, indexed, previous, autoTiming)
+
+            // Part of the shot fits and the rest is somewhere else: a cut was missed.
+            val split = found?.let { missedCut(cut.shot, it) }
+            if (split != null && splits < MAX_SPLITS) {
+                splits++
+                pending.addFirst(range.first + split..range.last)
+                pending.addFirst(range.first until range.first + split)
+                continue
+            }
+            matches += cut to found
+            log(
+                42f + 26f * (range.last + 1) / refFrames.size, "Matched shot ${matches.size}",
+                "      Shot ${matches.size} (${"%.2f".format(cut.startSec)}s): ${describe(found)}",
+            )
+        }
+        lookCloser(matches, indexed.filter { it.keyframesOnly }, autoTiming)
+
+        val shots = mutableListOf<ShotPlan>()
+        for ((cut, rough) in matches) {
+            val found = rough?.takeIf { it.isFound }?.let { lineUp(cut.shot, cut.durationSec, it) }
+            val joined = shots.lastOrNull()?.takeIf { found != null && !found.candidate.source.meta.isImage && continues(it, found) }
+            if (joined != null) {
+                shots[shots.lastIndex] = joined.copy(refEndSec = cut.endSec, ogEndSec = found!!.endSec)
+            } else {
+                shots += toPlan(shots.size, cut, box, found ?: rough, found != null, sources)
+            }
+        }
+        return Result(shots, box, maskRatio)
+    }
+
+    private fun describe(m: Matched?): String = if (m?.isFound == true) {
+        "${m.candidate.source.meta.id} ${"%.2f".format(m.startSec)}-${"%.2f".format(m.endSec)}s spd=${m.speed}x " +
+            "z=${"%.2f".format(m.place.zoom)} flip=${m.place.flip} rev=${m.reverse} frz=${m.freezes.size} conf=${"%.2f".format(m.confidence)}"
+    } else {
+        "not found so far, best conf=${"%.2f".format(m?.confidence ?: 0f)}"
+    }
+
+    /**
+     * Goes back for shots that weren't found in [films].
+     *
+     * Those are only looked at by keyframe, which can be many seconds apart, so a
+     * short shot can fall between them. It's usually near its neighbours, and
+     * looking there is far quicker than going through the whole film.
+     */
+    private suspend fun lookCloser(matches: MutableList<Pair<Cut, Matched?>>, films: List<Indexed>, autoTiming: Boolean) {
+        if (films.isEmpty()) return
+        fun missing(i: Int) = matches[i].second?.isFound != true
+        suspend fun retry(i: Int, sources: List<Indexed>) {
+            val (cut, before) = matches[i]
+            val found = tryAll(cut, sources, before, autoTiming)
+            matches[i] = cut to found
+            log(70f, "Looking closer…", "      Shot ${i + 1}, looking closer: ${describe(found)}")
+        }
+        suspend fun near(i: Int, neighbour: Int) {
+            val m = matches.getOrNull(neighbour)?.second?.takeIf { it.isFound } ?: return
+            val film = films.firstOrNull { it.meta.id == m.candidate.source.meta.id } ?: return
+            retry(i, listOf(scan(film, max(0.0, m.startSec - 70), 140.0, budget = 560)))
+        }
+        for (i in matches.indices) if (missing(i)) near(i, i - 1)
+        for (i in matches.indices.reversed()) if (missing(i)) near(i, i + 1)
+        if (matches.indices.none(::missing)) return
+        log(70f, "Looking closer…", "      Going through the whole film for the shots still missing. This can take a while…")
+        val swept = films.map { sweep(it, films.size) }
+        for (i in matches.indices) if (missing(i)) retry(i, swept)
+    }
+
+    /** The same clip playing on, so really one shot. */
+    private fun continues(before: ShotPlan, m: Matched): Boolean =
+        !before.isMissing && before.sourceId == m.candidate.source.meta.id && before.speed == m.speed &&
+            !before.reverse && !m.reverse && before.flip == m.place.flip &&
+            before.freezeSegments.isEmpty() && m.freezes.isEmpty() &&
+            abs(before.ogEndSec - m.startSec) < 0.02 && abs(before.crop.zoom / m.place.zoom - 1) < 0.04 &&
+            abs(before.crop.centerXNorm - m.place.cx) < 0.04 && abs(before.crop.centerYNorm - m.place.cy) < 0.04
+
+    // ------------------------------------------------------------------
+    // Originals
+    // ------------------------------------------------------------------
+
+    private suspend fun index(src: SourceMeta, all: List<SourceMeta>): Indexed {
+        val box = src.activeBox ?: ActiveBox.full(src.width, src.height)
+        val h = planeHeight(box, COARSE_W)
+        if (src.isImage) {
+            val frame = read(src.path, FINE_W, planeHeight(box, FINE_W), 0.0, 0.0, null, null, null, 1).map { Plane.of(it) }
+            val film = Film(FINE_W, planeHeight(box, FINE_W), 1.0, frame.map(::bytes))
+            return Indexed(src, box, frame.map { it.resized(COARSE_W, h) }, frame.map { 0.0 }, false, film)
+        }
+        film(src, box, all)?.let { film ->
+            val fps = min(4.0, 400 / src.durationSec.coerceAtLeast(0.1))
+            val times = generateSequence(0.0) { it + 1 / fps }.takeWhile { it < film.frames.size / film.fps }.toList()
+            return Indexed(src, box, times.map { film.plane((it * film.fps).roundToInt()).resized(COARSE_W, h) }, times, false, film)
+        }
+        val long = src.durationSec >= LONG_SEC
+        val longCount = all.count { !it.isImage && it.durationSec >= LONG_SEC }.coerceAtLeast(1)
+        val budget = if (long) {
+            RecreatorSampling.frameBudget(COARSE_W, h, INDEX_BYTES / longCount, min = 200, max = 1400)
+        } else 400
+        val fps = RecreatorSampling.evenFps(src.durationSec, budget, maxFps = 4.0)
+        // Decoding every frame of a film would take longer than the rest put together.
+        val frames = read(src.path, COARSE_W, h, fps, 0.0, null, box, if (long) "nokey" else null, budget)
+        return Indexed(
+            src, box, frames.map { Plane.of(it) },
+            RecreatorSampling.frameTimes(frames.size, fps, 0.0, src.durationSec), long, null,
+        )
+    }
+
+    /** The whole of [src], if all the originals together are short enough to hold. */
+    private suspend fun film(src: SourceMeta, box: ActiveBox, all: List<SourceMeta>): Film? {
+        val h = planeHeight(box, FINE_W)
+        val fps = src.fps.coerceIn(5.0, 30.0)
+        val total = all.filter { !it.isImage }.sumOf { it.durationSec * it.fps.coerceIn(5.0, 30.0) } * FINE_W * h
+        if (total > FILM_BYTES) return null
+        val frames = ArrayList<ByteArray>()
+        reader.read(src.path, FINE_W, h, fps, 0.0, null, box, null, Int.MAX_VALUE) { frames += bytes(Plane.of(it)) }
+        return if (frames.isEmpty()) null else Film(FINE_W, h, fps, frames)
+    }
+
+    /** Brightness between two moments, as close to [fps] as there is. */
+    private suspend fun window(src: Indexed, from: Double, to: Double, fps: Double, maxFrames: Int): Pair<List<Plane>, DoubleArray> {
+        val film = src.film
+        if (film != null) {
+            val step = max(1, (film.fps / fps).roundToInt())
+            val first = (from * film.fps).roundToInt().coerceIn(0, film.frames.lastIndex)
+            val picks = (first..min(film.frames.lastIndex, (to * film.fps).roundToInt()) step step).take(maxFrames)
+            return picks.map(film::plane) to DoubleArray(picks.size) { picks[it] / film.fps }
+        }
+        val frames = read(src.meta.path, FINE_W, planeHeight(src.box, FINE_W), fps, from, to - from, src.box, null, maxFrames)
+        return frames.map { Plane.of(it) } to DoubleArray(frames.size) { from + it / fps }
+    }
+
+    // ------------------------------------------------------------------
+    // Finding the picture
+    // ------------------------------------------------------------------
+
+    private suspend fun choosePictureBox(layout: List<RgbFrame>, ref: VideoMeta, indexed: List<Indexed>): ActiveBox {
+        val planes = layout.map { Plane.of(it) }
+        val options = pictureBoxes(layout, planes)
+        val picked = if (options.size == 1) options.single() else {
+            val step = max(1, layout.size / 6)
+            val chosen = layout.indices.filter { it % step == step / 2 }.take(6)
+            options.map { b ->
+                val crops = layout.map { RecreatorVision.crop(it, b) }
+                val mask = RecreatorVision.buildTextIgnoreMask(crops)
+                // Summed, not averaged: a reference may well contain shots that
+                // aren't in the originals, and those say nothing about the box.
+                val evidence = chosen.sumOf { i ->
+                    val tpl = Template(crops[i], mask)
+                    val best = indexed.maxOfOrNull { src -> bestOverFrames(tpl, src, QUICK_ZOOMS, everyNth = 2).maxOfOrNull { it.second } ?: 0f } ?: 0f
+                    max(0.0, best - 0.5)
+                }
+                b to evidence
+            }.sortedByDescending { it.first.w * it.first.h }
+                // The largest that does about as well as the best. Cutting off
+                // picture is a loss; a smaller piece always matches a little easier.
+                .let { scored ->
+                    val top = scored.maxOf { it.second }
+                    scored.first { it.second >= top - max(0.06, top * 0.08) }.first
+                }
+        }
+        val sx = ref.width.toDouble() / layout.first().width
+        val sy = ref.height.toDouble() / layout.first().height
+        val x = (picked.x * sx).roundToInt().let { it - it % 2 }.coerceIn(0, max(0, ref.width - 16))
+        val y = (picked.y * sy).roundToInt().let { it - it % 2 }.coerceIn(0, max(0, ref.height - 16))
+        return ActiveBox(x, y, even((picked.w * sx).roundToInt().coerceIn(16, ref.width - x)), even((picked.h * sy).roundToInt().coerceIn(16, ref.height - y)))
+    }
+
+    // ------------------------------------------------------------------
+    // One shot
+    // ------------------------------------------------------------------
+
+    private class Cut(val startSec: Double, val endSec: Double, val shot: RefShot) {
+        val durationSec: Double get() = endSec - startSec
+    }
+
+    /** The frames of one shot, thinned to what the comparisons need. */
+    private class RefShot(val frames: List<RgbFrame>, val mask: BooleanArray, val fps: Double) {
+        val picks: List<Int> = frames.indices.toList().let { all ->
+            if (all.size <= MAX_REF_SAMPLES) all else List(MAX_REF_SAMPLES) { it * (all.size - 1) / (MAX_REF_SAMPLES - 1) }
+        }
+        val times = DoubleArray(picks.size) { picks[it] / fps }
+        val grid = Grid.forPicture(frames.first().width, frames.first().height)
+        val gridMask = grid.mask(mask, frames.first().width, frames.first().height)
+        val vectors: List<FloatArray> = picks.map { grid.reference(Plane.of(frames[it]), gridMask) }
+        val details: List<FloatArray> = vectors.map { grid.detail(it, gridMask) }
+
+        /**
+         * How sure it is that these are the same picture, from 0 to 1. Broad light
+         * and shade agree between plenty of unrelated scenes; the detail doesn't.
+         */
+        fun fit(i: Int, original: FloatArray): Float =
+            0.5f * dot(vectors[i], original) + 0.5f * dot(details[i], grid.detail(original, gridMask))
+    }
+
+    private suspend fun matchShot(cut: Cut, indexed: List<Indexed>, previous: Matched?, autoTiming: Boolean): Matched? {
+        // Edits often just carry on through the original.
+        val next = previous?.takeIf { !it.candidate.source.meta.isImage && !it.reverse }
+            ?.let { carryOn(cut.shot, cut.durationSec, it) }
+        if (next != null && playsOn(next.fit)) return next
+        return tryAll(cut, indexed, next, autoTiming)
+    }
+
+    /** The best match for a shot anywhere in [sources], unless [before] is better. */
+    private suspend fun tryAll(cut: Cut, sources: List<Indexed>, before: Matched?, autoTiming: Boolean): Matched? {
+        val shot = cut.shot
+        val all = RecreatorVision.pickInformativeIndices(shot.frames, shot.mask, k = 3).flatMap { i ->
+            val tpl = Template(shot.frames[i], shot.mask)
+            sources.flatMap { src ->
+                bestOverFrames(tpl, src, ZOOMS).mapIndexed { f, (place, score) ->
+                    Candidate(src, src.times[f], i / shot.fps, place, score)
+                }
+            }
+        }
+        val candidates = mutableListOf<Candidate>()
+        for (c in all.sortedByDescending { it.score }) {
+            val gap = if (c.source.meta.isImage) Double.MAX_VALUE else 0.8
+            // Compared by where the shot would start, so three frames of the same
+            // true match count once.
+            if (candidates.none { it.source === c.source && abs((it.atSec - it.refSec) - (c.atSec - c.refSec)) < gap }) candidates += c
+            if (candidates.size >= SHORTLIST) break
+        }
+        var best = before
+        for (c in candidates) {
+            currentCoroutineContext().ensureActive()
+            val m = refine(shot, cut.durationSec, c, autoTiming) ?: continue
+            if (best == null || m.rank > best.rank) best = m
+            // Each try means decoding part of the film again.
+            if (c.source.film == null && best.confidence > 0.93f) break
+        }
+        return best
+    }
+
+    /** [previous] simply continuing, for when a flash or fast move was taken for a cut. */
+    private suspend fun carryOn(shot: RefShot, durationSec: Double, previous: Matched): Matched? {
+        val src = previous.candidate.source
+        val from = previous.endSec
+        val to = from + durationSec * previous.speed
+        if (previous.speed <= 0.01 || to > src.meta.durationSec + 0.05) return null
+        val (planes, times) = window(src, from, to, src.meta.fps.coerceIn(5.0, 15.0), WINDOW_FRAMES)
+        if (planes.size < 2) return null
+        val at = { t: Double -> from + t * previous.speed }
+        val sums = planes.map { Sums(it) }
+        val seen = shot.times.map { shot.grid.original(sums[nearest(times, at(it))], previous.place, shot.gridMask) }
+        return Matched(
+            previous.candidate, previous.place, from, to, previous.speed, false, emptyList(),
+            seen.mapIndexed { i, v -> shot.fit(i, v) }, motionAgreement(shot.vectors, seen), at,
+        )
+    }
+
+    /** A second look at a film between its keyframes. Slow, so a last resort. */
+    private suspend fun sweep(src: Indexed, filmCount: Int): Indexed {
+        val budget = RecreatorSampling.frameBudget(
+            COARSE_W, planeHeight(src.box, COARSE_W), INDEX_BYTES / filmCount, min = 200, max = 1400,
+        )
+        // Halfway between the first look's samples.
+        val step = src.meta.durationSec / budget
+        return scan(src, step / 2, src.meta.durationSec, budget, "noref")
+    }
+
+    private suspend fun scan(src: Indexed, from: Double, lengthSec: Double, budget: Int, skipFrame: String? = null): Indexed {
+        val fps = RecreatorSampling.evenFps(min(lengthSec, src.meta.durationSec - from), budget, maxFps = 4.0)
+        val frames = read(
+            src.meta.path, COARSE_W, planeHeight(src.box, COARSE_W), fps, from, lengthSec, src.box, skipFrame, budget,
+        )
+        return Indexed(
+            src.meta, src.box, frames.map { Plane.of(it) },
+            RecreatorSampling.frameTimes(frames.size, fps, from, src.meta.durationSec), false, null,
+        )
+    }
+
+    /** Settles the crop and timing around [c], and says how well it fits. */
+    private suspend fun refine(shot: RefShot, durationSec: Double, c: Candidate, autoTiming: Boolean): Matched? {
+        val src = c.source
+        val anchor = shot.times.indices.minByOrNull { abs(shot.times[it] - c.refSec) } ?: return null
+
+        if (src.meta.isImage) {
+            val sums = Sums(src.film?.plane(0) ?: return null)
+            val place = settle(shot, listOf(anchor), listOf(sums), c.place)
+            val v = shot.grid.original(sums, place, shot.gridMask)
+            return Matched(c, place, 0.0, durationSec, 1.0, false, emptyList(), shot.times.indices.map { shot.fit(it, v) }) { 0.0 }
+        }
+
+        // Room for the shot to have been sped up, or for the glance to be a little off.
+        val slack = if (src.keyframesOnly) 6.0 else 0.8
+        val before = (if (autoTiming) max(c.refSec * 2.2, (durationSec - c.refSec) * 1.2) else c.refSec) + slack
+        val after = (if (autoTiming) max((durationSec - c.refSec) * 2.2, c.refSec * 1.2) else durationSec - c.refSec) + slack
+        val from = (c.atSec - before).coerceAtLeast(0.0)
+        val to = (c.atSec + after).coerceAtMost(src.meta.durationSec)
+        if (to - from < 0.1) return null
+        val fps = RecreatorSampling.evenFps(to - from, WINDOW_FRAMES, maxFps = src.meta.fps.coerceIn(5.0, 15.0))
+        val (planes, times) = window(src, from, to, fps, WINDOW_FRAMES)
+        if (planes.size < 2) return null
+        val sums = planes.map { Sums(it) }
+
+        fun bestFrame(place: Placement): Int = sums.indices
+            .filter { abs(times[it] - c.atSec) <= slack }
+            .ifEmpty { sums.indices.toList() }
+            .maxByOrNull { dot(shot.vectors[anchor], shot.grid.original(sums[it], place, shot.gridMask)) } ?: 0
+
+        var place = settle(shot, listOf(anchor), listOf(sums[bestFrame(c.place)]), c.place)
+        place = settle(shot, listOf(anchor), listOf(sums[bestFrame(place)]), place)
+
+        val spread = shot.times.indices.filter { it % max(1, shot.times.size / 5) == 0 }.take(6)
+        val readings = alignTiming(shot, sums, times, place, autoTiming).map { timing ->
+            // Once the times are known, several frames together pin the crop down better.
+            fun originalAt(i: Int) = sums[nearest(times, timing.at(shot.times[i]))]
+            val settled = settle(shot, spread, spread.map(::originalAt), place)
+            val seen = shot.times.indices.map { shot.grid.original(originalAt(it), settled, shot.gridMask) }
+            Matched(
+                c, settled, timing.startSec, timing.endSec, timing.speed, timing.reverse, timing.freezes,
+                seen.mapIndexed { i, v -> shot.fit(i, v) }, motionAgreement(shot.vectors, seen), timing.at,
+            )
+        }
+        val clever = readings.getOrNull(1) ?: return readings.first()
+        // Anything still or slow fits odd speeds nearly as well as the right one, and
+        // being half a frame out looks the same. So both get lined up exactly first.
+        val simple = lineUp(shot, durationSec, readings.first())
+        val exact = lineUp(shot, durationSec, clever)
+        return if (1 - exact.confidence < (1 - simple.confidence) * 0.75f) exact else simple
+    }
+
+    private fun motionAgreement(ref: List<FloatArray>, og: List<FloatArray>): Float {
+        fun changes(v: List<FloatArray>): List<FloatArray> {
+            val mean = FloatArray(v.first().size) { k -> v.sumOf { it[k].toDouble() }.toFloat() / v.size }
+            return v.map { f -> FloatArray(f.size) { f[it] - mean[it] } }
+        }
+        val a = changes(ref)
+        val b = changes(og)
+        val together = a.indices.sumOf { dot(a[it], b[it]).toDouble() } / a.size
+        val sizes = sqrt(a.sumOf { dot(it, it).toDouble() } / a.size * b.sumOf { dot(it, it).toDouble() } / a.size)
+        return (together / (sizes + 0.0004)).toFloat()
+    }
+
+    /**
+     * Lines a match up to the frame, using every frame of the original it covers.
+     *
+     * Memes are often played a few percent faster than what they were cut from,
+     * too little to notice but enough to end up in the wrong place.
+     */
+    private suspend fun lineUp(shot: RefShot, durationSec: Double, m: Matched): Matched {
+        val src = m.candidate.source
+        if (src.meta.isImage || m.speed <= 0.01 || m.freezes.isNotEmpty()) return m
+        val span = min(shot.frames.size / shot.fps, MAX_LINE_UP / m.speed)
+        val room = 0.2 + span * m.speed * MAX_DRIFT
+        val from = (min(m.at(0.0), m.at(span)) - room).coerceAtLeast(0.0)
+        val to = min(src.meta.durationSec, max(m.at(0.0), m.at(span)) + room)
+        val (planes, times) = window(src, from, to, src.meta.fps.coerceIn(10.0, 60.0), 300)
+        if (planes.size < 3) return m
+        val vectors = planes.map { shot.grid.original(Sums(it), m.place, shot.gridMask) }
+        val within = shot.frames.indices.filter { it / shot.fps <= span }
+        val used = within.filterIndexed { i, _ -> i % max(1, within.size / 20) == 0 }
+            .map { it / shot.fps to shot.grid.reference(Plane.of(shot.frames[it]), shot.gridMask) }
+        val fits = used.map { (_, v) -> FloatArray(vectors.size) { dot(v, vectors[it]) } }
+        val direction = if (m.reverse) -1 else 1
+        fun score(start: Double, speed: Double) = used.indices.sumOf { i ->
+            fits[i][nearest(times, start + direction * speed * used[i].first)].toDouble()
+        } / used.size
+
+        val step = (times.last() - times.first()) / (times.size - 1)
+        val reach = (0.2 / step).roundToInt()
+        fun bestStart(speed: Double): Pair<Double, Double> = (-reach..reach).map { m.at(0.0) + it * step }
+            .map { it to score(it, speed) }.maxBy { (start, s) -> s - abs(start - m.at(0.0)) * 0.001 }
+
+        var speed = m.speed
+        var (start, best) = bestStart(speed)
+        // A picture that hardly moves fits everywhere; leave those where they were.
+        if (best < score(m.at(0.0), speed) + 0.0008) start = m.at(0.0)
+        for (percent in -DRIFT_STEPS..DRIFT_STEPS) {
+            val other = m.speed * (1 + percent * MAX_DRIFT / DRIFT_STEPS)
+            // A frame or two apart by the end isn't worth calling a speed change.
+            if (abs(other - m.speed) * span < 2.9 * step) continue
+            val (otherStart, s) = bestStart(other)
+            if (1 - s < (1 - best) * (if (speed == m.speed) 0.65 else 1.0)) {
+                best = s
+                speed = (other * 1000).roundToInt() / 1000.0
+                start = otherStart
+            }
+        }
+        val at = { t: Double -> start + direction * speed * t }
+        val first = min(at(0.0), at(durationSec)).coerceIn(0.0, max(0.0, src.meta.durationSec - 0.04))
+        val last = max(at(0.0), at(durationSec)).coerceIn(first + 0.04, max(first + 0.04, src.meta.durationSec))
+        val seen = shot.times.map { t ->
+            if (t <= span) shot.grid.original(Sums(planes[nearest(times, at(t))]), m.place, shot.gridMask) else null
+        }
+        return Matched(
+            m.candidate, m.place, first, last, speed, m.reverse, m.freezes,
+            seen.mapIndexed { i, v -> if (v == null) m.fit[i] else shot.fit(i, v) }, m.motion, at,
+        )
+    }
+
+    /** What the match looks like in the original, a picture for each sampled reference frame. */
+    private suspend fun picture(shot: RefShot, m: Matched): List<RgbFrame> {
+        val src = m.candidate.source
+        val h = planeHeight(src.box, FINE_W)
+        if (src.meta.isImage) {
+            return read(src.meta.path, FINE_W, h, 0.0, 0.0, null, null, null, 1).map { cropTo(it, m.place, shot) }
+        }
+        val at = shot.times.map(m.at)
+        val from = at.min().coerceAtLeast(0.0)
+        val length = (at.max() - from).coerceAtLeast(0.2)
+        val fps = RecreatorSampling.evenFps(length, 60, maxFps = 15.0)
+        val frames = read(src.meta.path, FINE_W, h, fps, from, length + 0.1, src.box, null, 62)
+        if (frames.isEmpty()) return emptyList()
+        return at.map { cropTo(frames[((it - from) * fps).roundToInt().coerceIn(0, frames.lastIndex)], m.place, shot) }
+    }
+
+    // ------------------------------------------------------------------
+    // Timing
+    // ------------------------------------------------------------------
+
+    internal class Timing(
+        val startSec: Double,
+        val endSec: Double,
+        val speed: Double,
+        val reverse: Boolean,
+        val freezes: List<FreezeSegment>,
+        val at: (Double) -> Double,
+    )
+
+    /** The original simply playing, then a cleverer explanation if there's a case for one. */
+    private fun alignTiming(shot: RefShot, sums: List<Sums>, times: DoubleArray, place: Placement, autoTiming: Boolean): List<Timing> {
+        val og = sums.map { shot.grid.original(it, place, shot.gridMask) }
+        val plain = Array(shot.vectors.size) { i -> FloatArray(og.size) { j -> dot(shot.vectors[i], og[j]) } }
+        val similarity = emphasiseMotion(plain, shot.vectors, og)
+        val length = shot.times.last() + 1.0 / shot.fps
+
+        // The plain reading: the original playing normally from some moment.
+        fun line(start: Double, speed: Double): Double = shot.times.indices.sumOf { i ->
+            val t = start + speed * shot.times[i]
+            if (t < times.first() - 0.1 || t > times.last() + 0.1) -0.5 else at(similarity[i], times, t)
+        } / shot.times.size
+        val step = 0.5 * (times.last() - times.first()) / (times.size - 1)
+        val normal = generateSequence(times.first()) { it + step }.takeWhile { it <= times.last() }
+            .maxByOrNull { line(it, 1.0) } ?: times.first()
+        val normalScore = line(normal, 1.0)
+        val asIs = Timing(normal, normal + length, 1.0, false, emptyList()) { normal + it }
+        // Too short a shot says nothing reliable about speed.
+        if (!autoTiming || length < 0.6 || shot.times.size < 4) return listOf(asIs)
+
+        val motion = DoubleArray(shot.vectors.size) { i -> if (i == 0) 0.0 else (1.0 - dot(shot.vectors[i], shot.vectors[i - 1])) * 100.0 }
+        val usable = BooleanArray(shot.vectors.size) { true }
+        val isStill = motion.max() < 0.15
+        val forward = RecreatorVision.fitTimingModel(similarity, shot.times, times, usable, reverse = false, allowStatic = isStill, refFrameMotion = motion)
+        val backward = RecreatorVision.fitTimingModel(similarity, shot.times, times, usable, reverse = true, allowStatic = false, refFrameMotion = motion)
+        val fancy = if (backward.score > forward.score + 0.08f) backward else forward
+        // Editing tricks are rare next to plain cuts, and rarer still together, so
+        // each has to earn its place.
+        val tricks = listOf(fancy.speed != 1.0, fancy.reverse, fancy.freezeSegments.isNotEmpty()).count { it }
+        if (tricks == 0 || fancy.score < normalScore + 0.05 * tricks * tricks) return listOf(asIs)
+        val signed = if (fancy.reverse) -fancy.speed else fancy.speed
+        val placeAt: (Double) -> Double = if (fancy.freezeSegments.isEmpty()) { t -> fancy.offsetSec + signed * t } else { t ->
+            heldTime(t, fancy.ogStartSec, fancy.speed, fancy.freezeSegments)
+        }
+        return listOf(
+            asIs, Timing(fancy.ogStartSec, fancy.ogEndSec, fancy.speed, fancy.reverse, fancy.freezeSegments, placeAt),
+        )
+    }
+
+    private fun heldTime(t: Double, start: Double, speed: Double, freezes: List<FreezeSegment>): Double {
+        var og = start
+        var at = 0.0
+        for (f in freezes.sortedBy { it.refOffsetSec }) {
+            if (t < f.refOffsetSec) return og + (t - at) * speed
+            if (t <= f.refOffsetSec + f.durationSec) return f.ogSec
+            og = f.ogSec
+            at = f.refOffsetSec + f.durationSec
+        }
+        return og + (t - at) * speed
+    }
+
+    /**
+     * Neighbouring frames of a quiet scene look nearly identical, which hides when
+     * things happen. Comparing what differs from the scene's average brings it out.
+     */
+    private fun emphasiseMotion(plain: Array<FloatArray>, ref: List<FloatArray>, og: List<FloatArray>): Array<FloatArray> {
+        val best = plain.maxOf { row -> row.max() }
+        val same = og.indices.filter { j -> plain.any { it[j] > best - 0.25f } }
+        if (same.size < 4) return plain
+        val size = og.first().size
+        val mean = FloatArray(size)
+        for (j in same) for (k in 0 until size) mean[k] += og[j][k] / same.size
+        fun residual(v: FloatArray) = FloatArray(size) { v[it] - mean[it] }
+        val refRest = ref.map(::residual)
+        val ogRest = og.map(::residual)
+        fun length(v: FloatArray) = sqrt(dot(v, v))
+        val ogLengths = ogRest.map(::length)
+        return Array(ref.size) { i ->
+            val rl = length(refRest[i])
+            FloatArray(og.size) { j ->
+                // The constant keeps mere compression noise from counting as motion.
+                val moved = dot(refRest[i], ogRest[j]) / (rl * ogLengths[j] + 0.02f)
+                0.6f * plain[i][j] + 0.4f * moved
+            }
+        }
+    }
+
+    /** Where to split, if the start or end of the shot fits well and the rest not at all. */
+    private fun missedCut(shot: RefShot, m: Matched): Int? {
+        if (shot.times.size < 8 || m.candidate.source.meta.isImage) return null
+        val fit = m.fit
+        val least = 4
+        var bestGap = 0.35
+        var at = -1
+        for (k in least..fit.size - least) {
+            val head = fit.subList(0, k).average()
+            val tail = fit.subList(k, fit.size).average()
+            if (max(head, tail) >= FOUND && abs(head - tail) > bestGap) {
+                bestGap = abs(head - tail)
+                at = k
+            }
+        }
+        return if (at < 0) null else shot.picks[at].takeIf { it in 3..shot.frames.size - 3 }
+    }
+
+    // ------------------------------------------------------------------
+    // Placement
+    // ------------------------------------------------------------------
+
+    /** Walks [start] to the crop where the given reference and original frames agree best. */
+    private fun settle(shot: RefShot, refIdx: List<Int>, og: List<Sums>, start: Placement): Placement {
+        fun score(p: Placement): Double {
+            var sum = 0.0
+            for (k in refIdx.indices) sum += dot(shot.vectors[refIdx[k]], shot.grid.original(og[k], p, shot.gridMask))
+            return sum / refIdx.size
+        }
+        var best = start
+        var bestScore = score(start)
+        var step = 0.05
+        while (step > 0.002) {
+            var moved = false
+            for ((dx, dy, dz) in MOVES) {
+                val p = best.copy(
+                    cx = (best.cx + dx * step).coerceIn(0.0, 1.0),
+                    cy = (best.cy + dy * step).coerceIn(0.0, 1.0),
+                    zoom = (best.zoom * (1 + dz * step * 1.5)).coerceIn(1.0, MAX_ZOOM),
+                )
+                val s = score(p)
+                if (s > bestScore + 1e-5) {
+                    best = p
+                    bestScore = s
+                    moved = true
+                }
+            }
+            if (!moved) step /= 2
+        }
+        return best
+    }
+
+    private fun cropTo(frame: RgbFrame, place: Placement, shot: RefShot): RgbFrame {
+        val ar = shot.frames.first().width.toDouble() / shot.frames.first().height
+        val c = RecreatorVision.crop(frame, RecreatorVision.aspectCropBox(frame.width, frame.height, ar, place.cx, place.cy, place.zoom))
+        return if (place.flip) RecreatorVision.flipHorizontal(c) else c
+    }
+
+    private suspend fun bestOverFrames(tpl: Template, src: Indexed, zooms: DoubleArray, everyNth: Int = 1): List<Pair<Placement, Float>> =
+        withContext(Dispatchers.Default) {
+            if (src.frames.isEmpty()) return@withContext emptyList()
+            val scaled = zooms.toList().mapNotNull { tpl.at(it, src.frames.first().w, src.frames.first().h) }
+            // One job per core's worth rather than per frame; each is tiny.
+            src.frames.indices.chunked(16).map { part ->
+                async { part.map { if (it % everyNth == 0) glance(scaled, src.frames[it]) else Placement(0.5, 0.5, 1.0, false) to 0f } }
+            }.awaitAll().flatten()
+        }
+
+    private suspend fun toPlan(
+        id: Int,
+        cut: Cut,
+        box: ActiveBox,
+        m: Matched?,
+        isFound: Boolean,
+        sources: List<SourceMeta>,
+    ): ShotPlan {
+        val shot = cut.shot
+        val duration = cut.durationSec
+        val src = m?.candidate?.source?.meta ?: sources.first()
+        val timed = m != null && !src.isImage
+        return ShotPlan(
+            id = id,
+            refStartSec = cut.startSec,
+            refEndSec = cut.endSec,
+            sourceId = src.id,
+            ogStartSec = if (timed) m!!.startSec else 0.0,
+            ogEndSec = if (timed) m!!.endSec else duration,
+            speed = if (timed && isFound) m!!.speed else 1.0,
+            reverse = timed && isFound && m!!.reverse,
+            flip = isFound && m!!.place.flip,
+            freezeSegments = if (timed && isFound) m!!.freezes else emptyList(),
+            crop = if (isFound) CropSpec(m!!.place.cx, m.place.cy, m.place.zoom) else CropSpec(),
+            activeBox = box,
+            confidence = (m?.confidence ?: 0f).toDouble().coerceIn(0.0, 1.0),
+            matchMethod = when {
+                !isFound -> ShotPlan.NOT_FOUND
+                src.isImage -> "image_match"
+                else -> "matched"
+            },
+            // Colours measured against the wrong scene are how a clip ends up black.
+            effects = if (isFound && m!!.confidence >= GRADE) {
+                RecreatorVision.detectShotEffects(shot.picks.map { shot.frames[it] }, picture(shot, m), shot.mask, shot.times.size / duration.coerceAtLeast(0.1))
+            } else ShotEffects(),
+        ).let { if (timed && !isFound) it.retimed() else it }
+    }
+
+    internal companion object {
+        private const val LAYOUT_W = 160
+        private const val COARSE_W = 80
+        private const val REF_W = 96
+        private const val FINE_W = 160
+        private const val LONG_SEC = 1200.0
+        private const val REF_BYTES = 32L * 1024 * 1024
+        private const val INDEX_BYTES = 24L * 1024 * 1024
+        private const val FILM_BYTES = 56L * 1024 * 1024
+        private const val MAX_REF_SAMPLES = 40
+        private const val WINDOW_FRAMES = 220
+        private const val SHORTLIST = 6
+        private const val MAX_SPLITS = 40
+        private const val MAX_ZOOM = 3.2
+        private const val MAX_LINE_UP = 6.0
+        private const val MAX_DRIFT = 0.1
+        private const val DRIFT_STEPS = 10
+
+        /** Below this a shot counts as not being in the originals at all. */
+        private const val FOUND = 0.74f
+        private const val GRADE = 0.82f
+
+        private val ZOOMS = doubleArrayOf(1.0, 1.12, 1.26, 1.42, 1.6, 1.8, 2.05, 2.35, 2.7, 3.1)
+        private val QUICK_ZOOMS = doubleArrayOf(1.0, 1.2, 1.45, 1.8, 2.3)
+
+        private val MOVES = listOf(
+            Triple(1, 0, 0), Triple(-1, 0, 0), Triple(0, 1, 0), Triple(0, -1, 0), Triple(0, 0, 1), Triple(0, 0, -1),
+        )
+
+        private fun bytes(p: Plane) = ByteArray(p.v.size) { p.v[it].roundToInt().coerceIn(0, 255).toByte() }
+
+        private fun planeHeight(box: ActiveBox, width: Int): Int =
+            even((box.h * width / box.w.toDouble()).roundToInt()).coerceIn(16, width * 4)
+
+        /** The likely fit, ignoring the odd frame under a flash or a pop-up. */
+        private fun typical(fit: List<Float>): Float = fit.sorted().let { s ->
+            s.subList(s.size / 5, s.size).average().toFloat()
+        }.coerceIn(0f, 1f)
+
+        private fun nearest(times: DoubleArray, t: Double): Int {
+            val step = (times.last() - times.first()) / (times.size - 1)
+            return ((t - times.first()) / step).roundToInt().coerceIn(0, times.lastIndex)
+        }
+
+        private fun at(row: FloatArray, times: DoubleArray, t: Double): Double {
+            val step = (times.last() - times.first()) / (times.size - 1)
+            val p = ((t - times.first()) / step).coerceIn(0.0, row.lastIndex.toDouble())
+            val i = p.toInt().coerceAtMost(row.size - 2)
+            return row[i] + (row[i + 1] - row[i]) * (p - i)
+        }
+
+        internal fun dot(a: FloatArray, b: FloatArray): Float {
+            var s = 0f
+            for (i in a.indices) s += a[i] * b[i]
+            return s
+        }
+
+        /**
+         * Everywhere the picture could plausibly be within the frame, for the
+         * originals to decide between.
+         */
+        internal fun pictureBoxes(frames: List<RgbFrame>, planes: List<Plane>): List<ActiveBox> {
+            val w = planes.first().w
+            val h = planes.first().h
+            val flat = trimFlatBars(planes)
+            val options = mutableListOf(flat)
+            changingBox(planes, w, h)?.let {
+                options += it
+                // Dark or empty sides don't change either, but are part of the picture.
+                options += it.copy(x = flat.x, w = flat.w)
+            }
+            options += seamBoxes(planes, w, h)
+            options += RecreatorVision.detectActiveBox(frames, w, h)
+            val usable = options.filter { it.w >= w * 0.25 && it.h >= h * 0.12 }.ifEmpty { listOf(ActiveBox.full(w, h)) }
+            return usable.fold(mutableListOf()) { kept, b -> if (kept.none { overlap(it, b) > 0.95 }) kept += b; kept }
+        }
+
+        private fun overlap(a: ActiveBox, b: ActiveBox): Double {
+            val iw = (min(a.x + a.w, b.x + b.w) - max(a.x, b.x)).coerceAtLeast(0)
+            val ih = (min(a.y + a.h, b.y + b.h) - max(a.y, b.y)).coerceAtLeast(0)
+            val inter = (iw * ih).toDouble()
+            return inter / (a.w * a.h + b.w * b.h - inter)
+        }
+
+        /** The picture in an original without any bars, given a few of its [frames]. */
+        fun sourceBox(frames: List<RgbFrame>, width: Int, height: Int): ActiveBox {
+            val full = ActiveBox.full(width, height)
+            if (frames.isEmpty()) return full
+            val small = frames.first()
+            val box = trimFlatBars(frames.map { Plane.of(it) }, allowLogos = true)
+            // One in from each bar: a sliver of black along the edge shows up in the video.
+            fun scaled(at: Int, size: Int, real: Int, inset: Int): Int =
+                if (at == 0 || at == size) at / size * real else ((at + inset) * real / size.toDouble()).roundToInt() / 2 * 2
+            val x0 = scaled(box.x, small.width, width, 1)
+            val y0 = scaled(box.y, small.height, height, 1)
+            val x1 = scaled(box.x + box.w, small.width, width, -1)
+            val y1 = scaled(box.y + box.h, small.height, height, -1)
+            // Mostly black throughout, so there is no telling.
+            if (x1 - x0 < width * 0.3 || y1 - y0 < height * 0.3) return full
+            return ActiveBox(x0, y0, x1 - x0, y1 - y0)
+        }
+
+        /**
+         * Whether a shot is the last one carrying on, from how well each frame fits.
+         *
+         * One bad frame is only rounding at the join. A few in a row mean the edit
+         * skipped something here, however well the rest fits.
+         */
+        internal fun playsOn(fit: List<Float>): Boolean = typical(fit) > 0.9f && fit.count { it < 0.6f } <= 1
+
+        /**
+         * Trims only what is one even colour from edge to edge, all the way through.
+         * With [allowLogos], something small that never changes may sit on it.
+         */
+        private fun trimFlatBars(planes: List<Plane>, allowLogos: Boolean = false): ActiveBox {
+            val w = planes.first().w
+            val h = planes.first().h
+            val lo = FloatArray(w * h) { i -> planes.minOf { it.v[i] } }
+            val hi = FloatArray(w * h) { i -> planes.maxOf { it.v[i] } }
+            // In a still picture nothing changes, so that wouldn't tell a logo apart.
+            val logos = allowLogos && lo.indices.count { hi[it] - lo[it] > 20f } > lo.size * 0.3
+            fun even(line: List<Int>): Boolean {
+                if (line.maxOf { hi[it] } - line.minOf { lo[it] } <= 12f) return true
+                if (!logos) return false
+                val shade = line.map { lo[it] }.sorted()[line.size / 2]
+                val (bar, rest) = line.partition { lo[it] >= shade - 8 && hi[it] <= shade + 8 }
+                return bar.size >= line.size * 0.7 && rest.all { hi[it] - lo[it] <= 20f }
+            }
+            /** How many lines from the edge are bar, going no further than [limit]. */
+            fun bar(limit: Int, isEven: (Int) -> Boolean): Int {
+                // Some encoders leave a stray line on the very edge.
+                val from = (0..2).firstOrNull { skip -> (skip..skip + 2).all { it < limit && isEven(it) } } ?: return 0
+                return (from until limit).firstOrNull { !isEven(it) } ?: limit
+            }
+            val maxRows = (h * 0.45).toInt()
+            val maxCols = (w * 0.45).toInt()
+            val top = bar(maxRows) { i -> even((0 until w).map { x -> i * w + x }) }
+            val bottom = h - bar(maxRows) { i -> even((0 until w).map { x -> (h - 1 - i) * w + x }) }
+            val left = bar(maxCols) { i -> even((top until bottom).map { y -> y * w + i }) }
+            val right = w - bar(maxCols) { i -> even((top until bottom).map { y -> y * w + w - 1 - i }) }
+            return ActiveBox(left, top, right - left, bottom - top)
+        }
+
+        /** The largest block that changes over time. Captions and bars don't. */
+        private fun changingBox(planes: List<Plane>, w: Int, h: Int): ActiveBox? {
+            if (planes.size < 4) return null
+            val changes = BooleanArray(w * h) { i ->
+                var lo = Float.MAX_VALUE
+                var hi = -1f
+                for (p in planes) {
+                    lo = min(lo, p.v[i])
+                    hi = max(hi, p.v[i])
+                }
+                hi - lo > 14f
+            }
+            fun longest(n: Int, share: (Int) -> Double): IntRange? {
+                var best: IntRange? = null
+                var start = -1
+                for (i in 0..n) {
+                    val on = i < n && share(i) > 0.18
+                    if (on && start < 0) start = i
+                    if (!on && start >= 0) {
+                        if (best == null || i - start > best.last - best.first + 1) best = start until i
+                        start = -1
+                    }
+                }
+                return best
+            }
+            val rows = longest(h) { y -> (0 until w).count { changes[y * w + it] } / w.toDouble() } ?: return null
+            val cols = longest(w) { x -> rows.count { changes[it * w + x] } / (rows.last - rows.first + 1.0) } ?: return null
+            return ActiveBox(cols.first, rows.first, cols.last - cols.first + 1, rows.last - rows.first + 1)
+        }
+
+        /** A picture laid over a blurred copy of itself: hard edges that never move. */
+        private fun seamBoxes(planes: List<Plane>, w: Int, h: Int): List<ActiveBox> {
+            fun seams(n: Int, across: Int, at: (Plane, Int, Int) -> Float): List<Pair<Int, Int>> {
+                val strength = DoubleArray(n)
+                for (i in 1 until n) {
+                    val each = planes.map { p -> (0 until across).sumOf { a -> abs(at(p, i, a) - at(p, i - 1, a)).toDouble() } / across }.sorted()
+                    strength[i] = each[each.size / 3]
+                }
+                fun peak(range: IntRange): Int? {
+                    val i = range.maxByOrNull { strength[it] } ?: return null
+                    val around = (i - 6..i + 6).filter { it in 1 until n && abs(it - i) > 1 }.map { strength[it] }.sorted()
+                    return i.takeIf { strength[i] > 4.0 && strength[i] > around[around.size / 2] * 2.2 }
+                }
+                val a = peak(2..(n * 0.42).toInt())
+                val b = peak((n * 0.58).toInt()..n - 2)
+                // A dark edge hides its seam, but the picture is nearly always centred.
+                return listOfNotNull(
+                    if (a != null && b != null) a to b else null, a?.let { it to n - it }, b?.let { n - it to it },
+                )
+            }
+            val rows = seams(h, w) { p, y, x -> p.v[y * w + x] }.map { (a, b) -> ActiveBox(0, a, w, b - a) }
+            return rows.ifEmpty { seams(w, h) { p, x, y -> p.v[y * w + x] }.map { (a, b) -> ActiveBox(a, 0, b - a, h) } }
+        }
+
+        /**
+         * Splits the reference where one frame has nothing to do with the last.
+         * Judged against the contrast there is, so cuts in dark scenes count too.
+         */
+        internal fun findCuts(frames: List<Plane>, mask: BooleanArray, fps: Double): List<IntRange> {
+            val n = frames.size
+            if (n < 4) return listOf(0 until n)
+            val open = mask.indices.filter { !mask[it] }.ifEmpty { mask.indices.toList() }.filterIndexed { i, _ -> i % 2 == 0 }.toIntArray()
+            val spreads = FloatArray(n) { f -> spread(frames[f], open) }
+            val change = DoubleArray(n)
+            for (f in 1 until n) {
+                val a = frames[f - 1].v
+                val b = frames[f].v
+                var sum = 0f
+                for (i in open) sum += abs(a[i] - b[i])
+                change[f] = sum / open.size / ((spreads[f] + spreads[f - 1]) / 2.0 + 4.0)
+            }
+            val least = max(2, (0.2 * fps).roundToInt())
+            val cuts = mutableListOf(0)
+            for (f in 1 until n) {
+                if (change[f] < 0.32) continue
+                val near = (f - 7..f + 7).filter { it in 1 until n && it != f }.map { change[it] }.sorted()
+                // Fast motion changes a lot on every frame; a cut stands alone.
+                if (near.isNotEmpty() && change[f] < near[near.size / 2] * 3.0 + 0.12) continue
+                if (f - cuts.last() < least) {
+                    if (cuts.size > 1 && change[f] > change[cuts.last()]) cuts[cuts.lastIndex] = f
+                    continue
+                }
+                if (n - f < 2) continue
+                cuts += f
+            }
+            return cuts.mapIndexed { i, s -> s until (cuts.getOrNull(i + 1) ?: n) }
+        }
+
+        private fun spread(p: Plane, open: IntArray): Float {
+            var s = 0f
+            for (i in open) s += p.v[i]
+            val mean = s / open.size
+            var d = 0f
+            for (i in open) d += abs(p.v[i] - mean)
+            return d / open.size
+        }
+
+        /** The best place for a template in one frame, tried on a coarse grid of positions. */
+        private fun glance(templates: List<Template.Scaled>, frame: Plane): Pair<Placement, Float> {
+            var best = -1f
+            var place = Placement(0.5, 0.5, 1.0, false)
+            for (t in templates) {
+                var oy = 0
+                while (oy <= frame.h - t.h) {
+                    var ox = 0
+                    while (ox <= frame.w - t.w) {
+                        val base = oy * frame.w + ox
+                        for (flip in 0..1) {
+                            val offsets = if (flip == 0) t.offsets else t.mirrored
+                            var s = 0f
+                            var ss = 0f
+                            var d = 0f
+                            for (k in offsets.indices) {
+                                val v = frame.v[base + offsets[k]]
+                                s += v
+                                ss += v * v
+                                d += v * t.values[k]
+                            }
+                            val variance = ss - s * s / offsets.size
+                            val score = d / sqrt(max(variance, offsets.size * 6f)) - 0.02f * (t.zoom - 1).toFloat()
+                            if (score > best) {
+                                best = score
+                                place = Placement((ox + t.w / 2.0) / frame.w, (oy + t.h / 2.0) / frame.h, t.zoom, flip == 1)
+                            }
+                        }
+                        ox += 2
+                    }
+                    oy += 2
+                }
+            }
+            return place to best
+        }
+    }
+
+    /** Brightness only. Colour is the first thing an edit changes. */
+    internal class Plane(val w: Int, val h: Int, val v: FloatArray) {
+
+        /** Averages rather than skips pixels, so detail doesn't turn into noise. */
+        fun resized(tw: Int, th: Int): Plane {
+            if (tw == w && th == h) return this
+            val sums = Sums(this)
+            val out = FloatArray(tw * th)
+            for (y in 0 until th) for (x in 0 until tw) {
+                out[y * tw + x] = sums.mean(x * w / tw.toDouble(), y * h / th.toDouble(), (x + 1) * w / tw.toDouble(), (y + 1) * h / th.toDouble())
+            }
+            return Plane(tw, th, out)
+        }
+
+        companion object {
+            fun of(f: RgbFrame) = Plane(f.width, f.height, FloatArray(f.width * f.height) { i ->
+                0.299f * (f.data[i * 3].toInt() and 0xFF) + 0.587f * (f.data[i * 3 + 1].toInt() and 0xFF) +
+                    0.114f * (f.data[i * 3 + 2].toInt() and 0xFF)
+            })
+        }
+    }
+
+    /** Running totals, which give the average of any rectangle in constant time. */
+    internal class Sums(plane: Plane) {
+        val w = plane.w
+        val h = plane.h
+        private val row = w + 1
+        private val s = DoubleArray(row * (h + 1)).also { t ->
+            for (y in 0 until h) {
+                var line = 0.0
+                for (x in 0 until w) {
+                    line += plane.v[y * w + x]
+                    t[(y + 1) * row + x + 1] = t[y * row + x + 1] + line
+                }
+            }
+        }
+
+        private fun upTo(x: Double, y: Double): Double {
+            val cx = x.coerceIn(0.0, w.toDouble())
+            val cy = y.coerceIn(0.0, h.toDouble())
+            val x0 = min(cx.toInt(), w - 1)
+            val y0 = min(cy.toInt(), h - 1)
+            val fx = cx - x0
+            val fy = cy - y0
+            val i = y0 * row + x0
+            val a = s[i] + (s[i + 1] - s[i]) * fx
+            val b = s[i + row] + (s[i + row + 1] - s[i + row]) * fx
+            return a + (b - a) * fy
+        }
+
+        fun mean(x0: Double, y0: Double, x1: Double, y1: Double): Float =
+            ((upTo(x1, y1) - upTo(x0, y1) - upTo(x1, y0) + upTo(x0, y0)) / max(1e-6, (x1 - x0) * (y1 - y0))).toFloat()
+    }
+
+    /** A small grid laid over the picture, on which references and originals are compared. */
+    internal class Grid(private val gw: Int, private val gh: Int, private val ar: Double) {
+
+        fun mask(mask: BooleanArray, w: Int, h: Int): BooleanArray {
+            val out = BooleanArray(gw * gh) { i ->
+                val x0 = i % gw * w / gw
+                val x1 = max(x0 + 1, (i % gw + 1) * w / gw)
+                val y0 = i / gw * h / gh
+                val y1 = max(y0 + 1, (i / gw + 1) * h / gh)
+                var covered = 0
+                for (y in y0 until y1) for (x in x0 until x1) if (mask[y * w + x]) covered++
+                covered * 4 > (x1 - x0) * (y1 - y0)
+            }
+            return if (out.count { !it } < out.size / 4) BooleanArray(out.size) else out
+        }
+
+        fun reference(p: Plane, mask: BooleanArray): FloatArray = normalised(p.resized(gw, gh).v.copyOf(), mask)
+
+        fun original(s: Sums, place: Placement, mask: BooleanArray): FloatArray {
+            val bh = min(s.h.toDouble(), s.w / ar) / place.zoom
+            val bw = bh * ar
+            val x0 = (place.cx * s.w - bw / 2).coerceIn(0.0, max(0.0, s.w - bw))
+            val y0 = (place.cy * s.h - bh / 2).coerceIn(0.0, max(0.0, s.h - bh))
+            val cw = bw / gw
+            val ch = bh / gh
+            return normalised(FloatArray(gw * gh) { i ->
+                if (mask[i]) 0f else {
+                    val gx = if (place.flip) gw - 1 - i % gw else i % gw
+                    s.mean(x0 + gx * cw, y0 + i / gw * ch, x0 + (gx + 1) * cw, y0 + (i / gw + 1) * ch)
+                }
+            }, mask)
+        }
+
+        /** What's left of a [reference] or [original] once the broad light and shade is gone. */
+        fun detail(v: FloatArray, mask: BooleanArray): FloatArray {
+            val sums = Sums(Plane(gw, gh, v))
+            return normalised(FloatArray(v.size) { i ->
+                val x = i % gw
+                val y = i / gw
+                val x0 = max(0, x - 2).toDouble()
+                val y0 = max(0, y - 2).toDouble()
+                if (mask[i]) 0f else v[i] - sums.mean(x0, y0, min(gw, x + 3).toDouble(), min(gh, y + 3).toDouble())
+            }, mask, floor = 0f)
+        }
+
+        /** Zero average and unit length, so brightness and contrast changes cancel out. */
+        private fun normalised(v: FloatArray, mask: BooleanArray, floor: Float = 4f): FloatArray {
+            var sum = 0f
+            var n = 0
+            for (i in v.indices) if (!mask[i]) { sum += v[i]; n++ }
+            val mean = sum / max(1, n)
+            var sq = 0f
+            for (i in v.indices) {
+                v[i] = if (mask[i]) 0f else v[i] - mean
+                sq += v[i] * v[i]
+            }
+            // A floor, so an almost black frame doesn't match on its noise.
+            val length = sqrt(max(sq, max(n * floor, 1e-9f)))
+            for (i in v.indices) v[i] /= length
+            return v
+        }
+
+        companion object {
+            fun forPicture(w: Int, h: Int): Grid {
+                val ar = w.toDouble() / h
+                val gh = sqrt(900 / ar).roundToInt().coerceIn(12, 60)
+                return Grid((gh * ar).roundToInt().coerceIn(12, 60), gh, ar)
+            }
+        }
+    }
+
+    /** A reference frame, ready to be tried at different sizes. */
+    internal class Template(frame: RgbFrame, private val mask: BooleanArray) {
+        private val plane = Plane.of(frame)
+
+        class Scaled(val w: Int, val h: Int, val zoom: Double, val offsets: IntArray, val mirrored: IntArray, val values: FloatArray)
+
+        fun at(zoom: Double, fw: Int, fh: Int): Scaled? {
+            val ar = plane.w.toDouble() / plane.h
+            val bh = min(fh.toDouble(), fw / ar) / zoom
+            val th = bh.roundToInt().coerceAtMost(fh)
+            val tw = (bh * ar).roundToInt().coerceAtMost(fw)
+            if (tw < 8 || th < 8) return null
+            val small = plane.resized(tw, th)
+            val hidden = RecreatorVision.resizeMask(mask, plane.w, plane.h, tw, th)
+            val all = (0 until tw * th).filter { !hidden[it] }.ifEmpty { (0 until tw * th).toList() }
+            // An odd stride, so the points used don't line up in columns.
+            val stride = max(1, all.size / 420).let { if (it > 1 && tw % it == 0) it + 1 else it }
+            val used = all.filterIndexed { i, _ -> i % stride == 0 }
+            if (used.size < 24) return null
+            val mean = used.sumOf { small.v[it].toDouble() }.toFloat() / used.size
+            val values = FloatArray(used.size) { small.v[used[it]] - mean }
+            val length = sqrt(max(dot(values, values), used.size * 6f))
+            for (i in values.indices) values[i] /= length
+            return Scaled(
+                tw, th, zoom,
+                IntArray(used.size) { used[it] / tw * fw + used[it] % tw },
+                IntArray(used.size) { used[it] / tw * fw + (tw - 1 - used[it] % tw) },
+                values,
+            )
+        }
+    }
+}

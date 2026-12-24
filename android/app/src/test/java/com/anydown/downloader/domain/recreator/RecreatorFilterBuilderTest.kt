@@ -61,6 +61,16 @@ class RecreatorFilterBuilderTest {
     }
 
     @Test
+    fun `a shot that wasn't found is black and silent, never a guess`() {
+        val source = RecreatorModels.SourceMeta("og", "og", "/og.mp4", 1920, 1080, 30.0, 60.0, true)
+        val missing = RecreatorModels.ShotPlan(0, 0.0, 2.0, "og", 10.0, 12.0, matchMethod = RecreatorModels.ShotPlan.NOT_FOUND)
+        val args = RecreatorFilterBuilder.buildShotArgs(source, missing, RecreatorModels.RenderConfig(), "/out.mp4", 60)
+        assertTrue("$args", "/og.mp4" !in args && args.any { it.startsWith("color=c=black:s=1080x1080") })
+        assertEquals("60", args[args.indexOf("-frames:v") + 1])
+        assertEquals(null, RecreatorFilterBuilder.buildShotAudioArgs(source, missing, 2.0, "/out.wav"))
+    }
+
+    @Test
     fun `atempoChain chains factors outside 0_5 to 2_0`() {
         assertEquals("atempo=2.0,atempo=1.5000", RecreatorFilterBuilder.atempoChain(3.0))
         assertEquals("atempo=0.5,atempo=0.5000", RecreatorFilterBuilder.atempoChain(0.25))
