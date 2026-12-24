@@ -65,4 +65,33 @@ class RecreatorBusTest {
         RecreatorBus.fail("real failure", jobId = "new")
         assertEquals(RecreatorBus.Status.FAILED, RecreatorBus.state.value.status)
     }
+
+    private val plan = EditPlan(
+        refPath = "/r", refWidth = 1, refHeight = 1, refFps = 30.0, refDurationSec = 1.0, refHasAudio = false,
+        refAudioCodec = "", refActiveBox = ActiveBox(0, 0, 1, 1), textMaskRatio = 0.0,
+        sources = emptyList(), render = RenderConfig(), shots = listOf(ShotPlan(0, 0.0, 1.0, "og_0", 0.0, 1.0)),
+    )
+
+    @Test
+    fun `matched shots survive a render that fails`() {
+        RecreatorBus.reset("job")
+        RecreatorBus.planReady(plan, "project", "Name", jobId = "job")
+        RecreatorBus.fail("no space", jobId = "job")
+        assertEquals(plan, RecreatorBus.state.value.plan)
+        assertEquals("project", RecreatorBus.state.value.projectId)
+    }
+
+    @Test
+    fun `opening a project can't replace a running job`() {
+        RecreatorBus.reset("job")
+        assertEquals(false, RecreatorBus.open("p", "n", plan, null, null, false))
+        assertEquals("job", RecreatorBus.state.value.activeJobId)
+        RecreatorBus.review("job")
+        assertEquals(true, RecreatorBus.open("p", "n", plan, "/out.mp4", null, true))
+        assertEquals(false, RecreatorBus.state.value.hasUnrenderedChanges)
+        RecreatorBus.updatePlan(plan.copy(textMaskRatio = 0.5))
+        assertEquals(true, RecreatorBus.state.value.hasUnrenderedChanges)
+        RecreatorBus.close("p")
+        assertEquals(RecreatorBus.Status.IDLE, RecreatorBus.state.value.status)
+    }
 }

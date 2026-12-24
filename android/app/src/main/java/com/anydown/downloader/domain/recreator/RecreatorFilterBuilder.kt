@@ -3,6 +3,7 @@ package com.anydown.downloader.domain.recreator
 import com.anydown.downloader.domain.recreator.RecreatorModels.ActiveBox
 import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
+import com.anydown.downloader.domain.recreator.RecreatorModels.FadeSpec
 import com.anydown.downloader.domain.recreator.RecreatorModels.RenderConfig
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotEffects
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
@@ -24,6 +25,9 @@ import kotlin.math.roundToInt
  * - Preserves reference audio losslessly (-c:a copy) when already AAC
  */
 object RecreatorFilterBuilder {
+
+    /** Short side of a preview frame, in pixels. */
+    private const val PREVIEW_SIZE = 360
 
     private fun f(value: Double, decimals: Int = 4): String =
         String.format(Locale.US, "%.${decimals}f", value)
@@ -50,7 +54,8 @@ object RecreatorFilterBuilder {
         val hasBars = (aw < ogW - 4) || (ah < ogH - 4)
 
         if (mode == CropMode.PAD) {
-            val prefix = if (hasBars) "crop=$aw:$ah:$ax:$ay," else ""
+            // hflip runs first, so the bars to cut have swapped sides.
+            val prefix = if (hasBars) "crop=$aw:$ah:${if (flip) ogW - ax - aw else ax}:$ay," else ""
             return "${prefix}scale=$dstW:$dstH:force_original_aspect_ratio=decrease:flags=lanczos," +
                 "pad=$dstW:$dstH:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
         }
@@ -171,9 +176,8 @@ object RecreatorFilterBuilder {
         shot: ShotPlan,
         cfg: RenderConfig,
         segOutPath: String,
+        frames: Int? = null,
     ): List<String> {
-        val outW = cfg.outWidth
-        val outH = cfg.outHeight
         val fps = cfg.fps.coerceIn(12.0, 60.0)
         val ogStart = max(0.0, shot.ogStartSec)
         val ogEnd = max(ogStart + 0.04, shot.ogEndSec)
@@ -199,13 +203,12 @@ object RecreatorFilterBuilder {
         val tailFilters = effFilters + buildList {
             add("fps=${f(fps)}")
             if (!isImage) add("tpad=stop_mode=clone:stop_duration=${f(shotDur + 1.0)}")
-            add("trim=duration=${f(shotDur)}")
+            add(if (frames != null) "trim=end_frame=$frames" else "trim=duration=${f(shotDur)}")
             add("setpts=PTS-STARTPTS")
             add("format=yuv420p")
             add("setsar=1")
         }
 
-        val keepOgAudio = !isImage && cfg.audioMode == AudioMode.OG && src.hasAudio
         val args = mutableListOf("-y", "-hide_banner", "-loglevel", "error")
         if (isImage) {
             args += listOf("-loop", "1", "-t", f(shotDur + 0.5), "-i", src.path)
@@ -213,29 +216,29 @@ object RecreatorFilterBuilder {
             args += listOf("-ss", f(preSeek), "-i", src.path)
         }
 
-        if (cfg.cropMode == CropMode.BLUR_PAD) {
-            val ab = src.activeBox ?: ActiveBox.full(src.width, src.height)
-            val ax = (ab.x - (ab.x % 2)).coerceAtLeast(0)
-            val ay = (ab.y - (ab.y % 2)).coerceAtLeast(0)
-            val aw = even(ab.w)
-            val ah = even(ab.h)
-            val hasBars = (aw < src.width - 4) || (ah < src.height - 4)
-            val barCrop = if (hasBars) "crop=$aw:$ah:$ax:$ay" else ""
-            val prefixParts = vFilters + listOfNotNull(barCrop.takeIf { it.isNotEmpty() })
-            val basePrefix = if (prefixParts.isNotEmpty()) prefixParts.joinToString(",") + "," else ""
-            val fgBg = "[0:v]${basePrefix}split=2[bg0][fg0];" +
-                "[bg0]scale=$outW:$outH:force_original_aspect_ratio=increase:flags=lanczos," +
-                "crop=$outW:$outH,boxblur=24:4[bg];" +
-                "[fg0]scale=$outW:$outH:force_original_aspect_ratio=decrease:flags=lanczos[fg];" +
-                "[bg][fg]overlay=(W-w)/2:(H-h)/2," + tailFilters.joinToString(",") + "[vout]"
-            if (keepOgAudio) {
-                val af = buildAudioFilter(trimStart, trimEnd, shot.reverse, speed, shotDur)
-                args += listOf("-filter_complex", "$fgBg;[0:a]$af[aout]", "-map", "[vout]", "-map", "[aout]")
-            } else {
-                args += listOf("-filter_complex", fgBg, "-map", "[vout]", "-an")
-            }
-        } else {
-            val cropExpr = aspectCropExpr(
+        args += framedVideoArgs(src, shot, cfg, vFilters, tailFilters)
+        args += listOf("-c:v", "libx264", "-preset", cfg.preset, "-crf", cfg.crf.toString())
+        args += listOf("-movflags", "+faststart", segOutPath)
+        return args
+    }
+
+    /**
+     * [before], then the source framed for the output, then [after].
+     *
+     * Segments are always silent. Sound is added to the finished video, because
+     * segments that don't all have it can't be joined.
+     */
+    private fun framedVideoArgs(
+        src: SourceMeta,
+        shot: ShotPlan,
+        cfg: RenderConfig,
+        before: List<String>,
+        after: List<String>,
+    ): List<String> {
+        val outW = cfg.outWidth
+        val outH = cfg.outHeight
+        if (cfg.cropMode != CropMode.BLUR_PAD) {
+            val crop = aspectCropExpr(
                 ogW = src.width,
                 ogH = src.height,
                 cxNorm = shot.crop.centerXNorm,
@@ -247,23 +250,96 @@ object RecreatorFilterBuilder {
                 activeBox = src.activeBox,
                 zoom = shot.crop.zoom,
             )
-            val vf = (vFilters + cropExpr + tailFilters).joinToString(",")
-            if (keepOgAudio) {
-                val af = buildAudioFilter(trimStart, trimEnd, shot.reverse, speed, shotDur)
-                args += listOf("-vf", vf, "-af", af)
-            } else {
-                args += listOf("-vf", vf, "-an")
-            }
+            return listOf("-vf", (before + crop + after).joinToString(","), "-an")
         }
-
-        args += listOf("-c:v", "libx264", "-preset", cfg.preset, "-crf", cfg.crf.toString())
-        if (keepOgAudio) {
-            args += listOf("-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2")
-        }
-        args += listOf("-movflags", "+faststart", segOutPath)
-        return args
+        val ab = src.activeBox ?: ActiveBox.full(src.width, src.height)
+        val ax = (ab.x - (ab.x % 2)).coerceAtLeast(0)
+        val ay = (ab.y - (ab.y % 2)).coerceAtLeast(0)
+        val aw = even(ab.w)
+        val ah = even(ab.h)
+        val hasBars = (aw < src.width - 4) || (ah < src.height - 4)
+        val prefix = before + listOfNotNull(
+            "crop=$aw:$ah:${if (shot.flip) src.width - ax - aw else ax}:$ay".takeIf { hasBars },
+        )
+        val graph = "[0:v]" + prefix.joinToString("") { "$it," } + "split=2[bg0][fg0];" +
+            "[bg0]scale=$outW:$outH:force_original_aspect_ratio=increase:flags=lanczos," +
+            "crop=$outW:$outH,boxblur=24:4[bg];" +
+            "[fg0]scale=$outW:$outH:force_original_aspect_ratio=decrease:flags=lanczos[fg];" +
+            "[bg][fg]overlay=(W-w)/2:(H-h)/2," + after.joinToString(",") + "[vout]"
+        return listOf("-filter_complex", graph, "-map", "[vout]", "-an")
     }
 
+    /** What identifies a render: the same commands always give the same clip. */
+    fun fingerprint(commands: List<List<String>>): String =
+        java.security.MessageDigest.getInstance("SHA-1")
+            .digest(commands.joinToString("\n") { it.joinToString("\u0000") }.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+            .take(20)
+
+    /** One frame of a shot, [offsetSec] in, framed and coloured as in the render. */
+    fun buildPreviewArgs(
+        src: SourceMeta,
+        shot: ShotPlan,
+        cfg: RenderConfig,
+        offsetSec: Double,
+        outPath: String,
+    ): List<String> {
+        // Fades are left out: a black square says nothing about the match.
+        val effects = shot.effects.copy(fadeIn = FadeSpec(), fadeOut = FadeSpec())
+        val at = RecreatorEditing.ogTimeAt(shot, offsetSec).coerceIn(0.0, max(0.0, src.durationSec - 0.1))
+        val seek = if (src.isImage) emptyList() else listOf("-ss", f(at))
+        val before = if (shot.flip) listOf("hflip") else emptyList()
+        return listOf("-y", "-hide_banner", "-loglevel", "error") + seek + listOf("-i", src.path) +
+            framedVideoArgs(
+                src, shot, cfg.copy(size = PREVIEW_SIZE), before,
+                buildEffectFilters(effects, shot.refDurationSec) + "setsar=1",
+            ) + listOf("-frames:v", "1", "-pix_fmt", "rgb24", outPath)
+    }
+
+    fun buildRefPreviewArgs(refPath: String, atSec: Double, outPath: String): List<String> = listOf(
+        "-y", "-hide_banner", "-loglevel", "error", "-ss", f(atSec), "-i", refPath,
+        "-an", "-vf", "scale=$PREVIEW_SIZE:$PREVIEW_SIZE:force_original_aspect_ratio=decrease:force_divisible_by=2",
+        "-frames:v", "1", "-pix_fmt", "rgb24", outPath,
+    )
+
+    fun buildSilenceArgs(durationSec: Double, outPath: String): List<String> = listOf(
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f(durationSec),
+        "-c:a", "pcm_s16le", outPath,
+    )
+
+    /**
+     * The original's sound for one shot, as exactly [durationSec] of WAV.
+     *
+     * Over a freeze-frame the sound plays on. Null when there is none to take,
+     * and the caller fills the gap with silence.
+     */
+    fun buildShotAudioArgs(src: SourceMeta, shot: ShotPlan, durationSec: Double, outPath: String): List<String>? {
+        if (src.isImage || !src.hasAudio) return null
+        val start = max(0.0, shot.ogStartSec)
+        val speed = max(0.1, shot.speed)
+        val length = if (shot.freezeSegments.isEmpty()) max(0.04, shot.ogEndSec - start) else durationSec * speed
+        val preSeek = max(0.0, start - 1.0)
+        val filter = buildAudioFilter(start - preSeek, start - preSeek + length, shot.reverse, speed, durationSec)
+        return listOf(
+            "-y", "-hide_banner", "-loglevel", "error", "-ss", f(preSeek), "-i", src.path,
+            "-vn", "-af", filter, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", outPath,
+        )
+    }
+
+    /** Joins the finished video with per-shot WAVs listed in [audioListPath]. */
+    fun buildOgAudioMuxArgs(videoOnlyPath: String, audioListPath: String, outputPath: String): List<String> = listOf(
+        "-y", "-hide_banner", "-loglevel", "error", "-i", videoOnlyPath,
+        "-f", "concat", "-safe", "0", "-i", audioListPath,
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", outputPath,
+    )
+
+    /**
+     * [refRanges] are the parts of the meme still in the video. Left empty, or
+     * covering all of it, its audio is copied untouched; once shots have been
+     * removed, their audio has to go too or everything after them is out of sync.
+     */
     fun buildMuxArgs(
         videoOnlyPath: String,
         refPath: String,
@@ -271,9 +347,25 @@ object RecreatorFilterBuilder {
         refAudioCodec: String,
         audioMode: AudioMode,
         outputPath: String,
+        refRanges: List<Pair<Double, Double>> = emptyList(),
+        refDurationSec: Double = 0.0,
     ): List<String> {
         val args = mutableListOf("-y", "-hide_banner", "-loglevel", "error", "-i", videoOnlyPath)
-        if (audioMode == AudioMode.REF && refHasAudio) {
+        val wholeRef = refRanges.isEmpty() ||
+            (refRanges.size == 1 && refRanges[0].first <= 0.05 && refRanges[0].second >= refDurationSec - 0.25)
+        if (audioMode == AudioMode.REF && refHasAudio && !wholeRef) {
+            val cuts = refRanges.mapIndexed { i, (start, end) ->
+                "[1:a]atrim=start=${f(start)}:end=${f(end)},asetpts=PTS-STARTPTS[a$i];"
+            }.joinToString("")
+            val joined = refRanges.indices.joinToString("") { "[a$it]" }
+            args += listOf(
+                "-i", refPath,
+                "-filter_complex", "${cuts}${joined}concat=n=${refRanges.size}:v=0:a=1[aout]",
+                "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy",
+                "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
+                "-shortest", "-movflags", "+faststart", outputPath,
+            )
+        } else if (audioMode == AudioMode.REF && refHasAudio) {
             args += listOf("-i", refPath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy")
             if (refAudioCodec.equals("aac", ignoreCase = true)) {
                 args += listOf("-c:a", "copy")
@@ -353,8 +445,6 @@ object RecreatorFilterBuilder {
         sub: FreezeSubClip,
         subOutPath: String,
     ): List<String> {
-        val outW = cfg.outWidth
-        val outH = cfg.outHeight
         val fps = cfg.fps.coerceIn(12.0, 60.0)
         val speed = if (shot.speed < 0.25) 1.0 else shot.speed.coerceIn(0.25, 4.0)
         val vFilters = mutableListOf<String>()
@@ -368,28 +458,12 @@ object RecreatorFilterBuilder {
             vFilters += "tpad=stop_mode=clone:stop_duration=1.0,trim=duration=${f(sub.targetDurSec)}"
         }
         vFilters += "fps=${f(fps)}"
-        val sqMode = if (cfg.cropMode == CropMode.BLUR_PAD) CropMode.CENTER else cfg.cropMode
-        val cropExpr = aspectCropExpr(
-            ogW = src.width,
-            ogH = src.height,
-            cxNorm = shot.crop.centerXNorm,
-            cyNorm = shot.crop.centerYNorm,
-            flip = shot.flip,
-            mode = sqMode,
-            outW = outW,
-            outH = outH,
-            activeBox = src.activeBox,
-            zoom = shot.crop.zoom,
-        )
-        if (cropExpr.isNotEmpty()) vFilters += cropExpr
-        vFilters += listOf("format=yuv420p", "setsar=1")
         return listOf(
             "-y", "-hide_banner", "-loglevel", "error",
             "-ss", f(sub.ogStartSec.coerceAtLeast(0.0)),
             "-t", f(max(0.15, sub.ogEndSec - sub.ogStartSec + 0.15)),
             "-i", src.path,
-            "-an",
-            "-vf", vFilters.joinToString(","),
+        ) + framedVideoArgs(src, shot, cfg, vFilters, listOf("format=yuv420p", "setsar=1")) + listOf(
             "-c:v", "libx264", "-preset", "veryfast", "-crf", cfg.crf.toString(),
             "-movflags", "+faststart",
             subOutPath,
@@ -402,11 +476,13 @@ object RecreatorFilterBuilder {
         shot: ShotPlan,
         cfg: RenderConfig,
         segOutPath: String,
+        frames: Int? = null,
     ): List<String> {
         val fps = cfg.fps.coerceIn(12.0, 60.0)
         val shotDur = max(0.04, shot.refDurationSec)
         val eff = listOf("setpts=PTS-STARTPTS") + buildEffectFilters(shot.effects, shotDur) + listOf(
             "fps=${f(fps)}",
+            "tpad=stop_mode=clone:stop_duration=1.0",
             "format=yuv420p",
             "setsar=1",
         )
@@ -415,7 +491,7 @@ object RecreatorFilterBuilder {
             "-f", "concat", "-safe", "0", "-i", concatListPath,
             "-an",
             "-vf", eff.joinToString(","),
-            "-t", f(shotDur),
+        ) + (if (frames != null) listOf("-frames:v", frames.toString()) else listOf("-t", f(shotDur))) + listOf(
             "-c:v", "libx264", "-preset", cfg.preset, "-crf", cfg.crf.toString(),
             "-movflags", "+faststart",
             segOutPath,

@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +47,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.anydown.downloader.data.GoogleDriveClient
 import com.anydown.downloader.domain.GoogleDrive
+import com.anydown.downloader.service.AppVisibility
 import com.anydown.downloader.service.DownloadBus
 import com.anydown.downloader.service.DownloadService
 import com.anydown.downloader.service.RecreatorBus
@@ -57,13 +59,35 @@ import com.anydown.downloader.ui.HomeScreen
 import com.anydown.downloader.ui.Palette
 import com.anydown.downloader.ui.RecreatorScreen
 import com.anydown.downloader.ui.RecreatorViewModel
+import com.anydown.downloader.ui.ShotEdits
 import com.anydown.downloader.ui.Type
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        const val EXTRA_TAB = "tab"
+        const val TAB_DOWNLOAD = "download"
+        const val TAB_RECREATE = "recreate"
+    }
+
     private val viewModel: DownloaderViewModel by viewModels()
     private val recreatorViewModel: RecreatorViewModel by viewModels()
+
+    private val shotEdits by lazy {
+        ShotEdits(
+            update = recreatorViewModel::updateShot,
+            setStart = recreatorViewModel::setShotStart,
+            setSource = recreatorViewModel::setShotSource,
+            nudge = recreatorViewModel::nudgeShot,
+            split = recreatorViewModel::splitShot,
+            merge = recreatorViewModel::mergeShot,
+            delete = recreatorViewModel::deleteShot,
+        )
+    }
+
+    /** Set by a notification, for the screen to pick up. */
+    private var requestedTab by mutableStateOf<String?>(null)
 
     private val requestNotifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -118,7 +142,9 @@ class MainActivity : ComponentActivity() {
             requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
-        handleShareIntent(intent)
+        // Only on a real launch. A recreated activity still carries the intent
+        // that first opened it, and would act on it again.
+        if (savedInstanceState == null) handleIntent(intent)
 
         setContent {
             AnyDownTheme {
@@ -126,7 +152,11 @@ class MainActivity : ComponentActivity() {
                 val jobs by DownloadBus.jobs.collectAsState()
                 val recState by recreatorViewModel.state.collectAsState()
                 val recJob by RecreatorBus.state.collectAsState()
-                var activeTab by rememberSaveable { mutableStateOf("download") }
+                var activeTab by rememberSaveable { mutableStateOf(TAB_DOWNLOAD) }
+                LaunchedEffect(requestedTab) {
+                    requestedTab?.let { activeTab = it }
+                    requestedTab = null
+                }
 
                 Surface(
                     modifier = Modifier
@@ -139,7 +169,7 @@ class MainActivity : ComponentActivity() {
                     } else {
                         Column(Modifier.fillMaxSize().background(Palette.base)) {
                             Box(Modifier.weight(1f)) {
-                                if (activeTab == "download") {
+                                if (activeTab == TAB_DOWNLOAD) {
                                     HomeScreen(
                                         state = state,
                                         jobs = jobs,
@@ -189,7 +219,11 @@ class MainActivity : ComponentActivity() {
                                             withStorageAccess { recreatorViewModel.startRecreate() }
                                         },
                                         onCancel = recreatorViewModel::cancelRecreate,
-                                        onUpdateShot = recreatorViewModel::updateShot,
+                                        onReviewFirstChange = recreatorViewModel::setReviewFirst,
+                                        edit = shotEdits,
+                                        onUndo = recreatorViewModel::undoEdit,
+                                        onOpenProject = recreatorViewModel::openProject,
+                                        onDeleteProject = recreatorViewModel::deleteProject,
                                         onRerender = {
                                             withStorageAccess { recreatorViewModel.rerenderEditedPlan() }
                                         },
@@ -207,7 +241,7 @@ class MainActivity : ComponentActivity() {
                                     .padding(horizontal = 16.dp, vertical = 10.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                listOf("download" to "Download", "recreate" to "Recreate").forEach { (id, label) ->
+                                listOf(TAB_DOWNLOAD to "Download", TAB_RECREATE to "Recreate").forEach { (id, label) ->
                                     val selected = activeTab == id
                                     Box(
                                         Modifier
@@ -239,6 +273,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        AppVisibility.isVisible = true
+    }
+
+    override fun onStop() {
+        AppVisibility.isVisible = false
+        super.onStop()
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        // Reopened from Recents, which replays the original intent.
+        if (intent == null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        intent.getStringExtra(EXTRA_TAB)?.let { requestedTab = it }
         handleShareIntent(intent)
     }
 

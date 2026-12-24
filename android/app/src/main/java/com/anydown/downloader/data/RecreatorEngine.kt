@@ -11,6 +11,8 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import com.anydown.downloader.domain.Filenames
+import com.anydown.downloader.domain.recreator.RecreatorEditing
 import com.anydown.downloader.domain.recreator.RecreatorFilterBuilder
 import com.anydown.downloader.domain.recreator.RecreatorModels
 import com.anydown.downloader.domain.recreator.RecreatorModels.ActiveBox
@@ -29,9 +31,12 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.VideoMeta
 import com.anydown.downloader.domain.recreator.RecreatorModels.even
 import com.anydown.downloader.domain.recreator.RecreatorSampling
 import com.anydown.downloader.domain.recreator.RecreatorVision
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -51,6 +56,9 @@ object RecreatorEngine {
     private const val ANALYSIS_W = 160
     private const val SEARCH_W = 144
 
+    /** A WAV no bigger than this holds no sound. */
+    private const val WAV_HEADER_BYTES = 100L
+
     /**
      * Memory allowed for each set of decoded frames. Several sets are held at
      * once, inside an app heap that can be as small as 256 MB.
@@ -60,6 +68,8 @@ object RecreatorEngine {
 
     data class RecreateRequest(
         val jobId: String,
+        val projectId: String,
+        val name: String,
         val refUri: Uri,
         val ogUris: List<Uri>,
         val preset: QualityPreset,
@@ -76,9 +86,6 @@ object RecreatorEngine {
         val durationSec: Double,
         val refDurationSec: Double,
     )
-
-    fun workDir(context: Context): File =
-        File(context.cacheDir, "recreator").apply { mkdirs() }
 
     private fun outputFile(): File {
         val dir = File(
@@ -111,6 +118,26 @@ object RecreatorEngine {
             FileOutputStream(dest).use { output -> input.copyTo(output, bufferSize = 256 * 1024) }
         } ?: throw IllegalStateException("Could not open selected video: $uri")
         dest
+    }
+
+    /** Says so up front, rather than failing most of the way through a copy. */
+    private fun checkSpace(context: Context, uris: List<Uri>, dir: File) {
+        val needed = uris.filter { it.scheme != "file" }.sumOf { uri ->
+            runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
+                }
+            }.getOrNull() ?: 0L
+        }
+        // Room for the rendered shots and the finished video as well.
+        val wanted = needed + 200L * 1024 * 1024
+        if (dir.usableSpace < wanted) {
+            throw IllegalStateException(
+                "Not enough free space. This needs about ${Filenames.formatBytes(wanted)}, and " +
+                    "${Filenames.formatBytes(dir.usableSpace) ?: "nothing"} is free. " +
+                    "Deleting saved projects below may help.",
+            )
+        }
     }
 
     private fun resolveSourceExtension(context: Context, uri: Uri, displayName: String, mime: String): String {
@@ -160,17 +187,15 @@ object RecreatorEngine {
         }.awaitAll().filterNotNull().sortedByDescending(::candidateRankScore)
     }
 
-    suspend fun runFullPipeline(
+    /** Works out which part of which source each shot of the meme came from. */
+    suspend fun buildPlan(
         context: Context,
         req: RecreateRequest,
         onProgress: (percent: Float, stage: String, log: String) -> Unit,
-    ): RecreateResult {
-        val root = workDir(context)
-        val inputsDir = File(root, "inputs").apply { mkdirs() }
-        val segDir = File(root, "segments").apply {
-            deleteRecursively()
-            mkdirs()
-        }
+    ): EditPlan {
+        RecreatorProjects.cleanUp(context, openId = req.projectId)
+        val inputsDir = RecreatorProjects.inputs(context, req.projectId)
+        checkSpace(context, req.ogUris + req.refUri, inputsDir)
 
         onProgress(2f, "Preparing media…", "[1/5] Preparing reference and OG source(s)…")
         val refLocal = copyUriToWork(context, req.refUri, File(inputsDir, "ref_input.mp4"))
@@ -637,18 +662,105 @@ object RecreatorEngine {
             ),
             shots = shots,
         )
-        return renderPlan(context, req.jobId, plan, segDir, root, onProgress)
+        RecreatorProjects.save(context, req.projectId, plan, name = req.name)
+        return plan
+    }
+
+    /** Renders one shot, or finds it already rendered exactly like this. */
+    private suspend fun renderShot(
+        context: Context,
+        jobId: String,
+        src: SourceMeta,
+        shot: ShotPlan,
+        render: RenderConfig,
+        frames: Int,
+        segDir: File,
+    ): Pair<File, Boolean> {
+        val freezes = if (shot.freezeSegments.isNotEmpty() && !src.isImage) {
+            RecreatorFilterBuilder.buildFreezePlan(shot, src.durationSec)
+        } else emptyList()
+
+        fun partArgs(index: Int, out: String) =
+            RecreatorFilterBuilder.buildFreezeSubClipArgs(src, shot, render, freezes[index], out)
+
+        fun finalArgs(list: String, out: String) =
+            if (freezes.isEmpty()) RecreatorFilterBuilder.buildShotArgs(src, shot, render, out, frames)
+            else RecreatorFilterBuilder.buildFreezeConcatArgs(list, shot, render, out, frames)
+
+        val key = RecreatorFilterBuilder.fingerprint(freezes.indices.map { partArgs(it, "") } + listOf(finalArgs("", "")))
+        val segment = File(segDir, "seg_$key.mp4")
+        if (segment.length() > 0) return segment to true
+
+        val temps = mutableListOf<File>()
+        try {
+            val parts = freezes.indices.map { i ->
+                File(segDir, "tmp_${key}_$i.mp4").also {
+                    temps += it
+                    FfmpegRunner.runFfmpeg(context, jobId, partArgs(i, it.absolutePath))
+                }
+            }
+            val list = File(segDir, "tmp_$key.txt").also { temps += it }
+            if (parts.isNotEmpty()) list.writeText(concatList(parts))
+            // Renamed only once complete, or a cancelled render would be reused.
+            val part = File(segDir, "tmp_$key.mp4").also { temps += it }
+            FfmpegRunner.runFfmpeg(context, jobId, finalArgs(list.absolutePath, part.absolutePath))
+            check(part.renameTo(segment)) { "Could not save a rendered shot." }
+        } finally {
+            temps.forEach { it.delete() }
+        }
+        return segment to false
+    }
+
+    private fun concatList(files: List<File>): String =
+        files.joinToString("\n") { "file '${it.absolutePath}'" }
+
+    /** Each shot's own sound, with silence for shots that have none. */
+    private suspend fun renderOgAudio(
+        context: Context,
+        jobId: String,
+        plan: EditPlan,
+        sources: Map<String, SourceMeta>,
+        durations: List<Double>,
+        dir: File,
+        onSilent: (index: Int) -> Unit,
+    ): File {
+        val clips = plan.shots.mapIndexed { i, shot ->
+            val out = File(dir, "tmp_audio_$i.wav")
+            val args = sources[shot.sourceId]?.let {
+                RecreatorFilterBuilder.buildShotAudioArgs(it, shot, durations[i], out.absolutePath)
+            }
+            val taken = args != null && try {
+                FfmpegRunner.runFfmpeg(context, jobId, args)
+                out.length() > WAV_HEADER_BYTES
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // A cancelled job kills ffmpeg, which looks like any other failure.
+                currentCoroutineContext().ensureActive()
+                onSilent(i)
+                false
+            }
+            if (!taken) {
+                FfmpegRunner.runFfmpeg(
+                    context, jobId, RecreatorFilterBuilder.buildSilenceArgs(durations[i], out.absolutePath),
+                )
+            }
+            out
+        }
+        return File(dir, "tmp_audio.txt").apply { writeText(concatList(clips)) }
     }
 
     suspend fun renderPlan(
         context: Context,
         jobId: String,
+        projectId: String,
         plan: EditPlan,
-        segDir: File = File(workDir(context), "segments").apply { deleteRecursively(); mkdirs() },
-        root: File = workDir(context),
         onProgress: (percent: Float, stage: String, log: String) -> Unit,
     ): RecreateResult {
-        File(root, "edit_plan.json").writeText(plan.toJson().toString(2))
+        val segDir = RecreatorProjects.segments(context, projectId)
+        RecreatorProjects.save(context, projectId, plan)
+        // Whatever an interrupted render left half done.
+        segDir.listFiles().orEmpty().filter { it.name.startsWith("tmp_") }.forEach { it.delete() }
         val sourcesMap = plan.sources.associateBy { it.id }
 
         val aspectLabel = plan.render.aspect.label
@@ -657,57 +769,64 @@ object RecreatorEngine {
             "Rendering $aspectLabel clips…",
             "[5/5] Rendering ${plan.shots.size} clean $aspectLabel (${plan.render.outWidth}x${plan.render.outHeight}) shot(s)…",
         )
-        val segFiles = mutableListOf<File>()
-        plan.shots.forEachIndexed { idx, shot ->
+        val fps = plan.render.fps.coerceIn(12.0, 60.0)
+        val frames = RecreatorEditing.frameCounts(plan.shots, fps)
+        val segFiles = plan.shots.mapIndexed { idx, shot ->
             val src = sourcesMap[shot.sourceId] ?: error("Unknown source ${shot.sourceId}")
-            val segOut = File(segDir, "seg_${"%03d".format(shot.id)}.mp4")
-            if (shot.freezeSegments.isNotEmpty() && !src.isImage) {
-                val subClips = RecreatorFilterBuilder.buildFreezePlan(shot, src.durationSec)
-                val subFiles = mutableListOf<File>()
-                subClips.forEachIndexed { pIdx, sub ->
-                    val subOut = File(segDir, "s${"%03d".format(shot.id)}_p${"%02d".format(pIdx)}.mp4")
-                    val subArgs = RecreatorFilterBuilder.buildFreezeSubClipArgs(src, shot, plan.render, sub, subOut.absolutePath)
-                    FfmpegRunner.runFfmpeg(context, jobId, subArgs)
-                    subFiles += subOut
-                }
-                val listFile = File(segDir, "s${"%03d".format(shot.id)}_list.txt")
-                listFile.writeText(subFiles.joinToString("\n") { "file '${it.absolutePath}'" })
-                val concatArgs = RecreatorFilterBuilder.buildFreezeConcatArgs(listFile.absolutePath, shot, plan.render, segOut.absolutePath)
-                FfmpegRunner.runFfmpeg(context, jobId, concatArgs)
-            } else {
-                val args = RecreatorFilterBuilder.buildShotArgs(src, shot, plan.render, segOut.absolutePath)
-                FfmpegRunner.runFfmpeg(context, jobId, args)
-            }
-            segFiles += segOut
+            val (segment, reused) = renderShot(context, jobId, src, shot, plan.render, frames[idx], segDir)
             onProgress(
                 76f + 16f * (idx + 1) / max(1, plan.shots.size),
                 "Rendered shot ${idx + 1}/${plan.shots.size}",
-                "      Rendered shot ${idx + 1}/${plan.shots.size} (${"%.2f".format(shot.refDurationSec)}s${if (src.isImage) ", image" else if (shot.freezeSegments.isNotEmpty()) ", freeze" else ""})",
+                "      ${if (reused) "Unchanged" else "Rendered"} shot ${idx + 1}/${plan.shots.size} (${"%.2f".format(shot.refDurationSec)}s${if (src.isImage) ", image" else if (shot.freezeSegments.isNotEmpty()) ", freeze" else ""})",
             )
+            segment
         }
+        val inUse = segFiles.map { it.name }.toSet()
+        segDir.listFiles().orEmpty().filter { it.name !in inUse }.forEach { it.delete() }
 
-        val concatFile = File(segDir, "concat.txt")
-        concatFile.writeText(segFiles.joinToString("\n") { "file '${it.absolutePath}'" })
-        val videoOnly = File(segDir, "video_concat.mp4")
+        val concatFile = File(segDir, "tmp_concat.txt")
+        concatFile.writeText(concatList(segFiles))
+        val videoOnly = File(segDir, "tmp_video.mp4")
         FfmpegRunner.runFfmpeg(
             context, jobId,
             listOf("-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concatFile.absolutePath, "-c", "copy", videoOnly.absolutePath),
         )
 
         val outFile = outputFile()
-        val muxArgs = RecreatorFilterBuilder.buildMuxArgs(
-            videoOnlyPath = videoOnly.absolutePath,
-            refPath = plan.refPath,
-            refHasAudio = plan.refHasAudio,
-            refAudioCodec = plan.refAudioCodec,
-            audioMode = plan.render.audioMode,
-            outputPath = outFile.absolutePath,
-        )
-        FfmpegRunner.runFfmpeg(context, jobId, muxArgs)
+        val useOgAudio = plan.render.audioMode == AudioMode.OG &&
+            plan.shots.any { sourcesMap[it.sourceId]?.hasAudio == true }
+        val muxArgs = if (useOgAudio) {
+            onProgress(93f, "Adding original audio…", "      Collecting each shot's original audio…")
+            val audioList = renderOgAudio(context, jobId, plan, sourcesMap, frames.map { it / fps }, segDir) { i ->
+                onProgress(93f, "Adding original audio…", "      No usable audio for shot ${i + 1}; left silent")
+            }
+            RecreatorFilterBuilder.buildOgAudioMuxArgs(videoOnly.absolutePath, audioList.absolutePath, outFile.absolutePath)
+        } else {
+            RecreatorFilterBuilder.buildMuxArgs(
+                videoOnlyPath = videoOnly.absolutePath,
+                refPath = plan.refPath,
+                refHasAudio = plan.refHasAudio,
+                refAudioCodec = plan.refAudioCodec,
+                audioMode = plan.render.audioMode,
+                outputPath = outFile.absolutePath,
+                refRanges = RecreatorEditing.refRanges(plan.shots),
+                refDurationSec = plan.refDurationSec,
+            )
+        }
+        try {
+            FfmpegRunner.runFfmpeg(context, jobId, muxArgs)
+        } catch (e: Exception) {
+            // Cancelled or failed partway: don't leave a broken video in Downloads.
+            outFile.delete()
+            throw e
+        } finally {
+            segDir.listFiles().orEmpty().filter { it.name.startsWith("tmp_") }.forEach { it.delete() }
+        }
+        RecreatorProjects.save(context, projectId, plan, outputPath = outFile.absolutePath)
 
         MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf("video/mp4"), null)
 
-        val gridFile = File(root, "verify_grid.png")
+        val gridFile = RecreatorProjects.verifyGrid(context, projectId)
         onProgress(95f, "Building verify grid…", "      Generating verify_grid.png contact sheet…")
         runCatching { generateVerifyGrid(context, jobId, plan, outFile, gridFile) }
 
@@ -780,7 +899,7 @@ object RecreatorEngine {
             }.joinToString(" ").ifBlank { "clean" }
             val ogLabel = if (ogSrc?.isImage == true) "OG IMG" else "OG ${"%.1f".format(shot.ogStartSec)}-${"%.1f".format(shot.ogEndSec)}s"
             canvas.drawText(
-                "Shot ${shot.id} | $ogLabel | conf=${"%.2f".format(shot.confidence)} | $tags",
+                "Shot ${i + 1} | $ogLabel | conf=${"%.2f".format(shot.confidence)} | $tags",
                 8f,
                 yTop + 20f,
                 labelPaint,

@@ -1,19 +1,35 @@
 package com.anydown.downloader.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.anydown.downloader.data.RecreatorProjects
+import com.anydown.downloader.domain.recreator.RecreatorEditing
 import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
+import com.anydown.downloader.domain.recreator.RecreatorModels.EditPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.OutputAspect
 import com.anydown.downloader.domain.recreator.RecreatorModels.QualityPreset
+import com.anydown.downloader.domain.recreator.RecreatorModels.RenderConfig
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
+import com.anydown.downloader.domain.recreator.RecreatorModels.SourceMeta
 import com.anydown.downloader.service.RecreatorBus
 import com.anydown.downloader.service.RecreatorService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * UI state holder for the Recreate tab.
@@ -32,10 +48,46 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
         val cropMode: CropMode = CropMode.AUTO,
         val audioMode: AudioMode = AudioMode.REF,
         val autoTiming: Boolean = true,
+        /** Stop after matching, so mistakes are fixed before a long render. */
+        val reviewFirst: Boolean = true,
+        val projects: List<RecreatorProjects.Summary> = emptyList(),
+        val canUndo: Boolean = false,
+        /** Something to tell the user that isn't the job's own outcome. */
+        val message: String? = null,
     )
 
-    private val _state = MutableStateFlow(UiState())
+    private val prefs = app.getSharedPreferences("anydown", Context.MODE_PRIVATE)
+    private val _state = MutableStateFlow(UiState(reviewFirst = prefs.getBoolean(KEY_REVIEW, true)))
     val state: StateFlow<UiState> = _state
+
+    /** Earlier versions of the open plan, newest last. */
+    private val undo = ArrayDeque<EditPlan>()
+
+    init {
+        viewModelScope.launch {
+            RecreatorBus.state.map { it.projectId to it.status }.distinctUntilChanged().collectLatest {
+                refreshProjects()
+            }
+        }
+        viewModelScope.launch {
+            RecreatorBus.state.map { it.projectId }.distinctUntilChanged().collectLatest { clearUndo() }
+        }
+        // Edits are saved as they're made. The pause lets a run of taps become
+        // one write; a newer edit replaces the one still waiting.
+        viewModelScope.launch {
+            RecreatorBus.state.map { it.projectId to it.plan }.distinctUntilChanged().collectLatest { (id, plan) ->
+                if (id == null || plan == null) return@collectLatest
+                delay(SAVE_DELAY_MS)
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { RecreatorProjects.save(getApplication(), id, plan) }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Picking media and settings
+    // ------------------------------------------------------------------
 
     private fun displayName(uri: Uri, fallback: String): String {
         val ctx = getApplication<Application>()
@@ -68,48 +120,58 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { cur -> cur.copy(ogVideos = cur.ogVideos.filterNot { it.uri == uri }) }
     }
 
+    /** These apply to the next recreate and to the plan that's already open. */
+    private fun changeRender(transform: (RenderConfig) -> RenderConfig) =
+        edit { it.copy(render = transform(it.render)) }
+
     fun setPreset(preset: QualityPreset) {
         _state.update { it.copy(preset = preset) }
-        RecreatorBus.state.value.plan?.let { plan ->
-            RecreatorBus.updatePlan(
-                plan.copy(
-                    render = plan.render.copy(
-                        size = preset.size,
-                        crf = preset.crf,
-                        preset = preset.x264Preset,
-                    )
-                )
-            )
-        }
+        changeRender { it.copy(size = preset.size, crf = preset.crf, preset = preset.x264Preset) }
     }
 
     fun setAspect(aspect: OutputAspect) {
         _state.update { it.copy(aspect = aspect) }
-        RecreatorBus.state.value.plan?.let { plan ->
-            RecreatorBus.updatePlan(plan.copy(render = plan.render.copy(aspect = aspect)))
-        }
+        changeRender { it.copy(aspect = aspect) }
     }
 
     fun setCropMode(mode: CropMode) {
         _state.update { it.copy(cropMode = mode) }
-        RecreatorBus.state.value.plan?.let { plan ->
-            RecreatorBus.updatePlan(plan.copy(render = plan.render.copy(cropMode = mode)))
-        }
+        changeRender { it.copy(cropMode = mode) }
     }
 
     fun setAudioMode(mode: AudioMode) {
         _state.update { it.copy(audioMode = mode) }
-        RecreatorBus.state.value.plan?.let { plan ->
-            RecreatorBus.updatePlan(plan.copy(render = plan.render.copy(audioMode = mode)))
-        }
+        changeRender { it.copy(audioMode = mode) }
     }
 
     fun setAutoTiming(enabled: Boolean) = _state.update { it.copy(autoTiming = enabled) }
+
+    fun setReviewFirst(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_REVIEW, enabled).apply()
+        _state.update { it.copy(reviewFirst = enabled) }
+    }
+
+    /** Makes the setting chips show [render], after opening a project or undoing. */
+    private fun showSettingsOf(render: RenderConfig) = _state.update {
+        it.copy(
+            preset = QualityPreset.entries.firstOrNull { p ->
+                p.size == render.size && p.crf == render.crf && p.x264Preset == render.preset
+            } ?: it.preset,
+            aspect = render.aspect,
+            cropMode = render.cropMode,
+            audioMode = render.audioMode,
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Running
+    // ------------------------------------------------------------------
 
     fun startRecreate() {
         val s = _state.value
         val ref = s.refVideo ?: return
         if (s.ogVideos.isEmpty()) return
+        _state.update { it.copy(message = null) }
         RecreatorService.startPipeline(
             context = getApplication(),
             refUri = ref.uri,
@@ -119,6 +181,8 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
             cropMode = s.cropMode,
             audioMode = s.audioMode,
             autoTiming = s.autoTiming,
+            reviewFirst = s.reviewFirst,
+            name = ref.name.substringBeforeLast('.').ifBlank { ref.name },
         )
     }
 
@@ -126,14 +190,114 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
         RecreatorService.cancel(getApplication())
     }
 
-    fun updateShot(shotId: Int, transform: (ShotPlan) -> ShotPlan) {
-        val plan = RecreatorBus.state.value.plan ?: return
-        val updated = plan.shots.map { if (it.id == shotId) transform(it) else it }
-        RecreatorBus.updatePlan(plan.copy(shots = updated))
+    fun rerenderEditedPlan() {
+        val job = RecreatorBus.state.value
+        if (job.plan == null || job.projectId == null) return
+        RecreatorService.startRerender(getApplication())
     }
 
-    fun rerenderEditedPlan() {
-        if (RecreatorBus.state.value.plan == null) return
-        RecreatorService.startRerender(getApplication())
+    // ------------------------------------------------------------------
+    // Editing shots
+    // ------------------------------------------------------------------
+
+    private fun edit(transform: (EditPlan) -> EditPlan) {
+        val job = RecreatorBus.state.value
+        val plan = job.plan ?: return
+        if (job.status == RecreatorBus.Status.RUNNING) return
+        val next = transform(plan)
+        if (next == plan) return
+        undo.addLast(plan)
+        if (undo.size > MAX_UNDO) undo.removeFirst()
+        RecreatorBus.updatePlan(next)
+        _state.update { it.copy(canUndo = true) }
+    }
+
+    fun undoEdit() {
+        if (RecreatorBus.state.value.status == RecreatorBus.Status.RUNNING) return
+        val previous = undo.removeLastOrNull() ?: return
+        RecreatorBus.updatePlan(previous)
+        showSettingsOf(previous.render)
+        _state.update { it.copy(canUndo = undo.isNotEmpty()) }
+    }
+
+    private fun clearUndo() {
+        undo.clear()
+        _state.update { it.copy(canUndo = false) }
+    }
+
+    fun updateShot(shotId: Int, transform: (ShotPlan) -> ShotPlan) =
+        edit { RecreatorEditing.update(it, shotId, transform) }
+
+    /** For edits that depend on the video the shot is taken from. */
+    private fun updateWithSource(shotId: Int, transform: (EditPlan, ShotPlan, SourceMeta) -> ShotPlan) = edit { plan ->
+        RecreatorEditing.update(plan, shotId) { shot ->
+            plan.sources.firstOrNull { it.id == shot.sourceId }?.let { transform(plan, shot, it) } ?: shot
+        }
+    }
+
+    fun setShotStart(shotId: Int, startSec: Double) =
+        updateWithSource(shotId) { _, shot, source -> RecreatorEditing.withStart(shot, startSec, source) }
+
+    fun nudgeShot(shotId: Int, dx: Double, dy: Double) =
+        updateWithSource(shotId) { plan, shot, source -> RecreatorEditing.nudged(shot, source, plan.render, dx, dy) }
+
+    fun setShotSource(shotId: Int, sourceId: String) = edit { plan ->
+        val source = plan.sources.firstOrNull { it.id == sourceId } ?: return@edit plan
+        RecreatorEditing.update(plan, shotId) { RecreatorEditing.withSource(it, source) }
+    }
+
+    fun splitShot(shotId: Int, atSec: Double) = edit { RecreatorEditing.split(it, shotId, atSec) }
+    fun mergeShot(shotId: Int) = edit { RecreatorEditing.mergeWithNext(it, shotId) }
+    fun deleteShot(shotId: Int) = edit { RecreatorEditing.delete(it, shotId) }
+
+    // ------------------------------------------------------------------
+    // Saved projects
+    // ------------------------------------------------------------------
+
+    private suspend fun refreshProjects() {
+        val projects = withContext(Dispatchers.IO) {
+            runCatching { RecreatorProjects.list(getApplication()) }.getOrDefault(emptyList())
+        }
+        _state.update { it.copy(projects = projects) }
+    }
+
+    fun openProject(id: String) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val project = withContext(Dispatchers.IO) { RecreatorProjects.load(app, id) }
+            if (project == null) {
+                _state.update { it.copy(message = "That project couldn't be opened. Its files are missing or damaged.") }
+                refreshProjects()
+                return@launch
+            }
+            val opened = RecreatorBus.open(
+                projectId = project.id,
+                name = project.name,
+                plan = project.plan,
+                outputPath = project.outputPath,
+                verifyGridPath = RecreatorProjects.verifyGrid(app, id).absolutePath.takeIf { File(it).isFile },
+                outputIsCurrent = project.outputIsCurrent,
+            )
+            if (opened) {
+                showSettingsOf(project.plan.render)
+                _state.update { it.copy(message = null) }
+            }
+        }
+    }
+
+    fun deleteProject(id: String) {
+        val job = RecreatorBus.state.value
+        if (job.status == RecreatorBus.Status.RUNNING && job.projectId == id) return
+        RecreatorBus.close(id)
+        viewModelScope.launch {
+            withContext(NonCancellable + Dispatchers.IO) { RecreatorProjects.delete(getApplication(), id) }
+            refreshProjects()
+        }
+    }
+
+    private companion object {
+        const val KEY_REVIEW = "recreate_review_first"
+        const val SAVE_DELAY_MS = 300L
+        const val MAX_UNDO = 50
     }
 }

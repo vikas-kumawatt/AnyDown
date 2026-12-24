@@ -1,6 +1,8 @@
 package com.anydown.downloader.ui
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.text.format.DateUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -11,37 +13,59 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.anydown.downloader.data.RecreatorProjects
+import com.anydown.downloader.data.ShotPreviews
+import com.anydown.downloader.domain.Filenames
+import com.anydown.downloader.domain.recreator.RecreatorEditing
 import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
+import com.anydown.downloader.domain.recreator.RecreatorModels.EditPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.OutputAspect
 import com.anydown.downloader.domain.recreator.RecreatorModels.QualityPreset
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
+import com.anydown.downloader.domain.recreator.Timecode
 import com.anydown.downloader.service.RecreatorBus
 import java.io.File
 
@@ -68,8 +92,12 @@ fun RecreatorScreen(
     onAutoTimingChange: (Boolean) -> Unit,
     onStart: () -> Unit,
     onCancel: () -> Unit,
-    onUpdateShot: (Int, (ShotPlan) -> ShotPlan) -> Unit,
+    onReviewFirstChange: (Boolean) -> Unit,
+    edit: ShotEdits,
+    onUndo: () -> Unit,
     onRerender: () -> Unit,
+    onOpenProject: (String) -> Unit,
+    onDeleteProject: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     onShareFile: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -86,13 +114,15 @@ fun RecreatorScreen(
     val (outW, outH) = state.aspect.dimensions(state.preset.size)
     val activeAspectLabel = job.plan?.render?.aspect?.label ?: state.aspect.label
 
-    Column(
+    // Lazy because each shot shows two frames that ffmpeg has to fetch, and a
+    // meme can have dozens. Only the ones on screen are worth the work.
+    LazyColumn(
         modifier
             .fillMaxSize()
-            .background(Palette.base)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = Gutter),
+            .background(Palette.base),
+        contentPadding = PaddingValues(horizontal = Gutter),
     ) {
+    item(key = "settings") { Column(Modifier.fillMaxWidth()) {
         Spacer(Modifier.height(18.dp))
         Text("Recreate", style = Type.display.copy(fontSize = 26.sp, lineHeight = 32.sp))
         Spacer(Modifier.height(4.dp))
@@ -162,6 +192,7 @@ fun RecreatorScreen(
         ChipRow(
             items = QualityPreset.entries,
             selected = state.preset,
+            enabled = !running,
             label = { it.label },
             onSelect = onPresetChange,
         )
@@ -175,6 +206,7 @@ fun RecreatorScreen(
         ChipRow(
             items = OutputAspect.entries,
             selected = state.aspect,
+            enabled = !running,
             label = { it.label },
             onSelect = onAspectChange,
         )
@@ -185,6 +217,7 @@ fun RecreatorScreen(
         ChipRow(
             items = CropMode.entries,
             selected = state.cropMode,
+            enabled = !running,
             label = { it.label },
             onSelect = onCropModeChange,
         )
@@ -195,6 +228,7 @@ fun RecreatorScreen(
         ChipRow(
             items = AudioMode.entries,
             selected = state.audioMode,
+            enabled = !running,
             label = { it.label },
             onSelect = onAudioModeChange,
         )
@@ -207,10 +241,17 @@ fun RecreatorScreen(
             enabled = !running,
             onCheckedChange = onAutoTimingChange,
         )
+        ToggleRow(
+            title = "Check shots before rendering",
+            subtitle = "Stops after matching, so you can fix shots first",
+            checked = state.reviewFirst,
+            enabled = !running,
+            onCheckedChange = onReviewFirstChange,
+        )
 
         Spacer(Modifier.height(16.dp))
         PrimaryButton(
-            label = "Recreate ${state.aspect.label} Video",
+            label = if (state.reviewFirst) "Match Shots" else "Recreate ${state.aspect.label} Video",
             onClick = onStart,
             enabled = canStart,
             loading = running,
@@ -255,9 +296,22 @@ fun RecreatorScreen(
             }
         }
 
+        state.message?.let { message ->
+            Spacer(Modifier.height(14.dp))
+            Notice(message, tone = NoticeTone.WARNING)
+        }
+
         job.error?.let { err ->
             Spacer(Modifier.height(14.dp))
             Notice(err, tone = NoticeTone.ERROR)
+        }
+
+        if (job.status == RecreatorBus.Status.REVIEW) {
+            Spacer(Modifier.height(14.dp))
+            Notice(
+                "Check each shot below. On the left is the meme, on the right what you'll get. " +
+                    "Fix any that don't match, then render.",
+            )
         }
 
         if (job.status == RecreatorBus.Status.DONE && job.outputPath != null) {
@@ -299,34 +353,139 @@ fun RecreatorScreen(
             )
         }
 
-        // Quick per-shot tweaks + Re-render
-        val plan = job.plan
-        if (plan != null && plan.shots.isNotEmpty()) {
-            val imageSourceIds = remember(plan.sources) {
-                plan.sources.filter { it.isImage }.map { it.id }.toSet()
-            }
+        if (state.projects.isNotEmpty()) {
+            Spacer(Modifier.height(24.dp))
+            SavedProjects(
+                projects = state.projects,
+                openId = job.projectId,
+                running = running,
+                onOpen = onOpenProject,
+                onDelete = onDeleteProject,
+            )
+        }
+
+        job.plan?.takeIf { it.shots.isNotEmpty() }?.let { plan ->
             Spacer(Modifier.height(24.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("SHOTS (${plan.shots.size})", style = Type.label, modifier = Modifier.weight(1f))
+                Column(Modifier.weight(1f)) {
+                    Text("SHOTS (${plan.shots.size})", style = Type.label)
+                    job.projectName?.let {
+                        Text(it, style = Type.small, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (state.canUndo && !running) GhostButton(label = "Undo", onClick = onUndo)
                 GhostButton(
-                    label = if (running) "Rendering…" else "Re-render",
+                    label = when {
+                        running -> "Working…"
+                        job.outputPath == null -> "Render"
+                        else -> "Re-render"
+                    },
                     onClick = { if (!running) onRerender() },
                     color = if (running) Palette.textTertiary else Palette.text,
                 )
             }
-            Spacer(Modifier.height(10.dp))
-            plan.shots.forEach { shot ->
-                ShotEditorCard(
-                    shot = shot,
-                    isImageSource = shot.sourceId in imageSourceIds,
-                    enabled = !running,
-                    onUpdate = { fn -> onUpdateShot(shot.id, fn) },
+            if (job.outputPath != null && job.hasUnrenderedChanges && !running) {
+                Text(
+                    "Edited since the last render. Only changed shots are rendered again.",
+                    style = Type.small.copy(color = Palette.warning),
                 )
-                Spacer(Modifier.height(10.dp))
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    } }
+
+    job.plan?.let { plan ->
+        itemsIndexed(plan.shots, key = { _, shot -> "${job.projectId}-${shot.id}" }) { index, shot ->
+            ShotEditorCard(
+                number = index + 1,
+                shot = shot,
+                plan = plan,
+                enabled = !running,
+                edit = edit,
+            )
+            Spacer(Modifier.height(10.dp))
+        }
+        if (plan.shots.size > 3) item(key = "render") {
+            PrimaryButton(
+                label = if (job.outputPath == null) "Render Video" else "Re-render",
+                onClick = onRerender,
+                enabled = !running,
+                loading = running,
+                loadingLabel = job.stage.ifBlank { "Processing…" },
+            )
+        }
+    }
+    item(key = "end") { Spacer(Modifier.height(36.dp)) }
+    }
+}
+
+/** What can be done to a shot. Every one of these can be undone. */
+class ShotEdits(
+    val update: (shotId: Int, (ShotPlan) -> ShotPlan) -> Unit,
+    val setStart: (shotId: Int, seconds: Double) -> Unit,
+    val setSource: (shotId: Int, sourceId: String) -> Unit,
+    val nudge: (shotId: Int, dx: Double, dy: Double) -> Unit,
+    val split: (shotId: Int, atSec: Double) -> Unit,
+    val merge: (shotId: Int) -> Unit,
+    val delete: (shotId: Int) -> Unit,
+)
+
+@Composable
+private fun SavedProjects(
+    projects: List<RecreatorProjects.Summary>,
+    openId: String?,
+    running: Boolean,
+    onOpen: (String) -> Unit,
+    onDelete: (String) -> Unit,
+) {
+    var showAll by rememberSaveable { mutableStateOf(false) }
+    // Deleting takes the copied videos with it, so it asks for a second tap.
+    var confirming by rememberSaveable { mutableStateOf<String?>(null) }
+
+    Text("SAVED PROJECTS", style = Type.label)
+    Spacer(Modifier.height(8.dp))
+    projects.take(if (showAll) projects.size else 3).forEach { project ->
+        val isOpen = project.id == openId
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(CardRadius))
+                .background(Palette.surface)
+                .border(1.dp, Palette.border, RoundedCornerShape(CardRadius))
+                .padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    project.name,
+                    style = Type.bodyBright.copy(fontSize = 14.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    listOfNotNull(
+                        "${project.shots} shots",
+                        Filenames.formatBytes(project.bytes),
+                        DateUtils.getRelativeTimeSpanString(project.updatedAt).toString(),
+                    ).joinToString(" · "),
+                    style = Type.small.copy(color = Palette.textTertiary),
+                )
+            }
+            if (confirming == project.id) {
+                TextAction("Keep", { confirming = null })
+                TextAction("Delete", { confirming = null; onDelete(project.id) }, color = Palette.danger)
+            } else if (isOpen) {
+                TextAction("Open now", {}, color = Palette.success)
+                if (!running) TextAction("Delete", { confirming = project.id })
+            } else if (!running) {
+                TextAction("Open", { onOpen(project.id) }, color = Palette.text)
+                TextAction("Delete", { confirming = project.id })
             }
         }
-
-        Spacer(Modifier.height(36.dp))
+        Spacer(Modifier.height(8.dp))
+    }
+    if (projects.size > 3) {
+        TextAction(if (showAll) "Show fewer" else "Show all ${projects.size}", { showAll = !showAll })
     }
 }
 
@@ -375,10 +534,11 @@ private fun FileRow(label: String, name: String, onRemove: (() -> Unit)?) {
 }
 
 @Composable
-private fun <T> ChipRow(
+internal fun <T> ChipRow(
     items: List<T>,
     selected: T,
     label: (T) -> String,
+    enabled: Boolean = true,
     onSelect: (T) -> Unit,
 ) {
     Row(
@@ -398,7 +558,7 @@ private fun <T> ChipRow(
                         if (active) Palette.accent else Palette.border,
                         RoundedCornerShape(10.dp),
                     )
-                    .clickable { onSelect(item) }
+                    .clickable(enabled = enabled) { onSelect(item) }
                     .padding(horizontal = 12.dp, vertical = 9.dp),
             ) {
                 Text(
@@ -413,14 +573,89 @@ private fun <T> ChipRow(
     }
 }
 
+/** The meme's frame beside ours, fetched as they come on screen. */
+@Composable
+private fun FramePair(plan: EditPlan, shot: ShotPlan, offsetSec: Double, modifier: Modifier, tile: Modifier) {
+    val context = LocalContext.current.applicationContext
+    val source = plan.sources.firstOrNull { it.id == shot.sourceId }
+    // The old frame stays up until the new one is ready, so edits don't flicker.
+    val reference by produceState<Result<Bitmap?>?>(null, plan.refPath, shot.refStartSec, offsetSec) {
+        value = Result.success(ShotPreviews.reference(context, plan, shot, offsetSec))
+    }
+    val result by produceState<Result<Bitmap?>?>(null, source, plan.render, shot, offsetSec) {
+        value = Result.success(ShotPreviews.result(context, plan, shot, offsetSec))
+    }
+    Row(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf("Meme" to reference, "Yours" to result).forEach { (name, frame) ->
+            Box(
+                tile
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Palette.base),
+                contentAlignment = Alignment.Center,
+            ) {
+                val bitmap = frame?.getOrNull()
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = "$name frame",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Text(if (frame == null) "…" else "No picture", style = Type.small.copy(color = Palette.textTertiary))
+                }
+            }
+        }
+    }
+}
+
+/** An exact start time, for when nudging by half a second would take all day. */
+@Composable
+private fun StartTimeField(startSec: Double, enabled: Boolean, onCommit: (Double) -> Unit) {
+    var text by remember(startSec) { mutableStateOf(Timecode.format(startSec)) }
+    val parsed = Timecode.parse(text)
+    val focus = LocalFocusManager.current
+    // Unchanged text is a rounded copy of the real value, so it isn't sent back.
+    fun commit() {
+        if (parsed != null && text != Timecode.format(startSec)) onCommit(parsed)
+    }
+    BasicTextField(
+        value = text,
+        onValueChange = { text = it },
+        enabled = enabled,
+        singleLine = true,
+        textStyle = Type.inputText.copy(
+            fontSize = 14.sp,
+            color = if (parsed == null) Palette.danger else Palette.text,
+        ),
+        cursorBrush = SolidColor(Palette.text),
+        // Not a number pad: those have no colon.
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, autoCorrectEnabled = false),
+        keyboardActions = KeyboardActions(onDone = { commit(); focus.clearFocus() }),
+        modifier = Modifier
+            .width(110.dp)
+            .onFocusChanged { if (!it.isFocused) commit() }
+            .clip(RoundedCornerShape(10.dp))
+            .background(Palette.base)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    )
+}
+
 @Composable
 private fun ShotEditorCard(
+    number: Int,
     shot: ShotPlan,
-    isImageSource: Boolean = false,
+    plan: EditPlan,
     enabled: Boolean,
-    onUpdate: ((ShotPlan) -> ShotPlan) -> Unit,
+    edit: ShotEdits,
 ) {
-    var expanded by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    val isImageSource = plan.sources.any { it.id == shot.sourceId && it.isImage }
+    val onUpdate = { fn: (ShotPlan) -> ShotPlan -> edit.update(shot.id, fn) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    /** How far into the shot the frames are from, 0 to 1. */
+    var dragged by rememberSaveable { mutableFloatStateOf(0.5f) }
+    var position by rememberSaveable { mutableFloatStateOf(0.5f) }
+    val offsetSec = position * shot.refDurationSec
     val detectedTags = buildList {
         if (isImageSource) add("IMAGE")
         if (!isImageSource && kotlin.math.abs(shot.speed - 1.0) > 0.04) add("${shot.speed}x")
@@ -447,12 +682,16 @@ private fun ShotEditorCard(
                 .clickable { expanded = !expanded },
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (!expanded) {
+                FramePair(plan, shot, offsetSec, Modifier, Modifier.size(52.dp))
+                Spacer(Modifier.width(12.dp))
+            }
             Column(Modifier.weight(1f)) {
                 Text(
                     if (isImageSource) {
-                        "Shot ${shot.id} · Image (${"%.1f".format(shot.refDurationSec)}s)"
+                        "Shot $number · Image (${"%.1f".format(shot.refDurationSec)}s)"
                     } else {
-                        "Shot ${shot.id} · ${"%.1f".format(shot.ogStartSec)}–${"%.1f".format(shot.ogEndSec)}s"
+                        "Shot $number · ${Timecode.format(shot.ogStartSec)}"
                     },
                     style = Type.bodyBright.copy(fontSize = 14.sp),
                 )
@@ -465,8 +704,16 @@ private fun ShotEditorCard(
                 }
             }
             StatusChip(
-                label = "conf ${"%.2f".format(shot.confidence)}",
-                tone = if (shot.confidence >= 0.6) NoticeTone.SUCCESS else NoticeTone.WARNING,
+                label = when {
+                    shot.matchMethod == "manual" -> "Manual"
+                    shot.confidence >= 0.6 -> "Match"
+                    else -> "Check"
+                },
+                tone = when {
+                    shot.matchMethod == "manual" -> NoticeTone.NEUTRAL
+                    shot.confidence >= 0.6 -> NoticeTone.SUCCESS
+                    else -> NoticeTone.WARNING
+                },
             )
             Spacer(Modifier.width(8.dp))
             Text(
@@ -476,23 +723,66 @@ private fun ShotEditorCard(
         }
 
         if (expanded) {
+            Spacer(Modifier.height(10.dp))
+            FramePair(
+                plan, shot, offsetSec,
+                Modifier.fillMaxWidth(),
+                Modifier.weight(1f).aspectRatio(1f),
+            )
+            Slider(
+                value = dragged,
+                onValueChange = { dragged = it },
+                // Only on release: every stop along the way would cost a decode.
+                onValueChangeFinished = { position = dragged },
+                colors = SliderDefaults.colors(
+                    thumbColor = Palette.text,
+                    activeTrackColor = Palette.textSecondary,
+                    inactiveTrackColor = Palette.surfaceRaised,
+                ),
+            )
+            Text(
+                "${"%.1f".format(dragged * shot.refDurationSec)}s into a ${"%.1f".format(shot.refDurationSec)}s shot",
+                style = Type.small.copy(color = Palette.textTertiary),
+            )
+
+            if (plan.sources.size > 1) {
+                Spacer(Modifier.height(12.dp))
+                Text("TAKEN FROM", style = Type.label)
+                Spacer(Modifier.height(6.dp))
+                ChipRow(
+                    items = plan.sources,
+                    selected = plan.sources.firstOrNull { it.id == shot.sourceId },
+                    label = { it?.displayName?.let { n -> if (n.length > 24) n.take(23) + "…" else n }.orEmpty() },
+                    enabled = enabled,
+                    onSelect = { source -> source?.let { edit.setSource(shot.id, it.id) } },
+                )
+            }
+
             if (!isImageSource) {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(12.dp))
+                Text("STARTS AT (IN THE ORIGINAL)", style = Type.label)
+                Spacer(Modifier.height(6.dp))
+                StartTimeField(shot.ogStartSec, enabled) { edit.setStart(shot.id, it) }
+                Spacer(Modifier.height(8.dp))
                 Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     GhostButton(
-                        label = "OG −0.5s",
-                        onClick = {
-                            if (enabled) onUpdate { it.retimed(startSec = it.ogStartSec - 0.5) }
-                        },
+                        label = "−0.5s",
+                        onClick = { if (enabled) edit.setStart(shot.id, shot.ogStartSec - 0.5) },
                     )
                     GhostButton(
-                        label = "OG +0.5s",
-                        onClick = {
-                            if (enabled) onUpdate { it.retimed(startSec = it.ogStartSec + 0.5) }
-                        },
+                        label = "+0.5s",
+                        onClick = { if (enabled) edit.setStart(shot.id, shot.ogStartSec + 0.5) },
+                    )
+                    GhostButton(
+                        label = "−0.1s",
+                        onClick = { if (enabled) edit.setStart(shot.id, shot.ogStartSec - 0.1) },
+                    )
+                    GhostButton(
+                        label = "+0.1s",
+                        onClick = { if (enabled) edit.setStart(shot.id, shot.ogStartSec + 0.1) },
                     )
                     if (shot.freezeSegments.isNotEmpty()) {
                         GhostButton(
@@ -525,6 +815,26 @@ private fun ShotEditorCard(
                 label = { "${it}x" },
                 onSelect = { z -> if (enabled) onUpdate { it.copy(crop = it.crop.copy(zoom = z)) } },
             )
+            // Other framings always show the middle or the whole picture.
+            if (plan.render.cropMode == CropMode.AUTO) {
+                Spacer(Modifier.height(10.dp))
+                Text("MOVE THE FRAME", style = Type.label)
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf(
+                        Triple("←", -NUDGE, 0.0), Triple("→", NUDGE, 0.0),
+                        Triple("↑", 0.0, -NUDGE), Triple("↓", 0.0, NUDGE),
+                    ).forEach { (arrow, dx, dy) ->
+                        GhostButton(arrow, { if (enabled) edit.nudge(shot.id, dx, dy) }, color = Palette.text)
+                    }
+                    GhostButton(
+                        "Centre",
+                        { if (enabled) onUpdate { it.copy(crop = it.crop.copy(centerXNorm = 0.5, centerYNorm = 0.5)) } },
+                    )
+                }
+            } else if (shot.crop.zoom > 1.0) {
+                Text("Zoom only applies to ${CropMode.AUTO.label} framing.", style = Type.small)
+            }
 
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -596,6 +906,25 @@ private fun ShotEditorCard(
                 enabled = enabled,
                 onCheckedChange = { v -> onUpdate { it.copy(effects = it.effects.copy(sepia = v)) } },
             )
+
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (shot.refDurationSec >= RecreatorEditing.MIN_SPLIT_SEC) {
+                    GhostButton("Split here", { if (enabled) edit.split(shot.id, offsetSec) })
+                }
+                if (RecreatorEditing.canMergeWithNext(plan, shot.id)) {
+                    GhostButton("Join with next", { if (enabled) edit.merge(shot.id) })
+                }
+                if (plan.shots.size > 1) {
+                    GhostButton("Remove", { if (enabled) edit.delete(shot.id) }, color = Palette.danger)
+                }
+            }
         }
     }
 }
+
+/** One tap moves the frame by this much of the source. */
+private const val NUDGE = 0.04

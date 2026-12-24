@@ -182,4 +182,7 @@ dependencies {
     compileOnly(libs.jackson.databind)
 
     testImplementation(libs.junit)
+    // Android's own org.json is an empty stub in JVM tests, so nothing saved as
+    // JSON could be tested without the real one.
+    testImplementation(libs.org.json)
 }
