@@ -252,7 +252,8 @@ class DownloadService : Service() {
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "foreground time limit reached")
-        DownloadBus.jobs.value.filter { it.isActive }.forEach { job ->
+        // Last first, so ending the running one doesn't start the next.
+        DownloadBus.jobs.value.filter { it.isActive }.asReversed().forEach { job ->
             endJob(
                 job.id,
                 DownloadBus.Status.FAILED,

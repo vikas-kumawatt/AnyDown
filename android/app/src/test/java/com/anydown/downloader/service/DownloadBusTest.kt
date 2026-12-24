@@ -68,4 +68,27 @@ class DownloadBusTest {
         put(Status.FAILED, request = null)
         assertEquals(false, DownloadBus.get("j")?.canRetry)
     }
+
+    @Test
+    fun `restored jobs go first and never replace one already queued`() {
+        put(Status.QUEUED)
+        val old = DownloadBus.Job("old", "t", "l", Status.DONE)
+        DownloadBus.restore(listOf(old, old.copy(id = "j")))
+        assertEquals(listOf("old", "j"), DownloadBus.jobs.value.map { it.id })
+        assertEquals(Status.QUEUED, DownloadBus.get("j")?.status)
+        DownloadBus.remove("old")
+    }
+
+    @Test
+    fun `saved pieces are needed only while something could use them`() {
+        val request = DownloadBus.Request("https://example.com/v", "t", option)
+        for (status in Status.entries) {
+            put(status, request)
+            assertEquals(status.name, status != Status.DONE, DownloadBus.canResume(request.resumeKey))
+        }
+        put(Status.FAILED, request)
+        assertFalse(DownloadBus.canResume(request.copy(item = 2).resumeKey))
+        DownloadBus.clearFinished()
+        assertFalse(DownloadBus.canResume(request.resumeKey))
+    }
 }
