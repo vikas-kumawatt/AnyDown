@@ -147,6 +147,21 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         _state.update { it.copy(notice = "${option.label} $destination") }
     }
 
+    fun retryJob(jobId: String) = DownloadService.retry(getApplication(), jobId)
+
+    /** Android 10 and older only; see [com.anydown.downloader.MainActivity]. */
+    fun onStorageDenied() {
+        _state.update {
+            it.copy(
+                error = Errors.Classified(
+                    Errors.Code.FAILED,
+                    "AnyDown needs storage permission to save files on this version of " +
+                        "Android. Allow it in Settings → Apps → AnyDown → Permissions.",
+                )
+            )
+        }
+    }
+
     fun uploadJobToDrive(job: DownloadBus.Job) {
         val filePath = job.filePath ?: return
         if (!_state.value.driveConnected) {

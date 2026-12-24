@@ -25,6 +25,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -72,6 +73,7 @@ class DownloadService : Service() {
                     title = title,
                     label = option.label,
                     status = DownloadBus.Status.QUEUED,
+                    request = DownloadBus.Request(url, title, option),
                 )
             )
             val intent = Intent(context, DownloadService::class.java).apply {
@@ -88,6 +90,18 @@ class DownloadService : Service() {
             }
             startForegroundCompat(context, intent)
             return jobId
+        }
+
+        /**
+         * Runs a failed or stopped download again, as a new job in place of the
+         * old one. A fresh id matters: the stopped attempt may still be winding
+         * down, and mustn't be able to write its outcome onto the new one.
+         */
+        fun retry(context: Context, jobId: String) {
+            val job = DownloadBus.get(jobId)?.takeIf { it.canRetry } ?: return
+            val request = job.request ?: return
+            DownloadBus.remove(jobId)
+            enqueue(context, request.url, request.title, request.option)
         }
 
         /** Queues a manual or retry upload of an already-downloaded local file. */
@@ -158,7 +172,15 @@ class DownloadService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val queue = Channel<Task>(Channel.UNLIMITED)
-    private var activeJobs = 0
+
+    /** Tasks accepted but not finished. Main thread only, like [lastStartId]. */
+    private var pendingTasks = 0
+
+    /**
+     * Passed to stopSelf so Android ignores the stop if another download was
+     * requested in the meantime. A bare stopSelf() would drop that download.
+     */
+    private var lastStartId = 0
 
     private val notifications: NotificationManager
         get() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -172,14 +194,11 @@ class DownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_CANCEL -> {
                 intent.getStringExtra(EXTRA_JOB_ID)?.let { jobId ->
-                    YtDlpSource.cancel(jobId)
-                    GoogleDriveClient.cancel(jobId)
-                    DownloadBus.update(jobId) {
-                        it.copy(status = DownloadBus.Status.CANCELLED, message = "Cancelled")
-                    }
+                    endJob(jobId, DownloadBus.Status.CANCELLED, "Cancelled", "Drive upload cancelled")
                 }
             }
 
@@ -191,7 +210,7 @@ class DownloadService : Service() {
                     Log.w(TAG, "malformed enqueue intent")
                 } else {
                     val title = intent.getStringExtra(EXTRA_TITLE) ?: "download"
-                    activeJobs++
+                    pendingTasks++
                     startForeground(
                         FOREGROUND_ID,
                         buildProgressNotification(
@@ -223,7 +242,7 @@ class DownloadService : Service() {
                     Log.w(TAG, "malformed upload intent")
                 } else {
                     val title = intent.getStringExtra(EXTRA_TITLE) ?: "upload"
-                    activeJobs++
+                    pendingTasks++
                     startForeground(
                         FOREGROUND_ID,
                         buildProgressNotification(
@@ -243,7 +262,57 @@ class DownloadService : Service() {
                 }
             }
         }
+        // A Stop, or a malformed intent, can be what started the service. With
+        // nothing to run it would otherwise sit in the background forever.
+        if (pendingTasks == 0) stopSelf(startId)
         return START_NOT_STICKY
+    }
+
+    /**
+     * Android 15+ allows this kind of service six hours a day, then calls this
+     * and crashes the app unless the service stops within a few seconds.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "foreground time limit reached")
+        DownloadBus.jobs.value.filter { it.isActive }.forEach { job ->
+            endJob(
+                job.id,
+                DownloadBus.Status.FAILED,
+                "Android's daily limit for background downloads was reached. Tap Retry.",
+                "Android's daily background limit was reached",
+            )
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /**
+     * Ends a queued or running job from outside. The state goes first, so work in
+     * flight sees the job is over before its process is killed.
+     *
+     * A job that already has its file is only uploading: the download succeeded
+     * and stays that way.
+     */
+    private fun endJob(
+        jobId: String,
+        status: DownloadBus.Status,
+        message: String,
+        uploadMessage: String,
+    ) {
+        DownloadBus.updateIfActive(jobId) {
+            if (it.filePath != null) {
+                it.copy(
+                    status = DownloadBus.Status.DONE,
+                    percent = 100f,
+                    message = "Saved locally · $uploadMessage",
+                    driveState = DownloadBus.DriveState.FAILED,
+                )
+            } else {
+                it.copy(status = status, message = message)
+            }
+        }
+        YtDlpSource.cancel(jobId)
+        GoogleDriveClient.cancel(jobId)
     }
 
     private suspend fun consume() {
@@ -255,22 +324,28 @@ class DownloadService : Service() {
                     runDriveUpload(task.jobId, task.title, file)
                 }
             }
-            activeJobs--
-            if (activeJobs <= 0) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+            withContext(Dispatchers.Main) {
+                pendingTasks--
+                if (pendingTasks == 0) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf(lastStartId)
+                }
             }
         }
     }
 
     private suspend fun runDownload(task: Task.Download) {
-        DownloadBus.update(task.jobId) {
+        val started = DownloadBus.updateIfActive(task.jobId) {
             it.copy(
                 status = DownloadBus.Status.RUNNING,
                 percent = 0f,
                 message = "Downloading…",
                 driveState = DownloadBus.DriveState.NONE,
             )
+        }
+        if (!started) {
+            Log.i(TAG, "job ${task.jobId} was stopped while queued")
+            return
         }
 
         val file = try {
@@ -293,8 +368,9 @@ class DownloadService : Service() {
                 title = task.title,
                 option = option,
                 processId = task.jobId,
+                isCancelled = { !DownloadBus.isActive(task.jobId) },
             ) { progress ->
-                DownloadBus.update(task.jobId) {
+                DownloadBus.updateIfActive(task.jobId) {
                     it.copy(
                         percent = progress.percent,
                         etaSeconds = progress.etaSeconds,
@@ -314,9 +390,7 @@ class DownloadService : Service() {
         } catch (e: Exception) {
             // A cancel arrives as a process kill, which surfaces here as a
             // failure. Don't overwrite the cancelled state with an error.
-            val wasCancelled =
-                DownloadBus.get(task.jobId)?.status == DownloadBus.Status.CANCELLED
-            if (wasCancelled) {
+            if (!DownloadBus.isActive(task.jobId)) {
                 Log.i(TAG, "job ${task.jobId} cancelled")
                 notifications.cancel(task.jobId.hashCode())
                 return
@@ -325,22 +399,28 @@ class DownloadService : Service() {
             val message = (e as? YtDlpSource.SourceException)?.classified?.message
                 ?: e.message ?: "Download failed."
             Log.w(TAG, "job ${task.jobId} failed", e)
-            DownloadBus.update(task.jobId) {
+            DownloadBus.updateIfActive(task.jobId) {
                 it.copy(status = DownloadBus.Status.FAILED, message = message)
             }
             notifyFinished(task.jobId, task.title, message)
             return
         }
 
+        // Recorded before anything else, so a Stop from here on only affects the
+        // upload and never reports a finished download as cancelled.
+        val stillWanted = DownloadBus.updateIfActive(task.jobId) {
+            it.copy(filePath = file.absolutePath)
+        }
+        if (!stillWanted) return
+
         if (DrivePrefs.isEnabled(applicationContext)) {
             runDriveUpload(task.jobId, task.title, file)
         } else {
-            DownloadBus.update(task.jobId) {
+            DownloadBus.updateIfActive(task.jobId) {
                 it.copy(
                     status = DownloadBus.Status.DONE,
                     percent = 100f,
                     message = "Saved to Downloads/AnyDown",
-                    filePath = file.absolutePath,
                     driveState = DownloadBus.DriveState.NONE,
                 )
             }
@@ -350,7 +430,7 @@ class DownloadService : Service() {
 
     private suspend fun runDriveUpload(jobId: String, title: String, file: File) {
         val settings = DrivePrefs.load(applicationContext)
-        DownloadBus.update(jobId) {
+        val started = DownloadBus.updateIfActive(jobId) {
             it.copy(
                 status = DownloadBus.Status.RUNNING,
                 percent = 0f,
@@ -360,6 +440,7 @@ class DownloadService : Service() {
                 driveState = DownloadBus.DriveState.UPLOADING,
             )
         }
+        if (!started) return
         notifications.notify(
             FOREGROUND_ID,
             buildProgressNotification(
@@ -377,12 +458,14 @@ class DownloadService : Service() {
                 file = file,
                 folderName = settings.folderName,
             ) { percent ->
-                DownloadBus.update(jobId) {
+                val wanted = DownloadBus.updateIfActive(jobId) {
                     it.copy(
                         percent = percent,
                         message = "Uploading to Drive/${settings.folderName}…",
                     )
                 }
+                // Stop can land before the upload has registered for cancelling.
+                if (!wanted) GoogleDriveClient.cancel(jobId)
                 notifications.notify(
                     FOREGROUND_ID,
                     buildProgressNotification(
@@ -394,6 +477,10 @@ class DownloadService : Service() {
                 )
             }
 
+            // Stopped as it finished: the job already says the file was kept, so
+            // it must not be deleted now.
+            if (!DownloadBus.isActive(jobId)) return
+
             // Re-read preferences in case the user toggled deletion mid-upload.
             val deleteLocal = DrivePrefs.load(applicationContext).deleteLocalAfterUpload
             val deleted = deleteLocal && removeLocalFile(file)
@@ -403,7 +490,7 @@ class DownloadService : Service() {
                 "Uploaded to Drive/${result.folderName} · kept locally"
             }
 
-            DownloadBus.update(jobId) {
+            DownloadBus.updateIfActive(jobId) {
                 it.copy(
                     status = DownloadBus.Status.DONE,
                     percent = 100f,
@@ -415,27 +502,16 @@ class DownloadService : Service() {
             }
             notifyFinished(jobId, title, message)
         } catch (e: GoogleDriveClient.DriveException) {
-            val wasCancelled =
-                e.error.kind == GoogleDrive.ErrorKind.CANCELLED ||
-                    DownloadBus.get(jobId)?.status == DownloadBus.Status.CANCELLED
-            if (wasCancelled) {
-                val message = "Saved locally · Drive upload cancelled"
-                DownloadBus.update(jobId) {
-                    it.copy(
-                        status = DownloadBus.Status.DONE,
-                        percent = 100f,
-                        message = message,
-                        filePath = file.absolutePath,
-                        driveState = DownloadBus.DriveState.FAILED,
-                    )
-                }
+            // endJob already wrote the outcome, and the job may since have been
+            // queued for another upload.
+            if (e.error.kind == GoogleDrive.ErrorKind.CANCELLED || !DownloadBus.isActive(jobId)) {
                 notifications.cancel(jobId.hashCode())
                 return
             }
 
             Log.w(TAG, "drive upload failed for $jobId: ${e.error.detail ?: e.message}", e)
             val message = "Saved locally · ${e.error.message}"
-            DownloadBus.update(jobId) {
+            DownloadBus.updateIfActive(jobId) {
                 it.copy(
                     status = DownloadBus.Status.DONE,
                     percent = 100f,
@@ -448,7 +524,7 @@ class DownloadService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "unexpected drive upload failure for $jobId", e)
             val message = "Saved locally · Drive upload failed."
-            DownloadBus.update(jobId) {
+            DownloadBus.updateIfActive(jobId) {
                 it.copy(
                     status = DownloadBus.Status.DONE,
                     percent = 100f,

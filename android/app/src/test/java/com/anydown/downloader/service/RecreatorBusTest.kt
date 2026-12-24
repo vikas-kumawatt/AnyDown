@@ -46,4 +46,23 @@ class RecreatorBusTest {
         assertEquals("/tmp/grid.png", snap.verifyGridPath)
         assertEquals("/tmp/out.mp4", snap.outputPath)
     }
+
+    @Test
+    fun `a replaced job cannot report onto the one that replaced it`() {
+        RecreatorBus.reset("old")
+        RecreatorBus.cancelled()
+        RecreatorBus.reset("new")
+
+        RecreatorBus.progress(90f, "late", "late", jobId = "old")
+        RecreatorBus.fail("ffmpeg exited with code 137", jobId = "old")
+
+        val snap = RecreatorBus.state.value
+        assertEquals(RecreatorBus.Status.RUNNING, snap.status)
+        assertEquals("new", snap.activeJobId)
+        assertEquals(1f, snap.percent)
+        assertNull(snap.error)
+
+        RecreatorBus.fail("real failure", jobId = "new")
+        assertEquals(RecreatorBus.Status.FAILED, RecreatorBus.state.value.status)
+    }
 }

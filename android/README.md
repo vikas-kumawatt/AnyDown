@@ -84,6 +84,10 @@ gradle wrapper --gradle-version 8.9   # once
   the shared text and starts resolving immediately.
 - Files go to `Downloads/AnyDown/`, and are handed to the media scanner so they
   show up in your gallery and the Files app.
+- Finished downloads and recreated videos have **Open** and **Share**. Failed or
+  stopped downloads have **Retry**.
+- On Android 10 and older the app asks for storage permission the first time it
+  saves something. Newer versions don't need it.
 - **Update** in the top right updates the bundled yt-dlp in place. This is how
   you fix a platform that stopped working — no new APK needed. It's the one real
   advantage this build has over the hosted version, where fixing extractor rot

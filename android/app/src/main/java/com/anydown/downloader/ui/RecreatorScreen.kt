@@ -70,6 +70,8 @@ fun RecreatorScreen(
     onCancel: () -> Unit,
     onUpdateShot: (Int, (ShotPlan) -> ShotPlan) -> Unit,
     onRerender: () -> Unit,
+    onOpenFile: (String) -> Unit,
+    onShareFile: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val refPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -269,6 +271,11 @@ fun RecreatorScreen(
                     "Duration ${"%.2f".format(job.outputDurationSec)}s (ref ${"%.2f".format(job.refDurationSec)}s)$dim"
                 } else null,
             )
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GhostButton("Open", { onOpenFile(job.outputPath) }, color = Palette.text)
+                GhostButton("Share", { onShareFile(job.outputPath) }, color = Palette.text)
+            }
         }
 
         // Verify grid preview
@@ -478,19 +485,13 @@ private fun ShotEditorCard(
                     GhostButton(
                         label = "OG −0.5s",
                         onClick = {
-                            if (enabled) onUpdate { s ->
-                                val ns = (s.ogStartSec - 0.5).coerceAtLeast(0.0)
-                                s.copy(ogStartSec = ns, ogEndSec = (ns + s.refDurationSec * s.speed).coerceAtLeast(ns + 0.1))
-                            }
+                            if (enabled) onUpdate { it.retimed(startSec = it.ogStartSec - 0.5) }
                         },
                     )
                     GhostButton(
                         label = "OG +0.5s",
                         onClick = {
-                            if (enabled) onUpdate { s ->
-                                val ns = s.ogStartSec + 0.5
-                                s.copy(ogStartSec = ns, ogEndSec = ns + s.refDurationSec * s.speed)
-                            }
+                            if (enabled) onUpdate { it.retimed(startSec = it.ogStartSec + 0.5) }
                         },
                     )
                     if (shot.freezeSegments.isNotEmpty()) {
@@ -498,7 +499,7 @@ private fun ShotEditorCard(
                             label = "Clear freeze",
                             color = Palette.warning,
                             onClick = {
-                                if (enabled) onUpdate { it.copy(freezeSegments = emptyList()) }
+                                if (enabled) onUpdate { it.retimed().copy(freezeSegments = emptyList()) }
                             },
                         )
                     }
@@ -511,7 +512,7 @@ private fun ShotEditorCard(
                     items = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0),
                     selected = listOf(0.5, 0.75, 1.0, 1.25, 1.5, 2.0).minByOrNull { kotlin.math.abs(it - shot.speed) } ?: 1.0,
                     label = { "${it}x" },
-                    onSelect = { spd -> if (enabled) onUpdate { it.copy(speed = spd) } },
+                    onSelect = { spd -> if (enabled) onUpdate { it.retimed(speed = spd) } },
                 )
             }
 

@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -132,6 +133,9 @@ fun HomeScreen(
     onUpdateEngine: () -> Unit,
     onDismissMessages: () -> Unit,
     onCancelJob: (String) -> Unit,
+    onRetryJob: (String) -> Unit,
+    onOpenFile: (String) -> Unit,
+    onShareFile: (String) -> Unit,
     onUploadJobToDrive: (DownloadBus.Job) -> Unit,
     onClearFinished: () -> Unit,
     onToggleAdvanced: () -> Unit,
@@ -245,18 +249,15 @@ fun HomeScreen(
                     jobs = jobs,
                     driveConnected = state.driveConnected,
                     onCancelJob = onCancelJob,
+                    onRetryJob = onRetryJob,
+                    onOpenFile = onOpenFile,
+                    onShareFile = onShareFile,
                     onUploadJobToDrive = onUploadJobToDrive,
                     onClearFinished = onClearFinished,
                 )
             }
 
             Spacer(Modifier.height(40.dp))
-            Text(
-                "Public content only  ·  Personal use",
-                style = Type.label,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(32.dp))
         }
     }
 }
@@ -380,7 +381,8 @@ private fun UrlField(
             Text(
                 when {
                     platform != null -> platform.label
-                    url.isBlank() -> "Any site yt-dlp supports"
+                    // Empty, not absent, so the button below doesn't jump on typing.
+                    url.isBlank() -> ""
                     else -> "Unrecognised site — will still try"
                 },
                 style = Type.label.copy(
@@ -784,12 +786,13 @@ private fun ActivityBlock(
     jobs: List<DownloadBus.Job>,
     driveConnected: Boolean,
     onCancelJob: (String) -> Unit,
+    onRetryJob: (String) -> Unit,
+    onOpenFile: (String) -> Unit,
+    onShareFile: (String) -> Unit,
     onUploadJobToDrive: (DownloadBus.Job) -> Unit,
     onClearFinished: () -> Unit,
 ) {
-    val hasFinished = jobs.any {
-        it.status != DownloadBus.Status.RUNNING && it.status != DownloadBus.Status.QUEUED
-    }
+    val hasFinished = jobs.any { !it.isActive }
 
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -835,9 +838,7 @@ private fun ActivityBlock(
                         )
                     }
 
-                    if (job.status == DownloadBus.Status.RUNNING ||
-                        job.status == DownloadBus.Status.QUEUED
-                    ) {
+                    if (job.isActive) {
                         Text(
                             if (job.percent > 0f) "${job.percent.toInt()}%" else "···",
                             style = Type.figureSmall.copy(color = Palette.text),
@@ -853,11 +854,23 @@ private fun ActivityBlock(
                     }
                 }
 
-                if (job.status == DownloadBus.Status.RUNNING ||
-                    job.status == DownloadBus.Status.QUEUED
-                ) {
+                if (job.isActive) {
                     Spacer(Modifier.height(14.dp))
                     ProgressBar(job.percent.takeIf { it > 0f }?.div(100f))
+                }
+
+                val finishedFile = job.filePath?.takeIf { job.status == DownloadBus.Status.DONE }
+                if (finishedFile != null || job.canRetry) {
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (finishedFile != null) {
+                            GhostButton("Open", { onOpenFile(finishedFile) }, color = Palette.text)
+                            GhostButton("Share", { onShareFile(finishedFile) }, color = Palette.text)
+                        }
+                        if (job.canRetry) {
+                            GhostButton("Retry", { onRetryJob(job.id) }, color = Palette.text)
+                        }
+                    }
                 }
             }
             Spacer(Modifier.height(10.dp))

@@ -3,6 +3,7 @@ package com.anydown.downloader
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -41,6 +42,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.anydown.downloader.data.GoogleDriveClient
 import com.anydown.downloader.domain.GoogleDrive
@@ -50,6 +52,7 @@ import com.anydown.downloader.service.RecreatorBus
 import com.anydown.downloader.ui.AcknowledgementScreen
 import com.anydown.downloader.ui.AnyDownTheme
 import com.anydown.downloader.ui.DownloaderViewModel
+import com.anydown.downloader.ui.FileActions
 import com.anydown.downloader.ui.HomeScreen
 import com.anydown.downloader.ui.Palette
 import com.anydown.downloader.ui.RecreatorScreen
@@ -66,6 +69,16 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
             // Declined just means no progress notification. Downloads still run,
             // so there's nothing to recover from here.
+        }
+
+    /** What to do once storage access is granted. */
+    private var afterStorageGranted: (() -> Unit)? = null
+
+    private val requestStorage =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val action = afterStorageGranted
+            afterStorageGranted = null
+            if (granted) action?.invoke() else viewModel.onStorageDenied()
         }
 
     private val driveConsentLauncher =
@@ -132,12 +145,19 @@ class MainActivity : ComponentActivity() {
                                         jobs = jobs,
                                         onUrlChange = viewModel::onUrlChange,
                                         onFetch = viewModel::resolve,
-                                        onDownload = viewModel::download,
+                                        onDownload = { option ->
+                                            withStorageAccess { viewModel.download(option) }
+                                        },
                                         onUpdateEngine = viewModel::updateEngine,
                                         onDismissMessages = viewModel::dismissMessages,
                                         onCancelJob = { jobId ->
                                             DownloadService.cancel(this@MainActivity, jobId)
                                         },
+                                        onRetryJob = { jobId ->
+                                            withStorageAccess { viewModel.retryJob(jobId) }
+                                        },
+                                        onOpenFile = { FileActions.open(this@MainActivity, it) },
+                                        onShareFile = { FileActions.share(this@MainActivity, it) },
                                         onUploadJobToDrive = viewModel::uploadJobToDrive,
                                         onClearFinished = viewModel::clearFinishedJobs,
                                         onToggleAdvanced = viewModel::toggleAdvanced,
@@ -165,10 +185,16 @@ class MainActivity : ComponentActivity() {
                                         onCropModeChange = recreatorViewModel::setCropMode,
                                         onAudioModeChange = recreatorViewModel::setAudioMode,
                                         onAutoTimingChange = recreatorViewModel::setAutoTiming,
-                                        onStart = recreatorViewModel::startRecreate,
+                                        onStart = {
+                                            withStorageAccess { recreatorViewModel.startRecreate() }
+                                        },
                                         onCancel = recreatorViewModel::cancelRecreate,
                                         onUpdateShot = recreatorViewModel::updateShot,
-                                        onRerender = recreatorViewModel::rerenderEditedPlan,
+                                        onRerender = {
+                                            withStorageAccess { recreatorViewModel.rerenderEditedPlan() }
+                                        },
+                                        onOpenFile = { FileActions.open(this@MainActivity, it) },
+                                        onShareFile = { FileActions.share(this@MainActivity, it) },
                                     )
                                 }
                             }
@@ -214,6 +240,23 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleShareIntent(intent)
+    }
+
+    /**
+     * Android 10 and older only let an app write to Download/ once the user has
+     * agreed. From 11 on no permission is involved. Asked for when a file is
+     * about to be saved, so the reason for the prompt is obvious.
+     */
+    private fun withStorageAccess(action: () -> Unit) {
+        val permission = Manifest.permission.WRITE_EXTERNAL_STORAGE
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+        ) {
+            action()
+            return
+        }
+        afterStorageGranted = action
+        requestStorage.launch(permission)
     }
 
     private fun startDriveConnect() {

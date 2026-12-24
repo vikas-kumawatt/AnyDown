@@ -53,8 +53,16 @@ object RecreatorBus {
         }
     }
 
-    fun progress(percent: Float, stage: String, log: String) {
+    /**
+     * True when [jobId] names a job that is no longer the current one. Stopping
+     * and restarting leaves the old job briefly winding down, and what it reports
+     * then must not land on the new one.
+     */
+    private fun Snapshot.isStale(jobId: String?): Boolean = jobId != null && jobId != activeJobId
+
+    fun progress(percent: Float, stage: String, log: String, jobId: String? = null) {
         _state.update { cur ->
+            if (cur.isStale(jobId)) return@update cur
             val nextLogs = (cur.logs + log).takeLast(120)
             cur.copy(
                 percent = percent.coerceIn(0f, 100f),
@@ -70,8 +78,10 @@ object RecreatorBus {
         verifyGridPath: String,
         durationSec: Double,
         refDurationSec: Double,
+        jobId: String? = null,
     ) {
         _state.update { cur ->
+            if (cur.isStale(jobId)) return@update cur
             cur.copy(
                 status = Status.DONE,
                 activeJobId = null,
@@ -87,8 +97,9 @@ object RecreatorBus {
         }
     }
 
-    fun fail(message: String) {
+    fun fail(message: String, jobId: String? = null) {
         _state.update { cur ->
+            if (cur.isStale(jobId)) return@update cur
             cur.copy(
                 status = Status.FAILED,
                 activeJobId = null,

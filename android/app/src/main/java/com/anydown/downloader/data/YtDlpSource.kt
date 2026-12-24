@@ -15,6 +15,7 @@ import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.youtubedl_android.mapper.VideoFormat
 import com.yausername.youtubedl_android.mapper.VideoInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -406,6 +407,7 @@ object YtDlpSource {
         title: String?,
         option: FormatPlanner.Option,
         processId: String,
+        isCancelled: () -> Boolean = { false },
         onProgress: (Progress) -> Unit,
     ): File = withContext(Dispatchers.IO) {
         ensureInitialised(context)
@@ -450,11 +452,17 @@ object YtDlpSource {
         }
 
         try {
+            // Stop pressed while the link was still being prepared: there was no
+            // process to kill then, so it has to be honoured here and below.
+            if (isCancelled()) throw CancellationException("stopped before starting")
             YoutubeDL.getInstance().execute(request, processId) { progress, etaSeconds, line ->
+                if (isCancelled()) cancel(processId)
                 onProgress(Progress(progress, etaSeconds, line))
             }
+            if (isCancelled()) throw CancellationException("stopped while finishing")
         } catch (e: Exception) {
             cleanUpPartials(dir, base)
+            if (e is CancellationException) throw e
             throw SourceException(Errors.classify(e.message), e)
         }
 

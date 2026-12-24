@@ -23,9 +23,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * Foreground service for Meme Compilation Recreator so Android doesn't kill
@@ -49,6 +53,12 @@ class RecreatorService : Service() {
         private const val EXTRA_CROP_MODE = "cropMode"
         private const val EXTRA_AUDIO_MODE = "audioMode"
         private const val EXTRA_AUTO_TIMING = "autoTiming"
+
+        /**
+         * Jobs share one working folder. Held process-wide because a stopped job
+         * can outlive its service instance for a moment while it winds down.
+         */
+        private val workLock = Mutex()
 
         fun startPipeline(
             context: Context,
@@ -106,7 +116,8 @@ class RecreatorService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var currentJob: Job? = null
-    private var activeJobId: String? = null
+    @Volatile private var activeJobId: String? = null
+    private var lastStartId = 0
 
     private val notifications: NotificationManager
         get() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -119,13 +130,12 @@ class RecreatorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_CANCEL -> {
-                activeJobId?.let { FfmpegRunner.cancel(it) }
-                currentJob?.cancel()
+                stopCurrentJob()
                 RecreatorBus.cancelled()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopWork()
             }
 
             ACTION_RUN -> {
@@ -135,8 +145,7 @@ class RecreatorService : Service() {
                 val ogStrs = intent.getStringArrayListExtra(EXTRA_OG_URIS).orEmpty()
                 if (jobId == null || refStr == null || ogStrs.isEmpty()) {
                     RecreatorBus.fail("Missing reference or OG source(s).")
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    if (activeJobId == null) stopWork()
                     return START_NOT_STICKY
                 }
                 val preset = runCatching {
@@ -153,45 +162,21 @@ class RecreatorService : Service() {
                 }.getOrDefault(AudioMode.REF)
                 val autoTiming = intent.getBooleanExtra(EXTRA_AUTO_TIMING, true)
 
-                activeJobId = jobId
-                currentJob?.cancel()
-                currentJob = scope.launch {
-                    try {
-                        val res = RecreatorEngine.runFullPipeline(
-                            context = this@RecreatorService,
-                            req = RecreatorEngine.RecreateRequest(
-                                jobId = jobId,
-                                refUri = Uri.parse(refStr),
-                                ogUris = ogStrs.map(Uri::parse),
-                                preset = preset,
-                                aspect = aspect,
-                                cropMode = cropMode,
-                                audioMode = audioMode,
-                                autoTiming = autoTiming,
-                            ),
-                            onProgress = { pct, stage, log ->
-                                RecreatorBus.progress(pct, stage, log)
-                                notifications.notify(FOREGROUND_ID, buildNotification(stage, pct.toInt()))
-                            },
-                        )
-                        RecreatorBus.complete(
-                            plan = res.plan,
-                            outputPath = res.outputPath,
-                            verifyGridPath = res.verifyGridPath,
-                            durationSec = res.durationSec,
-                            refDurationSec = res.refDurationSec,
-                        )
-                    } catch (_: CancellationException) {
-                        RecreatorBus.cancelled()
-                    } catch (e: Exception) {
-                        if (RecreatorBus.state.value.status != RecreatorBus.Status.CANCELLED) {
-                            RecreatorBus.fail(e.message ?: "Recreate failed.")
-                        }
-                    } finally {
-                        activeJobId = null
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    }
+                launchJob(jobId, "Recreate failed.") { onProgress ->
+                    RecreatorEngine.runFullPipeline(
+                        context = this@RecreatorService,
+                        req = RecreatorEngine.RecreateRequest(
+                            jobId = jobId,
+                            refUri = Uri.parse(refStr),
+                            ogUris = ogStrs.map(Uri::parse),
+                            preset = preset,
+                            aspect = aspect,
+                            cropMode = cropMode,
+                            audioMode = audioMode,
+                            autoTiming = autoTiming,
+                        ),
+                        onProgress = onProgress,
+                    )
                 }
             }
 
@@ -201,49 +186,94 @@ class RecreatorService : Service() {
                 val plan = RecreatorBus.state.value.plan
                 if (jobId == null || plan == null) {
                     RecreatorBus.fail("No edit plan loaded to re-render.")
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    if (activeJobId == null) stopWork()
                     return START_NOT_STICKY
                 }
-                activeJobId = jobId
-                currentJob?.cancel()
-                currentJob = scope.launch {
-                    try {
-                        val res = RecreatorEngine.renderPlan(
-                            context = this@RecreatorService,
-                            jobId = jobId,
-                            plan = plan,
-                            onProgress = { pct, stage, log ->
-                                RecreatorBus.progress(pct, stage, log)
-                                notifications.notify(FOREGROUND_ID, buildNotification(stage, pct.toInt()))
-                            },
-                        )
-                        RecreatorBus.complete(
-                            plan = res.plan,
-                            outputPath = res.outputPath,
-                            verifyGridPath = res.verifyGridPath,
-                            durationSec = res.durationSec,
-                            refDurationSec = res.refDurationSec,
-                        )
-                    } catch (_: CancellationException) {
-                        RecreatorBus.cancelled()
-                    } catch (e: Exception) {
-                        if (RecreatorBus.state.value.status != RecreatorBus.Status.CANCELLED) {
-                            RecreatorBus.fail(e.message ?: "Re-render failed.")
-                        }
-                    } finally {
-                        activeJobId = null
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
-                    }
+                launchJob(jobId, "Re-render failed.") { onProgress ->
+                    RecreatorEngine.renderPlan(
+                        context = this@RecreatorService,
+                        jobId = jobId,
+                        plan = plan,
+                        onProgress = onProgress,
+                    )
                 }
             }
         }
         return START_NOT_STICKY
     }
 
-    override fun onDestroy() {
+    private fun launchJob(
+        jobId: String,
+        failMessage: String,
+        block: suspend (onProgress: (Float, String, String) -> Unit) -> RecreatorEngine.RecreateResult,
+    ) {
+        stopCurrentJob()
+        activeJobId = jobId
+        currentJob = scope.launch {
+            try {
+                val res = workLock.withLock {
+                    block { pct, stage, log ->
+                        RecreatorBus.progress(pct, stage, log, jobId)
+                        if (activeJobId == jobId) {
+                            notifications.notify(FOREGROUND_ID, buildNotification(stage, pct.toInt()))
+                        }
+                    }
+                }
+                RecreatorBus.complete(
+                    plan = res.plan,
+                    outputPath = res.outputPath,
+                    verifyGridPath = res.verifyGridPath,
+                    durationSec = res.durationSec,
+                    refDurationSec = res.refDurationSec,
+                    jobId = jobId,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                RecreatorBus.fail(e.message ?: failMessage, jobId)
+            } finally {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    // Only the current job may stop the service. One that was
+                    // replaced would take its replacement down with it.
+                    if (activeJobId == jobId) stopWork()
+                }
+            }
+        }
+    }
+
+    /** The coroutine first: a killed ffmpeg must not lead to the next one starting. */
+    private fun stopCurrentJob() {
+        currentJob?.cancel()
         activeJobId?.let { FfmpegRunner.cancel(it) }
+        currentJob = null
+        activeJobId = null
+    }
+
+    /** [lastStartId] makes Android ignore this if a new job was just requested. */
+    private fun stopWork() {
+        currentJob = null
+        activeJobId = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(lastStartId)
+    }
+
+    /**
+     * Android 15+ allows this kind of service six hours a day, then calls this
+     * and crashes the app unless the service stops within a few seconds.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        val jobId = activeJobId
+        stopCurrentJob()
+        RecreatorBus.fail(
+            "Android's daily limit for background work was reached. Open the app and start again.",
+            jobId,
+        )
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        stopCurrentJob()
         scope.cancel()
         super.onDestroy()
     }

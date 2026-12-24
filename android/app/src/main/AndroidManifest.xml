@@ -12,12 +12,13 @@
     <!-- Runtime permission on Android 13+; the service notification needs it. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- Only needed up to Android 9. On 10+ scoped storage applies, and the app
-         writes into the public Download/ directory, which needs no permission
-         for files the app itself creates. -->
+    <!-- Needed up to Android 10, and requested at runtime by MainActivity.
+         Android 10 counts because requestLegacyExternalStorage opts into the old
+         model there, where writing to Download/ still needs this. On 11+ the app
+         needs no permission for files it creates itself. -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28" />
+        android:maxSdkVersion="29" />
 
     <application
         android:name=".DownloaderApplication"
@@ -66,5 +67,17 @@
             android:name=".service.RecreatorService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Lets Open and Share hand a finished file to another app. Scoped to
+             Download/AnyDown in res/xml/file_paths.xml. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>
