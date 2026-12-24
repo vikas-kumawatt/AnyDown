@@ -12,9 +12,18 @@ object Filenames {
 
     private const val MAX_BASE_LENGTH = 120
 
+    /**
+     * Android's limit is 255 *bytes* a name, and Hindi or Japanese takes three a
+     * letter. The rest is headroom for what yt-dlp appends while working, such as
+     * `.f137.mp4.part-Frag1234.part`.
+     */
+    private const val MAX_BASE_BYTES = 200
+
     // Keep it conservative: this has to be safe on internal ext4 storage and on
     // a FAT/exFAT SD card, so ':' '*' '?' '"' '<' '>' '|' '/' '\' are all out.
-    private val UNSAFE = Regex("[^A-Za-z0-9 \\-._()\\[\\]&'!,]+")
+    // Letters of any script are fine; limiting it to English ones saved every
+    // Hindi title as "download".
+    private val UNSAFE = Regex("[^\\p{L}\\p{M}\\p{N} \\-._()\\[\\]&'!,]+")
     private val WHITESPACE = Regex("\\s+")
 
     fun sanitizeBase(title: String?): String {
@@ -24,6 +33,10 @@ object Filenames {
         base = base.trim('.', '_', ' ')
         if (base.isEmpty()) base = "download"
         if (base.length > MAX_BASE_LENGTH) base = base.substring(0, MAX_BASE_LENGTH).trim()
+        while (base.toByteArray().size > MAX_BASE_BYTES) {
+            // By code point: half a surrogate pair isn't a character.
+            base = base.substring(0, base.offsetByCodePoints(base.length, -1))
+        }
         // A trailing dot would make the extension ambiguous.
         return base.trimEnd('.', ' ').ifEmpty { "download" }
     }

@@ -128,6 +128,21 @@ object RecreatorModels {
             .put("has_audio", hasAudio)
             .put("is_image", isImage)
             .apply { if (activeBox != null) put("active_box", activeBox.toJson()) }
+
+        companion object {
+            fun fromJson(o: JSONObject) = SourceMeta(
+                id = o.getString("id"),
+                displayName = o.optString("display_name"),
+                path = o.getString("path"),
+                width = o.getInt("width"),
+                height = o.getInt("height"),
+                fps = o.optDouble("fps", 30.0),
+                durationSec = o.optDouble("duration", 0.0),
+                hasAudio = o.optBoolean("has_audio"),
+                activeBox = ActiveBox.fromJson(o.optJSONObject("active_box")),
+                isImage = o.optBoolean("is_image"),
+            )
+        }
     }
 
     data class CropSpec(
@@ -139,6 +154,12 @@ object RecreatorModels {
             .put("center_x_norm", centerXNorm)
             .put("center_y_norm", centerYNorm)
             .put("zoom", zoom)
+
+        companion object {
+            fun fromJson(o: JSONObject?) = if (o == null) CropSpec() else CropSpec(
+                o.optDouble("center_x_norm", 0.5), o.optDouble("center_y_norm", 0.5), o.optDouble("zoom", 1.0),
+            )
+        }
     }
 
     data class FadeSpec(
@@ -149,6 +170,12 @@ object RecreatorModels {
             .put("type", type)
             .put("duration_sec", durationSec)
             .put("color", if (type == "white") "white" else "black")
+
+        companion object {
+            fun fromJson(o: JSONObject?) = if (o == null) FadeSpec() else FadeSpec(
+                o.optString("type", "none"), o.optDouble("duration_sec", 0.0),
+            )
+        }
     }
 
     data class ShotEffects(
@@ -174,6 +201,26 @@ object RecreatorModels {
             .put("vignette", vignette)
             .put("fade_in", fadeIn.toJson())
             .put("fade_out", fadeOut.toJson())
+
+        companion object {
+            fun fromJson(o: JSONObject?): ShotEffects {
+                if (o == null) return ShotEffects()
+                val tint = o.optJSONArray("tint_rgb")
+                return ShotEffects(
+                    grayscale = o.optBoolean("grayscale"),
+                    sepia = o.optBoolean("sepia"),
+                    brightness = o.optDouble("brightness", 0.0),
+                    contrast = o.optDouble("contrast", 1.0),
+                    saturation = o.optDouble("saturation", 1.0),
+                    gamma = o.optDouble("gamma", 1.0),
+                    tintRgb = if (tint == null || tint.length() < 3) Triple(1.0, 1.0, 1.0)
+                    else Triple(tint.getDouble(0), tint.getDouble(1), tint.getDouble(2)),
+                    vignette = o.optDouble("vignette", 0.0),
+                    fadeIn = FadeSpec.fromJson(o.optJSONObject("fade_in")),
+                    fadeOut = FadeSpec.fromJson(o.optJSONObject("fade_out")),
+                )
+            }
+        }
     }
 
     data class FreezeSegment(
@@ -185,6 +232,12 @@ object RecreatorModels {
             .put("ref_offset_sec", refOffsetSec)
             .put("og_sec", ogSec)
             .put("duration_sec", durationSec)
+
+        companion object {
+            fun fromJson(o: JSONObject) = FreezeSegment(
+                o.getDouble("ref_offset_sec"), o.getDouble("og_sec"), o.getDouble("duration_sec"),
+            )
+        }
     }
 
     data class ShotPlan(
@@ -206,6 +259,16 @@ object RecreatorModels {
     ) {
         val refDurationSec: Double get() = (refEndSec - refStartSec).coerceAtLeast(0.04)
 
+        /**
+         * This shot from a new start or speed, taking exactly as much of the
+         * original as it needs. Changing one without the other left a sped-up
+         * clip too short, and the render filled the rest with a frozen frame.
+         */
+        fun retimed(startSec: Double = ogStartSec, speed: Double = this.speed): ShotPlan {
+            val start = startSec.coerceAtLeast(0.0)
+            return copy(ogStartSec = start, ogEndSec = start + refDurationSec * speed, speed = speed)
+        }
+
         fun toJson(): JSONObject = JSONObject()
             .put("id", id)
             .put("ref_start_sec", refStartSec)
@@ -223,6 +286,26 @@ object RecreatorModels {
             .put("confidence", confidence)
             .put("match_method", matchMethod)
             .put("effects", effects.toJson())
+
+        companion object {
+            fun fromJson(o: JSONObject) = ShotPlan(
+                id = o.getInt("id"),
+                refStartSec = o.getDouble("ref_start_sec"),
+                refEndSec = o.getDouble("ref_end_sec"),
+                sourceId = o.getString("source_id"),
+                ogStartSec = o.getDouble("og_start_sec"),
+                ogEndSec = o.getDouble("og_end_sec"),
+                speed = o.optDouble("speed", 1.0),
+                reverse = o.optBoolean("reverse"),
+                flip = o.optBoolean("flip"),
+                freezeSegments = o.optJSONArray("freeze_segments").objects().map(FreezeSegment::fromJson),
+                crop = CropSpec.fromJson(o.optJSONObject("crop")),
+                activeBox = ActiveBox.fromJson(o.optJSONObject("active_box")),
+                confidence = o.optDouble("confidence", 0.0),
+                matchMethod = o.optString("match_method", "coarse_ncc"),
+                effects = ShotEffects.fromJson(o.optJSONObject("effects")),
+            )
+        }
     }
 
     data class RenderConfig(
@@ -247,6 +330,18 @@ object RecreatorModels {
             .put("audio_mode", audioMode.cliName)
             .put("crf", crf)
             .put("preset", preset)
+
+        companion object {
+            fun fromJson(o: JSONObject) = RenderConfig(
+                size = o.optInt("size", 1080),
+                aspect = OutputAspect.fromCli(o.optString("aspect_ratio")),
+                fps = o.optDouble("fps", 30.0),
+                cropMode = CropMode.fromCli(o.optString("crop_mode")),
+                audioMode = AudioMode.fromCli(o.optString("audio_mode")),
+                crf = o.optInt("crf", 14),
+                preset = o.optString("preset", "slow"),
+            )
+        }
     }
 
     data class EditPlan(
@@ -281,7 +376,34 @@ object RecreatorModels {
             .put("sources", JSONArray().apply { sources.forEach { put(it.toJson()) } })
             .put("render", render.toJson())
             .put("shots", JSONArray().apply { shots.forEach { put(it.toJson()) } })
+
+        companion object {
+            /** Throws JSONException when the plan is damaged or incomplete. */
+            fun fromJson(o: JSONObject): EditPlan {
+                val ref = o.getJSONObject("reference")
+                val width = ref.getInt("width")
+                val height = ref.getInt("height")
+                return EditPlan(
+                    refPath = ref.getString("path"),
+                    refWidth = width,
+                    refHeight = height,
+                    refFps = ref.optDouble("fps", 30.0),
+                    refDurationSec = ref.getDouble("duration"),
+                    refHasAudio = ref.optBoolean("has_audio"),
+                    refAudioCodec = ref.optString("audio_codec"),
+                    refActiveBox = ActiveBox.fromJson(ref.optJSONObject("active_box"))
+                        ?: ActiveBox.full(width, height),
+                    textMaskRatio = ref.optDouble("text_mask_ratio", 0.0),
+                    sources = o.getJSONArray("sources").objects().map(SourceMeta::fromJson),
+                    render = RenderConfig.fromJson(o.getJSONObject("render")),
+                    shots = o.getJSONArray("shots").objects().map(ShotPlan::fromJson),
+                )
+            }
+        }
     }
+
+    private fun JSONArray?.objects(): List<JSONObject> =
+        if (this == null) emptyList() else List(length()) { getJSONObject(it) }
 
     fun even(n: Int): Int = (n - (n % 2)).coerceAtLeast(2)
 

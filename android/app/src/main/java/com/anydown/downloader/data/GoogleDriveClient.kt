@@ -672,7 +672,7 @@ object GoogleDriveClient {
         return stream.use { readLimited(it) }.toString(Charsets.UTF_8)
     }
 
-    /** Matches Http.kt: `readNBytes` needs API 33, minSdk here is 24. */
+    /** Like readUpTo in Http.kt: `readNBytes` needs API 33, minSdk here is 24. */
     private fun readLimited(input: InputStream): ByteArray {
         val out = ByteArrayOutputStream()
         val chunk = ByteArray(4 * 1024)

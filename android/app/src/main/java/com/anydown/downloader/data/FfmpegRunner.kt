@@ -1,6 +1,7 @@
 package com.anydown.downloader.data
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import com.anydown.downloader.domain.recreator.RecreatorModels.RgbFrame
 import com.anydown.downloader.domain.recreator.RecreatorModels.VideoMeta
@@ -48,7 +49,11 @@ object FfmpegRunner {
 
     fun cancel(jobId: String) {
         activeProcs.remove(jobId)?.let { proc ->
-            runCatching { proc.destroyForcibly() }
+            // destroyForcibly is API 26+. Before that destroy() already kills outright.
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) proc.destroyForcibly()
+                else proc.destroy()
+            }
         }
     }
 
@@ -201,7 +206,7 @@ object FfmpegRunner {
         }
         val vfParts = mutableListOf<String>()
         if (!cropFilter.isNullOrBlank()) vfParts += cropFilter
-        if (fps != null && fps > 0.0) vfParts += "fps=%.3f".format(java.util.Locale.US, fps)
+        if (fps != null && fps > 0.0) vfParts += "fps=%.6f".format(java.util.Locale.US, fps)
         vfParts += "scale=$outW:$outH:flags=fast_bilinear"
         args += listOf(
             "-an",

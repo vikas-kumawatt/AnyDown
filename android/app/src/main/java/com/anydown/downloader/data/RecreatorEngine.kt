@@ -11,6 +11,8 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import com.anydown.downloader.domain.Filenames
+import com.anydown.downloader.domain.recreator.RecreatorEditing
 import com.anydown.downloader.domain.recreator.RecreatorFilterBuilder
 import com.anydown.downloader.domain.recreator.RecreatorModels
 import com.anydown.downloader.domain.recreator.RecreatorModels.ActiveBox
@@ -27,8 +29,14 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.SourceMeta
 import com.anydown.downloader.domain.recreator.RecreatorModels.VideoMeta
 import com.anydown.downloader.domain.recreator.RecreatorModels.even
+import com.anydown.downloader.domain.recreator.RecreatorSampling
 import com.anydown.downloader.domain.recreator.RecreatorVision
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -48,8 +56,20 @@ object RecreatorEngine {
     private const val ANALYSIS_W = 160
     private const val SEARCH_W = 144
 
+    /** A WAV no bigger than this holds no sound. */
+    private const val WAV_HEADER_BYTES = 100L
+
+    /**
+     * Memory allowed for each set of decoded frames. Several sets are held at
+     * once, inside an app heap that can be as small as 256 MB.
+     */
+    private const val REF_FRAMES_BYTES = 48L * 1024 * 1024
+    private const val LONG_INDEX_BYTES = 32L * 1024 * 1024
+
     data class RecreateRequest(
         val jobId: String,
+        val projectId: String,
+        val name: String,
         val refUri: Uri,
         val ogUris: List<Uri>,
         val preset: QualityPreset,
@@ -66,9 +86,6 @@ object RecreatorEngine {
         val durationSec: Double,
         val refDurationSec: Double,
     )
-
-    fun workDir(context: Context): File =
-        File(context.cacheDir, "recreator").apply { mkdirs() }
 
     private fun outputFile(): File {
         val dir = File(
@@ -103,6 +120,26 @@ object RecreatorEngine {
         dest
     }
 
+    /** Says so up front, rather than failing most of the way through a copy. */
+    private fun checkSpace(context: Context, uris: List<Uri>, dir: File) {
+        val needed = uris.filter { it.scheme != "file" }.sumOf { uri ->
+            runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else null
+                }
+            }.getOrNull() ?: 0L
+        }
+        // Room for the rendered shots and the finished video as well.
+        val wanted = needed + 200L * 1024 * 1024
+        if (dir.usableSpace < wanted) {
+            throw IllegalStateException(
+                "Not enough free space. This needs about ${Filenames.formatBytes(wanted)}, and " +
+                    "${Filenames.formatBytes(dir.usableSpace) ?: "nothing"} is free. " +
+                    "Deleting saved projects below may help.",
+            )
+        }
+    }
+
     private fun resolveSourceExtension(context: Context, uri: Uri, displayName: String, mime: String): String {
         val fromName = displayName.substringAfterLast('.', "")
             .lowercase()
@@ -125,17 +162,40 @@ object RecreatorEngine {
     private fun candidateRankScore(c: RecreatorVision.CandidateMatch): Float =
         c.score - 0.045f * (c.zoom - 1.0).toFloat()
 
-    suspend fun runFullPipeline(
+    /**
+     * Best match of a shot's [anchors] within each frame, best frame first.
+     *
+     * This is where most of a recreate goes, and frames don't depend on each
+     * other, so it runs on every core.
+     */
+    private suspend fun scoreFrames(
+        frames: List<RgbFrame>,
+        times: List<Double>,
+        sourceId: String,
+        anchors: List<Pair<RgbFrame, BooleanArray>>,
+        scales: DoubleArray,
+    ): List<RecreatorVision.CandidateMatch> = withContext(Dispatchers.Default) {
+        frames.indices.map { fi ->
+            async {
+                anchors.map { (ref, mask) ->
+                    val m = RecreatorVision.matchTemplateMultiZoom(ref, mask, frames[fi], scales)
+                    RecreatorVision.CandidateMatch(
+                        sourceId, times[fi], m.cxNorm, m.cyNorm, m.zoom, m.flipped, m.score,
+                    )
+                }.maxByOrNull(::candidateRankScore)
+            }
+        }.awaitAll().filterNotNull().sortedByDescending(::candidateRankScore)
+    }
+
+    /** Works out which part of which source each shot of the meme came from. */
+    suspend fun buildPlan(
         context: Context,
         req: RecreateRequest,
         onProgress: (percent: Float, stage: String, log: String) -> Unit,
-    ): RecreateResult {
-        val root = workDir(context)
-        val inputsDir = File(root, "inputs").apply { mkdirs() }
-        val segDir = File(root, "segments").apply {
-            deleteRecursively()
-            mkdirs()
-        }
+    ): EditPlan {
+        RecreatorProjects.cleanUp(context, openId = req.projectId)
+        val inputsDir = RecreatorProjects.inputs(context, req.projectId)
+        checkSpace(context, req.ogUris + req.refUri, inputsDir)
 
         onProgress(2f, "Preparing media…", "[1/5] Preparing reference and OG source(s)…")
         val refLocal = copyUriToWork(context, req.refUri, File(inputsDir, "ref_input.mp4"))
@@ -188,20 +248,23 @@ object RecreatorEngine {
         // Step 2: Analyze reference (active box, text ignore mask, shot cuts)
         onProgress(20f, "Analyzing reference…", "[2/5] Detecting active box, meme-text mask & cuts…")
         val refSampleH = even((refMeta.height * ANALYSIS_W / refMeta.width.toDouble()).roundToInt()).coerceAtLeast(48)
-        val layoutFps = (24.0 / refMeta.durationSec.coerceAtLeast(1.0)).coerceIn(0.5, 4.0)
+        val layoutFps = (24.0 / refMeta.durationSec.coerceAtLeast(1.0)).coerceAtMost(4.0)
         val layoutFrames = FfmpegRunner.decodeRgbFrames(
             context, req.jobId, refLocal.absolutePath, ANALYSIS_W, refSampleH, fps = layoutFps, maxFrames = 32,
         )
         val refActiveBox = RecreatorVision.detectActiveBox(layoutFrames, refMeta.width, refMeta.height)
         val cropStr = "crop=${even(refActiveBox.w)}:${even(refActiveBox.h)}:${(refActiveBox.x - refActiveBox.x % 2).coerceAtLeast(0)}:${(refActiveBox.y - refActiveBox.y % 2).coerceAtLeast(0)}"
         val actH = even((refActiveBox.h * ANALYSIS_W / refActiveBox.w.toDouble()).roundToInt()).coerceAtLeast(48)
-        val analysisFps = min(6.0, refMeta.fps).coerceAtLeast(3.0)
+        val refBudget = RecreatorSampling.frameBudget(ANALYSIS_W, actH, REF_FRAMES_BYTES, min = 360, max = 900)
+        val analysisFps = RecreatorSampling.evenFps(
+            refMeta.durationSec, refBudget, maxFps = min(6.0, refMeta.fps).coerceAtLeast(3.0),
+        )
         val refFrames = FfmpegRunner.decodeRgbFrames(
             context, req.jobId, refLocal.absolutePath,
             outW = ANALYSIS_W, outH = actH,
             fps = analysisFps,
             cropFilter = cropStr,
-            maxFrames = 360,
+            maxFrames = refBudget,
         )
         val effFps = if (refFrames.isNotEmpty()) refFrames.size / refMeta.durationSec.coerceAtLeast(0.1) else analysisFps
         val textMask = RecreatorVision.buildTextIgnoreMask(refFrames)
@@ -221,11 +284,24 @@ object RecreatorEngine {
             val times: List<Double>,
             val usedNokey: Boolean,
         )
+        val longSourceCount = sources.count { !it.isImage && it.durationSec >= LONG_MOVIE_THRESHOLD_SEC }
+        fun longBudget(height: Int): Int = RecreatorSampling.frameBudget(
+            SEARCH_W, height, LONG_INDEX_BYTES / max(1, longSourceCount), min = 120, max = 900,
+        )
         val indexedSources = sources.mapIndexed { sIdx, src ->
             val srcAb = src.activeBox ?: ActiveBox.full(src.width, src.height)
             val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
             val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
             val isLong = !src.isImage && src.durationSec >= LONG_MOVIE_THRESHOLD_SEC
+            val idxBudget = if (isLong) longBudget(sH) else 320
+            // Clips aim for about 180 frames, at least one every 2 s.
+            val idxFps = if (isLong) {
+                RecreatorSampling.evenFps(src.durationSec, idxBudget, maxFps = 2.5)
+            } else {
+                RecreatorSampling.evenFps(
+                    src.durationSec, idxBudget, maxFps = (180.0 / src.durationSec.coerceAtLeast(1.0)).coerceIn(0.5, 2.5),
+                )
+            }
             val frames = when {
                 src.isImage -> FfmpegRunner.decodeRgbFrames(
                     context, req.jobId, src.path, SEARCH_W, sH, maxFrames = 1,
@@ -238,20 +314,16 @@ object RecreatorEngine {
                     )
                     FfmpegRunner.decodeRgbFrames(
                         context, req.jobId, src.path, SEARCH_W, sH,
-                        skipFrame = "nokey", cropFilter = sCrop, maxFrames = 600,
+                        fps = idxFps, skipFrame = "nokey", cropFilter = sCrop, maxFrames = idxBudget,
                     )
                 }
-                else -> {
-                    val idxFps = (180.0 / src.durationSec.coerceAtLeast(1.0)).coerceIn(0.5, 2.5)
-                    FfmpegRunner.decodeRgbFrames(
-                        context, req.jobId, src.path, SEARCH_W, sH,
-                        fps = idxFps, cropFilter = sCrop, maxFrames = 320,
-                    )
-                }
+                else -> FfmpegRunner.decodeRgbFrames(
+                    context, req.jobId, src.path, SEARCH_W, sH,
+                    fps = idxFps, cropFilter = sCrop, maxFrames = idxBudget,
+                )
             }
-            val times = List(frames.size) { i ->
-                if (src.isImage || frames.size <= 1) 0.0 else src.durationSec * i / (frames.size - 1).toDouble()
-            }
+            val times = if (src.isImage) List(frames.size) { 0.0 }
+            else RecreatorSampling.frameTimes(frames.size, idxFps, startSec = 0.0, durationSec = src.durationSec)
             onProgress(
                 46f + sIdx * 4f,
                 "Indexed ${src.id}",
@@ -265,7 +337,27 @@ object RecreatorEngine {
         val topK = 5
         val fineFps = 10.0
         val zoomScales = doubleArrayOf(1.0, 0.83, 0.69, 0.57, 0.48) // zooms ~1.0x .. 2.08x
-        val refTimeStep = 1.0 / effFps.coerceAtLeast(1.0)
+        val refTimeStep = 1.0 / effFps.coerceAtLeast(0.01)
+
+        // The second look at a long movie decodes all of it, so it happens at most
+        // once, and only if some shot needs it. Its samples fall halfway between
+        // the index's, which doubles how closely the movie is covered.
+        val sweeps = HashMap<String, Pair<List<RgbFrame>, List<Double>>>()
+        suspend fun sweepOf(src: SourceMeta): Pair<List<RgbFrame>, List<Double>> {
+            sweeps[src.id]?.let { return it }
+            val srcAb = src.activeBox ?: ActiveBox.full(src.width, src.height)
+            val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
+            val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
+            val budget = longBudget(sH)
+            val fps = RecreatorSampling.evenFps(src.durationSec, budget, maxFps = 2.5)
+            val start = 0.5 / fps
+            val frames = FfmpegRunner.decodeRgbFrames(
+                context, req.jobId, src.path, SEARCH_W, sH,
+                fps = fps, startSec = start, skipFrame = "noref", cropFilter = sCrop, maxFrames = budget,
+            )
+            return (frames to RecreatorSampling.frameTimes(frames.size, fps, start, src.durationSec))
+                .also { sweeps[src.id] = it }
+        }
 
         shotRanges.forEachIndexed { i, range ->
             val sStart = range.startIdx.coerceIn(0, refFrames.lastIndex)
@@ -304,33 +396,7 @@ object RecreatorEngine {
             val allCands = mutableListOf<RecreatorVision.CandidateMatch>()
 
             for (idxSrc in indexedSources) {
-                val scored = ArrayList<RecreatorVision.CandidateMatch>(idxSrc.frames.size)
-                idxSrc.frames.forEachIndexed { fi, ogFr ->
-                    var bestM: RecreatorVision.TemplateMatch? = null
-                    var bestAdj = -2f
-                    for ((smallRef, smallMask) in smallAnchors) {
-                        val m = RecreatorVision.matchTemplateMultiZoom(
-                            refFrame = smallRef,
-                            mask = smallMask,
-                            ogFrame = ogFr,
-                            scales = zoomScales,
-                        )
-                        val adj = m.score - 0.045f * (m.zoom - 1.0).toFloat()
-                        if (bestM == null || adj > bestAdj) { bestM = m; bestAdj = adj }
-                    }
-                    if (bestM != null) {
-                        scored += RecreatorVision.CandidateMatch(
-                            sourceId = idxSrc.meta.id,
-                            ogCenterSec = idxSrc.times[fi],
-                            cxNorm = bestM.cxNorm,
-                            cyNorm = bestM.cyNorm,
-                            zoom = bestM.zoom,
-                            flipped = bestM.flipped,
-                            score = bestM.score,
-                        )
-                    }
-                }
-                scored.sortByDescending(::candidateRankScore)
+                val scored = scoreFrames(idxSrc.frames, idxSrc.times, idxSrc.meta.id, smallAnchors, zoomScales)
                 val picked = mutableListOf<RecreatorVision.CandidateMatch>()
                 for (c in scored) {
                     if (idxSrc.meta.isImage || picked.none { kotlin.math.abs(it.ogCenterSec - c.ogCenterSec) < minGap }) {
@@ -353,35 +419,8 @@ object RecreatorEngine {
                     "      Shot $i low keyframe conf (${"%.2f".format(bestCoarseScore)}); running -skip_frame noref sweep…",
                 )
                 for (idxSrc in indexedSources.filter { it.usedNokey }) {
-                    val srcAb = idxSrc.meta.activeBox ?: ActiveBox.full(idxSrc.meta.width, idxSrc.meta.height)
-                    val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
-                    val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
-                    val sweep = FfmpegRunner.decodeRgbFrames(
-                        context, req.jobId, idxSrc.meta.path, SEARCH_W, sH,
-                        fps = 0.5, skipFrame = "noref", cropFilter = sCrop, maxFrames = 300,
-                    )
-                    val scored = ArrayList<RecreatorVision.CandidateMatch>(sweep.size)
-                    sweep.forEachIndexed { fi, ogFr ->
-                        var bestM: RecreatorVision.TemplateMatch? = null
-                        var bestAdj = -2f
-                        for ((smallRef, smallMask) in smallAnchors) {
-                            val m = RecreatorVision.matchTemplateMultiZoom(
-                                refFrame = smallRef,
-                                mask = smallMask,
-                                ogFrame = ogFr,
-                                scales = zoomScales,
-                            )
-                            val adj = m.score - 0.045f * (m.zoom - 1.0).toFloat()
-                            if (bestM == null || adj > bestAdj) { bestM = m; bestAdj = adj }
-                        }
-                        if (bestM != null) {
-                            val t = if (sweep.size <= 1) 0.0 else idxSrc.meta.durationSec * fi / (sweep.size - 1)
-                            scored += RecreatorVision.CandidateMatch(
-                                idxSrc.meta.id, t, bestM.cxNorm, bestM.cyNorm, bestM.zoom, bestM.flipped, bestM.score,
-                            )
-                        }
-                    }
-                    scored.sortByDescending(::candidateRankScore)
+                    val (sweep, sweepTimes) = sweepOf(idxSrc.meta)
+                    val scored = scoreFrames(sweep, sweepTimes, idxSrc.meta.id, smallAnchors, zoomScales)
                     val picked = mutableListOf<RecreatorVision.CandidateMatch>()
                     for (c in scored) {
                         if (picked.none { kotlin.math.abs(it.ogCenterSec - c.ogCenterSec) < minGap }) {
@@ -439,17 +478,21 @@ object RecreatorEngine {
                     val srcAb = srcMeta.activeBox ?: ActiveBox.full(srcMeta.width, srcMeta.height)
                     val sH = even((srcAb.h * SEARCH_W / srcAb.w.toDouble()).roundToInt()).coerceAtLeast(36)
                     val sCrop = "crop=${even(srcAb.w)}:${even(srcAb.h)}:${(srcAb.x - srcAb.x % 2).coerceAtLeast(0)}:${(srcAb.y - srcAb.y % 2).coerceAtLeast(0)}"
-                    val pad = max(2.0, shotDur * 2.2)
+                    // A keyframe stands in for everything until the next one, so the
+                    // real moment can be a few seconds away from where it was indexed.
+                    val fromKeyframes = indexedSources.any { it.meta.id == srcMeta.id && it.usedNokey }
+                    val pad = max(if (fromKeyframes) 6.0 else 2.0, shotDur * 2.2)
                     val winStart = (cand.ogCenterSec - pad).coerceAtLeast(0.0)
                     val winEnd = (cand.ogCenterSec + pad).coerceAtMost(srcMeta.durationSec)
                     val winDur = (winEnd - winStart).coerceAtLeast(0.2)
+                    val winFps = RecreatorSampling.evenFps(winDur, maxFrames = 220, maxFps = fineFps)
                     val ogWin = FfmpegRunner.decodeRgbFrames(
                         context, req.jobId, srcMeta.path, SEARCH_W, sH,
-                        fps = fineFps, startSec = winStart, durationSec = winDur,
+                        fps = winFps, startSec = winStart, durationSec = winDur,
                         cropFilter = sCrop, maxFrames = 220,
                     )
                     if (ogWin.size < 2) continue
-                    val ogTimesArr = DoubleArray(ogWin.size) { j -> winStart + j / fineFps }
+                    val ogTimesArr = DoubleArray(ogWin.size) { j -> winStart + j / winFps }
 
                     // Localize exact crop only if zoom-adjusted template score matches/beats the coarse candidate
                     val (midRef, midMask) = smallAnchors[smallAnchors.size / 2]
@@ -619,18 +662,105 @@ object RecreatorEngine {
             ),
             shots = shots,
         )
-        return renderPlan(context, req.jobId, plan, segDir, root, onProgress)
+        RecreatorProjects.save(context, req.projectId, plan, name = req.name)
+        return plan
+    }
+
+    /** Renders one shot, or finds it already rendered exactly like this. */
+    private suspend fun renderShot(
+        context: Context,
+        jobId: String,
+        src: SourceMeta,
+        shot: ShotPlan,
+        render: RenderConfig,
+        frames: Int,
+        segDir: File,
+    ): Pair<File, Boolean> {
+        val freezes = if (shot.freezeSegments.isNotEmpty() && !src.isImage) {
+            RecreatorFilterBuilder.buildFreezePlan(shot, src.durationSec)
+        } else emptyList()
+
+        fun partArgs(index: Int, out: String) =
+            RecreatorFilterBuilder.buildFreezeSubClipArgs(src, shot, render, freezes[index], out)
+
+        fun finalArgs(list: String, out: String) =
+            if (freezes.isEmpty()) RecreatorFilterBuilder.buildShotArgs(src, shot, render, out, frames)
+            else RecreatorFilterBuilder.buildFreezeConcatArgs(list, shot, render, out, frames)
+
+        val key = RecreatorFilterBuilder.fingerprint(freezes.indices.map { partArgs(it, "") } + listOf(finalArgs("", "")))
+        val segment = File(segDir, "seg_$key.mp4")
+        if (segment.length() > 0) return segment to true
+
+        val temps = mutableListOf<File>()
+        try {
+            val parts = freezes.indices.map { i ->
+                File(segDir, "tmp_${key}_$i.mp4").also {
+                    temps += it
+                    FfmpegRunner.runFfmpeg(context, jobId, partArgs(i, it.absolutePath))
+                }
+            }
+            val list = File(segDir, "tmp_$key.txt").also { temps += it }
+            if (parts.isNotEmpty()) list.writeText(concatList(parts))
+            // Renamed only once complete, or a cancelled render would be reused.
+            val part = File(segDir, "tmp_$key.mp4").also { temps += it }
+            FfmpegRunner.runFfmpeg(context, jobId, finalArgs(list.absolutePath, part.absolutePath))
+            check(part.renameTo(segment)) { "Could not save a rendered shot." }
+        } finally {
+            temps.forEach { it.delete() }
+        }
+        return segment to false
+    }
+
+    private fun concatList(files: List<File>): String =
+        files.joinToString("\n") { "file '${it.absolutePath}'" }
+
+    /** Each shot's own sound, with silence for shots that have none. */
+    private suspend fun renderOgAudio(
+        context: Context,
+        jobId: String,
+        plan: EditPlan,
+        sources: Map<String, SourceMeta>,
+        durations: List<Double>,
+        dir: File,
+        onSilent: (index: Int) -> Unit,
+    ): File {
+        val clips = plan.shots.mapIndexed { i, shot ->
+            val out = File(dir, "tmp_audio_$i.wav")
+            val args = sources[shot.sourceId]?.let {
+                RecreatorFilterBuilder.buildShotAudioArgs(it, shot, durations[i], out.absolutePath)
+            }
+            val taken = args != null && try {
+                FfmpegRunner.runFfmpeg(context, jobId, args)
+                out.length() > WAV_HEADER_BYTES
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // A cancelled job kills ffmpeg, which looks like any other failure.
+                currentCoroutineContext().ensureActive()
+                onSilent(i)
+                false
+            }
+            if (!taken) {
+                FfmpegRunner.runFfmpeg(
+                    context, jobId, RecreatorFilterBuilder.buildSilenceArgs(durations[i], out.absolutePath),
+                )
+            }
+            out
+        }
+        return File(dir, "tmp_audio.txt").apply { writeText(concatList(clips)) }
     }
 
     suspend fun renderPlan(
         context: Context,
         jobId: String,
+        projectId: String,
         plan: EditPlan,
-        segDir: File = File(workDir(context), "segments").apply { deleteRecursively(); mkdirs() },
-        root: File = workDir(context),
         onProgress: (percent: Float, stage: String, log: String) -> Unit,
     ): RecreateResult {
-        File(root, "edit_plan.json").writeText(plan.toJson().toString(2))
+        val segDir = RecreatorProjects.segments(context, projectId)
+        RecreatorProjects.save(context, projectId, plan)
+        // Whatever an interrupted render left half done.
+        segDir.listFiles().orEmpty().filter { it.name.startsWith("tmp_") }.forEach { it.delete() }
         val sourcesMap = plan.sources.associateBy { it.id }
 
         val aspectLabel = plan.render.aspect.label
@@ -639,57 +769,64 @@ object RecreatorEngine {
             "Rendering $aspectLabel clips…",
             "[5/5] Rendering ${plan.shots.size} clean $aspectLabel (${plan.render.outWidth}x${plan.render.outHeight}) shot(s)…",
         )
-        val segFiles = mutableListOf<File>()
-        plan.shots.forEachIndexed { idx, shot ->
+        val fps = plan.render.fps.coerceIn(12.0, 60.0)
+        val frames = RecreatorEditing.frameCounts(plan.shots, fps)
+        val segFiles = plan.shots.mapIndexed { idx, shot ->
             val src = sourcesMap[shot.sourceId] ?: error("Unknown source ${shot.sourceId}")
-            val segOut = File(segDir, "seg_${"%03d".format(shot.id)}.mp4")
-            if (shot.freezeSegments.isNotEmpty() && !src.isImage) {
-                val subClips = RecreatorFilterBuilder.buildFreezePlan(shot, src.durationSec)
-                val subFiles = mutableListOf<File>()
-                subClips.forEachIndexed { pIdx, sub ->
-                    val subOut = File(segDir, "s${"%03d".format(shot.id)}_p${"%02d".format(pIdx)}.mp4")
-                    val subArgs = RecreatorFilterBuilder.buildFreezeSubClipArgs(src, shot, plan.render, sub, subOut.absolutePath)
-                    FfmpegRunner.runFfmpeg(context, jobId, subArgs)
-                    subFiles += subOut
-                }
-                val listFile = File(segDir, "s${"%03d".format(shot.id)}_list.txt")
-                listFile.writeText(subFiles.joinToString("\n") { "file '${it.absolutePath}'" })
-                val concatArgs = RecreatorFilterBuilder.buildFreezeConcatArgs(listFile.absolutePath, shot, plan.render, segOut.absolutePath)
-                FfmpegRunner.runFfmpeg(context, jobId, concatArgs)
-            } else {
-                val args = RecreatorFilterBuilder.buildShotArgs(src, shot, plan.render, segOut.absolutePath)
-                FfmpegRunner.runFfmpeg(context, jobId, args)
-            }
-            segFiles += segOut
+            val (segment, reused) = renderShot(context, jobId, src, shot, plan.render, frames[idx], segDir)
             onProgress(
                 76f + 16f * (idx + 1) / max(1, plan.shots.size),
                 "Rendered shot ${idx + 1}/${plan.shots.size}",
-                "      Rendered shot ${idx + 1}/${plan.shots.size} (${"%.2f".format(shot.refDurationSec)}s${if (src.isImage) ", image" else if (shot.freezeSegments.isNotEmpty()) ", freeze" else ""})",
+                "      ${if (reused) "Unchanged" else "Rendered"} shot ${idx + 1}/${plan.shots.size} (${"%.2f".format(shot.refDurationSec)}s${if (src.isImage) ", image" else if (shot.freezeSegments.isNotEmpty()) ", freeze" else ""})",
             )
+            segment
         }
+        val inUse = segFiles.map { it.name }.toSet()
+        segDir.listFiles().orEmpty().filter { it.name !in inUse }.forEach { it.delete() }
 
-        val concatFile = File(segDir, "concat.txt")
-        concatFile.writeText(segFiles.joinToString("\n") { "file '${it.absolutePath}'" })
-        val videoOnly = File(segDir, "video_concat.mp4")
+        val concatFile = File(segDir, "tmp_concat.txt")
+        concatFile.writeText(concatList(segFiles))
+        val videoOnly = File(segDir, "tmp_video.mp4")
         FfmpegRunner.runFfmpeg(
             context, jobId,
             listOf("-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concatFile.absolutePath, "-c", "copy", videoOnly.absolutePath),
         )
 
         val outFile = outputFile()
-        val muxArgs = RecreatorFilterBuilder.buildMuxArgs(
-            videoOnlyPath = videoOnly.absolutePath,
-            refPath = plan.refPath,
-            refHasAudio = plan.refHasAudio,
-            refAudioCodec = plan.refAudioCodec,
-            audioMode = plan.render.audioMode,
-            outputPath = outFile.absolutePath,
-        )
-        FfmpegRunner.runFfmpeg(context, jobId, muxArgs)
+        val useOgAudio = plan.render.audioMode == AudioMode.OG &&
+            plan.shots.any { sourcesMap[it.sourceId]?.hasAudio == true }
+        val muxArgs = if (useOgAudio) {
+            onProgress(93f, "Adding original audio…", "      Collecting each shot's original audio…")
+            val audioList = renderOgAudio(context, jobId, plan, sourcesMap, frames.map { it / fps }, segDir) { i ->
+                onProgress(93f, "Adding original audio…", "      No usable audio for shot ${i + 1}; left silent")
+            }
+            RecreatorFilterBuilder.buildOgAudioMuxArgs(videoOnly.absolutePath, audioList.absolutePath, outFile.absolutePath)
+        } else {
+            RecreatorFilterBuilder.buildMuxArgs(
+                videoOnlyPath = videoOnly.absolutePath,
+                refPath = plan.refPath,
+                refHasAudio = plan.refHasAudio,
+                refAudioCodec = plan.refAudioCodec,
+                audioMode = plan.render.audioMode,
+                outputPath = outFile.absolutePath,
+                refRanges = RecreatorEditing.refRanges(plan.shots),
+                refDurationSec = plan.refDurationSec,
+            )
+        }
+        try {
+            FfmpegRunner.runFfmpeg(context, jobId, muxArgs)
+        } catch (e: Exception) {
+            // Cancelled or failed partway: don't leave a broken video in Downloads.
+            outFile.delete()
+            throw e
+        } finally {
+            segDir.listFiles().orEmpty().filter { it.name.startsWith("tmp_") }.forEach { it.delete() }
+        }
+        RecreatorProjects.save(context, projectId, plan, outputPath = outFile.absolutePath)
 
         MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf("video/mp4"), null)
 
-        val gridFile = File(root, "verify_grid.png")
+        val gridFile = RecreatorProjects.verifyGrid(context, projectId)
         onProgress(95f, "Building verify grid…", "      Generating verify_grid.png contact sheet…")
         runCatching { generateVerifyGrid(context, jobId, plan, outFile, gridFile) }
 
@@ -762,7 +899,7 @@ object RecreatorEngine {
             }.joinToString(" ").ifBlank { "clean" }
             val ogLabel = if (ogSrc?.isImage == true) "OG IMG" else "OG ${"%.1f".format(shot.ogStartSec)}-${"%.1f".format(shot.ogEndSec)}s"
             canvas.drawText(
-                "Shot ${shot.id} | $ogLabel | conf=${"%.2f".format(shot.confidence)} | $tags",
+                "Shot ${i + 1} | $ogLabel | conf=${"%.2f".format(shot.confidence)} | $tags",
                 8f,
                 yTop + 20f,
                 labelPaint,

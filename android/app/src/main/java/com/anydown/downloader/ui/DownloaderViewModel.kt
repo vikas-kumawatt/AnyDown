@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.anydown.downloader.data.DownloadPrefs
 import com.anydown.downloader.data.DrivePrefs
 import com.anydown.downloader.data.GoogleDriveClient
 import com.anydown.downloader.data.ProxyFinder
@@ -11,10 +12,14 @@ import com.anydown.downloader.data.YtDlpSource
 import com.anydown.downloader.domain.Errors
 import com.anydown.downloader.domain.FormatPlanner
 import com.anydown.downloader.domain.GoogleDrive
+import com.anydown.downloader.domain.Links
 import com.anydown.downloader.domain.Platforms
+import com.anydown.downloader.domain.Playlists
+import com.anydown.downloader.domain.QualityPref
 import com.anydown.downloader.service.DownloadBus
 import com.anydown.downloader.service.DownloadService
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,7 +32,8 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     sealed interface Stage {
         data object Idle : Stage
         data object Resolving : Stage
-        data class Ready(val media: YtDlpSource.Resolved) : Stage
+        /** [url] is the link that was read, whatever the field says by now. */
+        data class Ready(val media: YtDlpSource.Resolved, val url: String) : Stage
     }
 
     data class UiState(
@@ -40,6 +46,11 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         val engineReady: Boolean = false,
         /** False when ffmpeg didn't load: quality is capped and merges fail. */
         val canMerge: Boolean = false,
+        /** Used for shared links and lists. ASK means shared links wait for a choice. */
+        val quality: QualityPref = QualityPref.ASK,
+        val subtitles: Boolean = false,
+        val subtitleLanguages: String = "",
+        val settingsOpen: Boolean = false,
         /** Optional proxy for sites blocked at the network level. */
         val proxy: String = "",
         val advancedOpen: Boolean = false,
@@ -65,6 +76,9 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     private val _state = MutableStateFlow(
         UiState(
             acknowledged = prefs.getBoolean(KEY_ACK, false),
+            quality = DownloadPrefs.quality(application),
+            subtitles = DownloadPrefs.subtitlesOn(application),
+            subtitleLanguages = DownloadPrefs.languages(application),
             proxy = YtDlpSource.getProxy(application),
             driveConnected = initialDrive.connected,
             driveEmail = initialDrive.accountEmail,
@@ -98,8 +112,17 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         _state.update { it.copy(url = url, error = null) }
     }
 
-    fun resolve() {
-        val url = _state.value.url.trim()
+    fun resolve(wholePlaylist: Boolean = false) {
+        val text = _state.value.url.trim()
+        val links = Links.extract(text)
+        if (links.size > 1) {
+            resolveJob?.cancel()
+            _state.update {
+                it.copy(stage = Stage.Ready(linkList(links), text), error = null, notice = null)
+            }
+            return
+        }
+        val url = links.firstOrNull() ?: text
         Platforms.rejectionReason(url)?.let { reason ->
             _state.update {
                 it.copy(
@@ -113,11 +136,11 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
             _state.update { it.copy(stage = Stage.Resolving, error = null, notice = null) }
-            runCatching { YtDlpSource.resolve(getApplication(), url) }
+            runCatching { YtDlpSource.resolve(getApplication(), url, wholePlaylist = wholePlaylist) }
                 .onSuccess { media ->
                     _state.update {
                         it.copy(
-                            stage = Stage.Ready(media),
+                            stage = Stage.Ready(media, url),
                             engineReady = true,
                             canMerge = YtDlpSource.canMerge,
                         )
@@ -130,21 +153,92 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    /** Several pasted links, shown like a playlist. Each is read when its turn comes. */
+    private fun linkList(links: List<String>) = YtDlpSource.Resolved(
+        title = "${links.size} links",
+        thumbnail = null,
+        durationSeconds = null,
+        uploader = null,
+        options = emptyList(),
+        playlist = links.map { Playlists.Entry(url = it, title = it.substringAfter("://")) },
+    )
+
     fun download(option: FormatPlanner.Option) {
-        val current = _state.value
-        val media = (current.stage as? Stage.Ready)?.media ?: return
+        val ready = _state.value.stage as? Stage.Ready ?: return
         DownloadService.enqueue(
-            context = getApplication(),
-            url = current.url.trim(),
-            title = media.title,
-            option = option,
+            getApplication(),
+            listOf(DownloadBus.Request(ready.url, ready.media.title, option, subtitles = subtitleOption())),
         )
-        val destination = if (current.driveConnected && current.driveEnabled) {
+        _state.update { it.copy(notice = "${option.label} ${destination()}") }
+    }
+
+    /** Downloads chosen entries of a playlist or list of links. */
+    fun downloadEntries(entries: List<Playlists.Entry>, quality: QualityPref) {
+        if (entries.isEmpty()) return
+        DownloadService.enqueue(
+            getApplication(),
+            entries.map {
+                DownloadBus.Request(it.url, it.title, option = null, quality, it.item, subtitleOption())
+            },
+        )
+        val count = if (entries.size == 1) "1 download" else "${entries.size} downloads"
+        _state.update { it.copy(notice = "$count ${destination()}") }
+    }
+
+    /**
+     * True when links shared from another app should start downloading right away.
+     * Not before the first-launch screen has been agreed to.
+     */
+    val downloadsSharedLinks: Boolean
+        get() = _state.value.acknowledged && _state.value.quality != QualityPref.ASK
+
+    fun downloadShared(links: List<String>) = downloadEntries(linkList(links).playlist, _state.value.quality)
+
+    private fun subtitleOption() = DownloadPrefs.subtitleOption(getApplication())
+
+    private fun destination(): String {
+        val current = _state.value
+        return if (current.driveConnected && current.driveEnabled) {
             "queued — will upload to Drive/${GoogleDrive.sanitizeFolderName(current.driveFolderName)}."
         } else {
             "queued — progress is below."
         }
-        _state.update { it.copy(notice = "${option.label} $destination") }
+    }
+
+    fun toggleSettings() = _state.update { it.copy(settingsOpen = !it.settingsOpen) }
+
+    fun setQuality(quality: QualityPref) {
+        DownloadPrefs.setQuality(getApplication(), quality)
+        _state.update { it.copy(quality = quality) }
+    }
+
+    fun setSubtitles(on: Boolean) {
+        DownloadPrefs.setSubtitlesOn(getApplication(), on)
+        _state.update { it.copy(subtitles = on) }
+    }
+
+    fun setSubtitleLanguages(languages: String) {
+        DownloadPrefs.setLanguages(getApplication(), languages)
+        _state.update { it.copy(subtitleLanguages = languages) }
+    }
+
+    /** Last first, so stopping the running one doesn't start the next. */
+    fun stopAll() = DownloadBus.jobs.value.filter { it.isActive }.asReversed()
+        .forEach { DownloadService.cancel(getApplication(), it.id) }
+
+    fun retryJob(jobId: String) = DownloadService.retry(getApplication(), jobId)
+
+    /** Android 10 and older only; see [com.anydown.downloader.MainActivity]. */
+    fun onStorageDenied() {
+        _state.update {
+            it.copy(
+                error = Errors.Classified(
+                    Errors.Code.FAILED,
+                    "AnyDown needs storage permission to save files on this version of " +
+                        "Android. Allow it in Settings → Apps → AnyDown → Permissions.",
+                )
+            )
+        }
     }
 
     fun uploadJobToDrive(job: DownloadBus.Job) {
@@ -302,7 +396,10 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun clearFinishedJobs() = DownloadBus.clearFinished()
+    fun clearFinishedJobs() {
+        DownloadBus.clearFinished()
+        viewModelScope.launch(Dispatchers.IO) { YtDlpSource.pruneUnfinished(DownloadBus::canResume) }
+    }
 
     fun dismissMessages() {
         _state.update { it.copy(error = null, notice = null) }

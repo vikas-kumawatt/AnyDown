@@ -1,11 +1,12 @@
 [versions]
-agp = "8.7.3"
+agp = "8.10.1"
 kotlin = "2.0.21"
-coreKtx = "1.15.0"
-lifecycle = "2.8.7"
-activityCompose = "1.9.3"
-composeBom = "2024.10.01"
+coreKtx = "1.16.0"
+lifecycle = "2.9.4"
+activityCompose = "1.10.1"
+composeBom = "2025.06.01"
 junit = "4.13.2"
+orgJson = "20240303"
 # Thumbnails. The design leans on a real 16:9 preview, and hand-rolling async
 # image loading with caching is not worth reinventing.
 coil = "2.7.0"
@@ -37,6 +38,7 @@ play-services-auth = { group = "com.google.android.gms", name = "play-services-a
 coil-compose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coil" }
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }
+org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

@@ -15,7 +15,6 @@ export function hasAcknowledged() {
 }
 
 const RULES = [
-  ['Public content only', 'Nothing private or login-walled.'],
   ['No DRM', 'Paid and protected content is out of scope.'],
   ['Private viewing', 'Never redistribution.'],
 ]
@@ -41,8 +40,8 @@ export function Acknowledgement({ onAccept }) {
       </h1>
 
       <p className="mt-[18px] text-[15px] leading-[23px] text-ink-2">
-        This tool is for personal use. Downloading may breach a platform&apos;s terms
-        of service, and most content is protected by copyright.
+        Downloading may breach a platform&apos;s terms of service, and most content
+        is protected by copyright.
       </p>
 
       <div className="mt-8 space-y-2.5">

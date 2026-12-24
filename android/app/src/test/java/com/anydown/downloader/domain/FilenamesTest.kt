@@ -51,4 +51,13 @@ class FilenamesTest {
         assertEquals("3:32", Filenames.formatDuration(212))
         assertEquals("1:02:05", Filenames.formatDuration(3725))
     }
+
+    @Test
+    fun `keeps titles in any script, within Android's limit on bytes`() {
+        assertEquals("मेरा वीडियो", Filenames.sanitizeBase("मेरा वीडियो"))
+        assertEquals("東京 2024", Filenames.sanitizeBase("東京 / 2024".replace(" /", "")))
+        val long = Filenames.sanitizeBase("वीडियो ".repeat(100))
+        assertTrue(long.toByteArray().size <= 200)
+        assertTrue(long.isNotBlank())
+    }
 }

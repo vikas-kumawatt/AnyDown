@@ -1,22 +1,47 @@
 package com.anydown.downloader.service
 
+import com.anydown.downloader.domain.FormatPlanner
+import com.anydown.downloader.domain.QualityPref
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import java.security.MessageDigest
 
 /**
  * Progress channel between [DownloadService] and the UI.
  *
- * A process-wide singleton rather than a bound service or a database: downloads
- * are short-lived, there's at most a handful at a time, and nothing needs to
- * survive the process dying. If persistence across restarts is ever wanted,
- * this is the seam to replace.
+ * A process-wide singleton rather than a bound service. [DownloadHistory] keeps
+ * a copy on disk; nothing else needs to know that it does.
  */
 object DownloadBus {
 
     enum class Status { QUEUED, RUNNING, DONE, FAILED, CANCELLED }
 
     enum class DriveState { NONE, UPLOADING, UPLOADED, FAILED }
+
+    /** What was asked for, kept so a failed or stopped job can be run again. */
+    data class Request(
+        val url: String,
+        val title: String,
+        /** Null when the link hasn't been read yet, and [quality] will choose. */
+        val option: FormatPlanner.Option?,
+        val quality: QualityPref? = null,
+        /** Which video of the page; see [com.anydown.downloader.domain.Playlists.Entry]. */
+        val item: Int? = null,
+        /** Value for `--sub-langs`, or null for no subtitles. */
+        val subtitles: String? = null,
+        /** Read the link again first; what was read before may have expired. */
+        val refresh: Boolean = false,
+    ) {
+        /**
+         * Names the folder an unfinished download waits in. The same for every
+         * attempt at the same thing, which is what lets a retry carry on.
+         */
+        val resumeKey: String
+            get() = MessageDigest.getInstance("SHA-256")
+                .digest("$url|$item|${option?.id ?: quality?.name}|${option?.selector}".toByteArray())
+                .joinToString("") { "%02x".format(it) }.take(24)
+    }
 
     data class Job(
         val id: String,
@@ -28,7 +53,13 @@ object DownloadBus {
         val message: String? = null,
         val filePath: String? = null,
         val driveState: DriveState = DriveState.NONE,
-    )
+        val request: Request? = null,
+    ) {
+        val isActive: Boolean get() = status == Status.QUEUED || status == Status.RUNNING
+
+        val canRetry: Boolean
+            get() = request != null && (status == Status.FAILED || status == Status.CANCELLED)
+    }
 
     private val _jobs = MutableStateFlow<List<Job>>(emptyList())
     val jobs: StateFlow<List<Job>> = _jobs
@@ -45,10 +76,44 @@ object DownloadBus {
         else current.toMutableList().apply { this[index] = transform(this[index]) }
     }
 
+    /**
+     * [update], but only while the job is still queued or running.
+     *
+     * Stop can land at any moment, so everything the service writes about a job's
+     * progress goes through here: check and write are one atomic step, and a job
+     * the user stopped can't be revived by work that was already in flight.
+     * Returns whether the job was still active.
+     */
+    fun updateIfActive(id: String, transform: (Job) -> Job): Boolean {
+        var applied = false
+        _jobs.update { current ->
+            val index = current.indexOfFirst { it.id == id }
+            applied = index >= 0 && current[index].isActive
+            if (!applied) current
+            else current.toMutableList().apply { this[index] = transform(this[index]) }
+        }
+        return applied
+    }
+
+    /** False once a job is finished, stopped, or cleared from the list. */
+    fun isActive(id: String): Boolean = get(id)?.isActive == true
+
+    fun remove(id: String) = _jobs.update { current -> current.filterNot { it.id == id } }
+
     fun get(id: String): Job? = _jobs.value.firstOrNull { it.id == id }
+
+    /** Puts back what an earlier run left, ahead of anything already queued. */
+    fun restore(jobs: List<Job>) = _jobs.update { current ->
+        val known = current.map { it.id }.toSet()
+        jobs.filterNot { it.id in known } + current
+    }
+
+    /** True while something in the list could carry on from what's saved under [key]. */
+    fun canResume(key: String): Boolean =
+        _jobs.value.any { (it.isActive || it.canRetry) && it.request?.resumeKey == key }
 
     /** Drops finished entries; the active ones stay. */
     fun clearFinished() = _jobs.update { current ->
-        current.filter { it.status == Status.RUNNING || it.status == Status.QUEUED }
+        current.filter { it.isActive }
     }
 }

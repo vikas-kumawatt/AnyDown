@@ -75,8 +75,8 @@ android {
         // git tag minus its "v". versionCode must only ever increase — Android
         // refuses to install an APK whose versionCode is lower than the one
         // already on the device.
-        versionCode = 14
-        versionName = "1.11.0"
+        versionCode = 16
+        versionName = "1.12.0"
 
         // youtubedl-android ships a Python runtime and yt-dlp/ffmpeg binaries per
         // ABI. Every ABI you keep is roughly another 25-35 MB of APK. arm64-v8a
@@ -182,4 +182,7 @@ dependencies {
     compileOnly(libs.jackson.databind)
 
     testImplementation(libs.junit)
+    // Android's own org.json is an empty stub in JVM tests, so nothing saved as
+    // JSON could be tested without the real one.
+    testImplementation(libs.org.json)
 }

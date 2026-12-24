@@ -9,7 +9,7 @@ package com.anydown.downloader.domain
  */
 object Errors {
 
-    enum class Code { UNSUPPORTED_URL, PRIVATE_CONTENT, GONE, NETWORK, NEEDS_FFMPEG, FAILED }
+    enum class Code { UNSUPPORTED_URL, BLOCKED, PRIVATE_CONTENT, GONE, NETWORK, NEEDS_FFMPEG, FAILED }
 
     /**
      * [detail] carries yt-dlp's own words. The friendly [message] is what the UI
@@ -17,6 +17,13 @@ object Errors {
      * platform breaks, that raw line is the only thing that tells you why.
      */
     data class Classified(val code: Code, val message: String, val detail: String? = null)
+
+    /**
+     * The platform doubting the connection, not the content being private:
+     * YouTube says "Sign in to confirm you're not a bot". Checked before
+     * [PRIVATE_PATTERNS], whose "sign in" would report a public video as private.
+     */
+    private val BLOCKED_PATTERNS = listOf("not a bot")
 
     private val PRIVATE_PATTERNS = listOf(
         "private", "login required", "log in", "sign in", "requires authentication",
@@ -40,6 +47,15 @@ object Errors {
         "failed to resolve",
     )
 
+    /**
+     * True when only the trimmings failed: subtitles or cover art. yt-dlp drops the
+     * whole download over those, and the video is worth having without them.
+     */
+    fun isAboutExtras(raw: String?): Boolean =
+        raw != null && EXTRAS.containsMatchIn(raw)
+
+    private val EXTRAS = Regex("subtitle|thumbnail|embed", RegexOption.IGNORE_CASE)
+
     private val ANSI = Regex("\\[[0-9;]*m")
 
     fun classify(raw: String?): Classified {
@@ -50,6 +66,15 @@ object Errors {
             return Classified(
                 Code.UNSUPPORTED_URL,
                 "yt-dlp has no extractor for this site, or this isn't a media page.",
+                clean,
+            )
+        }
+        BLOCKED_PATTERNS.firstOrNull { text.contains(it) }?.let {
+            return Classified(
+                Code.BLOCKED,
+                "The site is asking this connection to prove it isn't a bot. The content " +
+                    "itself may be fine. Turn off any VPN or proxy, or switch between Wi-Fi " +
+                    "and mobile data, then retry.",
                 clean,
             )
         }

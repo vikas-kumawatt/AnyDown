@@ -17,6 +17,23 @@ class ErrorsTest {
     }
 
     @Test
+    fun `a bot check is not reported as private content`() {
+        for (quote in listOf("'", "\u2019")) {
+            assertEquals(
+                Errors.Code.BLOCKED,
+                Errors.classify(
+                    "ERROR: [youtube] abc: Sign in to confirm you${quote}re not a bot. " +
+                        "Use --cookies-from-browser or --cookies for the authentication."
+                ).code,
+            )
+        }
+        assertEquals(
+            Errors.Code.PRIVATE_CONTENT,
+            Errors.classify("ERROR: [youtube] abc: Sign in to confirm your age").code,
+        )
+    }
+
+    @Test
     fun `detects an unsupported url`() {
         assertEquals(
             Errors.Code.UNSUPPORTED_URL,

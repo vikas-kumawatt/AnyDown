@@ -14,6 +14,7 @@ on:
   pull_request:
     paths:
       - 'android/**'
+      - '.github/workflows/android.yml'
   workflow_dispatch:
 
 permissions:
@@ -41,7 +42,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: '8.14.3'
 
       # The pure-Kotlin domain logic — format planning, the platform allow-list,
       # filename sanitising, error classification — is covered here. This is the
@@ -55,6 +56,19 @@ jobs:
         with:
           name: unit-test-report
           path: android/app/build/reports/tests/
+          if-no-files-found: ignore
+
+      # Fails on errors only: things like calling something an older Android
+      # doesn't have, which compile fine and crash on the phone.
+      - name: Lint
+        run: gradle :app:lintDebug --no-daemon
+
+      - name: Upload lint report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-report
+          path: android/app/build/reports/lint-results-debug.html
           if-no-files-found: ignore
 
       - name: Assemble debug APK
@@ -72,7 +86,7 @@ jobs:
       # Release builds are minified and signed with your own key, so each one
       # installs as an update over the last. The key comes from four repository
       # secrets (see android/README.md). A version tag without them fails
-      # loudly; a manual run without them just skips the release build.
+      # loudly; a manual run without them builds an unsigned one.
       - name: Decode signing key
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
@@ -83,14 +97,15 @@ jobs:
               echo "::error::ANDROID_KEYSTORE_BASE64 isn't set, so the release APK can't be signed. See android/README.md."
               exit 1
             fi
-            echo "::notice::No signing key in secrets; skipping the release build."
+            echo "::notice::No signing key in secrets; the release build will be unsigned."
             exit 0
           fi
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
 
+      # Every time, signed or not. Shrinking can break a build that works
+      # unshrunk, and a release tag is a bad moment to find out.
       - name: Assemble release APK
-        if: env.ANDROID_KEYSTORE_PATH != ''
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}

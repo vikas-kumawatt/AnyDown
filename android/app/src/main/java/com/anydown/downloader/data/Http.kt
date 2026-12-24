@@ -65,7 +65,7 @@ object Http {
                 } else {
                     connection.inputStream
                 }
-                val body = stream.use { it.readNBytes(MAX_BODY_BYTES).toString(Charsets.UTF_8) }
+                val body = stream.use { it.readUpTo(MAX_BODY_BYTES).toString(Charsets.UTF_8) }
                 return Response(body = body, finalUrl = current, cookies = lastCookies)
             } finally {
                 connection.disconnect()
@@ -155,9 +155,11 @@ object Http {
     }
 
     /**
-     * `readNBytes` needs API 33, and minSdk here is 24.
+     * Not named `readNBytes`: InputStream has its own from API 33, and Kotlin
+     * always prefers a member over an extension, so that name compiled into a call
+     * that doesn't exist on Android 12 and older.
      */
-    private fun java.io.InputStream.readNBytes(limit: Int): ByteArray {
+    private fun java.io.InputStream.readUpTo(limit: Int): ByteArray {
         val buffer = java.io.ByteArrayOutputStream()
         val chunk = ByteArray(16 * 1024)
         var total = 0
