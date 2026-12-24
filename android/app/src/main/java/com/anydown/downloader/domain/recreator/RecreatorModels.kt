@@ -206,6 +206,16 @@ object RecreatorModels {
     ) {
         val refDurationSec: Double get() = (refEndSec - refStartSec).coerceAtLeast(0.04)
 
+        /**
+         * This shot from a new start or speed, taking exactly as much of the
+         * original as it needs. Changing one without the other left a sped-up
+         * clip too short, and the render filled the rest with a frozen frame.
+         */
+        fun retimed(startSec: Double = ogStartSec, speed: Double = this.speed): ShotPlan {
+            val start = startSec.coerceAtLeast(0.0)
+            return copy(ogStartSec = start, ogEndSec = start + refDurationSec * speed, speed = speed)
+        }
+
         fun toJson(): JSONObject = JSONObject()
             .put("id", id)
             .put("ref_start_sec", refStartSec)

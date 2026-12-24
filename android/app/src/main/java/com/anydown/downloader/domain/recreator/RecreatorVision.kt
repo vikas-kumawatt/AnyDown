@@ -317,7 +317,7 @@ object RecreatorVision {
     ): List<ShotRange> {
         if (frames.isEmpty()) return emptyList()
         if (frames.size < 4) {
-            return listOf(ShotRange(0, frames.size - 1, 0.0, frames.size / max(1.0, fps)))
+            return listOf(ShotRange(0, frames.size - 1, 0.0, frames.size / max(0.01, fps)))
         }
         val diffs = DoubleArray(frames.size)
         val w = frames.first().width
@@ -365,8 +365,8 @@ object RecreatorVision {
         for (i in 0 until cuts.size - 1) {
             val s = cuts[i]
             val e = (cuts[i + 1] - 1).coerceAtLeast(s)
-            val sSec = s / max(1.0, fps)
-            val eSec = (e + 1) / max(1.0, fps)
+            val sSec = s / max(0.01, fps)
+            val eSec = (e + 1) / max(0.01, fps)
             if (eSec - sSec >= minShotSec * 0.6 || cuts.size == 2) {
                 shots += ShotRange(s, e, sSec, eSec)
             } else if (shots.isNotEmpty()) {
