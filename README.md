@@ -1,26 +1,72 @@
-# All-in-One Video Downloader
+# AnyDown
 
-A personal, self-hosted media downloader. Paste a public link from a supported
-platform, pick a quality, and the file streams straight to your device.
+Download videos, photos and audio from a link, and rebuild video edits from the
+original footage. There are two versions, and they work independently:
 
-Implements the PRD in `PRD.md`. Public content only, no accounts, no database,
-and nothing is ever written to the server's disk.
+| | Android app | Web version |
+|---|---|---|
+| Runs on | your phone, with no server | your own server, used from a browser |
+| Downloads | yes | yes |
+| Playlists, MP3, subtitles | yes | no |
+| Resolution | whatever the site offers | up to 1080p |
+| Recreate video edits | yes | no |
+| Google Drive upload | yes | no |
 
 ```
-frontend/   React + Vite + Tailwind SPA  ->  Netlify
-backend/    FastAPI + yt-dlp + ffmpeg     ->  Render (Docker)
-render.yaml Render blueprint
-android/    self-contained Android app    ->  APK, see android/README.md
+android/    Kotlin app, everything runs on the phone  ->  APK, GitHub Releases
+frontend/   React + Vite + Tailwind SPA               ->  Netlify
+backend/    FastAPI + yt-dlp + ffmpeg                 ->  Azure Container Apps
+deploy/     one-time Azure setup script
+render.yaml Render blueprint, the previous backend host
+PRD.md      the web version's original requirements
 ```
 
-**Looking for the Android app?** `android/` is a standalone Kotlin app that runs
-yt-dlp and ffmpeg on the phone itself — no server involved. It shares this
-project's format-selection rules but none of its backend. Start at
+---
+
+## Android app
+
+**[Download the latest release](https://github.com/vikas-kumawatt/AnyDown/releases/latest)**
+and open the APK on your phone. It needs Android 7 or newer.
+
+| File | For |
+|---|---|
+| `app-arm64-v8a-release.apk` | almost every phone since about 2017 |
+| `app-armeabi-v7a-release.apk` | older 32-bit phones |
+| `app-universal-release.apk` | both, if you're not sure |
+
+New releases install over the old one and keep your data.
+
+**Download**
+- Paste a link, or share it to AnyDown from another app.
+- Playlists, posts with several videos, and several links at once.
+- Any resolution the site offers, MP3 with cover art, and subtitles inside the
+  video.
+- Stopped and failed downloads carry on from where they got to.
+- Optional upload to your Google Drive.
+- When a site changes and stops working, **Update** fetches a newer yt-dlp
+  without a new APK.
+
+**Recreate**
+- Give it a finished edit and the original footage. It finds where each shot came
+  from and rebuilds the edit from the originals, without the text on top.
+- Works out speed changes, reversed and mirrored clips, freeze-frames, crops and
+  fades.
+- The original can be a whole film.
+- Several edits of the same original can be done in one go.
+- Check and fix every shot before rendering.
+
+Everything else, from using it to building and signing it, is in
 [android/README.md](android/README.md).
 
 ---
 
-## How it works
+## Web version
+
+Paste a link, pick a quality, and the file streams straight to your device. No
+accounts, no database, and nothing is ever written to the server's disk. The
+rest of this page is about this version.
+
+### How it works
 
 `POST /api/resolve` runs `yt_dlp.YoutubeDL().extract_info(url, download=False)`
 and returns a de-duplicated list of qualities. `GET /api/download` re-derives
@@ -37,7 +83,7 @@ video length, and the first bytes reach your phone within a second or two.
 
 ---
 
-## Running it locally
+### Running it locally
 
 **Backend** (Python 3.10+, ffmpeg on `PATH`):
 
@@ -61,8 +107,8 @@ npm run dev                    # http://localhost:5173
 **Tests:**
 
 ```bash
-cd backend && python -m pytest      # 74 tests
-cd frontend && npm test             # allow-list parity with the backend
+cd backend && python -m pytest
+cd frontend && npm test             # the site list matches the backend's
 ```
 
 The Python suite is fully offline — yt-dlp is stubbed. The ffmpeg integration
@@ -71,19 +117,19 @@ automatically if ffmpeg isn't installed.
 
 ---
 
-## Deploying
+### Deploying
 
 Frontend on Netlify, backend on Azure Container Apps. Set up once in this
 order; after that, every push to `main` redeploys whatever changed.
 
-### 1. Frontend on Netlify
+#### 1. Frontend on Netlify
 
 1. **Add new site → Import an existing project → GitHub**, pick this repo.
 2. Set **Base directory** to `frontend`. `frontend/netlify.toml` supplies the
    build command and publish directory.
 3. Deploy, and note the site URL (e.g. `https://your-app.netlify.app`).
 
-### 2. Backend on Azure Container Apps
+#### 2. Backend on Azure Container Apps
 
 1. Open [Azure Cloud Shell](https://shell.azure.com) (Bash) and run, with your
    Netlify URL:
@@ -123,7 +169,7 @@ containers, isn't an option.
 <details>
 <summary>Other hosts</summary>
 
-#### Render (the previous host)
+##### Render (the previous host)
 
 1. Push this repo to GitHub.
 2. In Render: **New → Blueprint**, point it at the repo. `render.yaml` defines
@@ -164,7 +210,7 @@ Bookmark the URL and don't share it.
 
 ---
 
-## Configuration
+### Configuration
 
 All backend settings are `APP_`-prefixed environment variables (see
 `backend/.env.example`). The ones worth knowing:
@@ -178,16 +224,17 @@ All backend settings are `APP_`-prefixed environment variables (see
 | `APP_MAX_CONCURRENT_DOWNLOADS` | `2` | Extra requests get `503 BUSY` |
 | `APP_APP_KEY` | unset | Optional shared secret, see below |
 
-### Optional shared secret
+#### Optional shared secret
 
 There's no auth by design. If the URL leaks and rate limiting isn't enough, set
-`APP_APP_KEY` on Render and `VITE_APP_KEY` to the same value on Netlify. The
+`APP_APP_KEY` on the backend and `VITE_APP_KEY` to the same value on Netlify.
+The Azure setup script already does the first and prints the second. The
 frontend then sends it as `X-App-Key`. It's a password baked into a static
 site — a speed bump for bots, not real access control.
 
 ---
 
-## Where this departs from the PRD
+### Where this departs from the PRD
 
 Three deliberate changes. Each one is required to deliver what the PRD asks for.
 
@@ -208,7 +255,7 @@ your phone" double-hop section 8 rules out. GET keeps the download a true
 pass-through, and gives you a real progress bar in the notification shade.
 
 **3. The size threshold guards bandwidth and timeouts, not RAM.**
-Section 7.2 assumes the in-memory merge could exhaust Render's 512 MB. It
+Section 7.2 assumes the in-memory merge could exhaust the server's 512 MB. It
 can't: the pipeline is a genuine stream, so resident memory stays around the
 chunk size regardless of whether the video is 5 MB or 5 GB. The real free-tier
 risks are the request timeout and the bandwidth quota. `APP_MAX_MERGE_BYTES` is
@@ -224,7 +271,7 @@ because a playlist can't be fetched with a plain GET.
 
 ---
 
-## Maintenance
+### Maintenance
 
 Extractors break when platforms change — this is the expected failure mode, not
 a bug in this app. When something stops resolving:

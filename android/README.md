@@ -12,25 +12,33 @@ port of it. See [What carries over](#what-carries-over).
 
 ## Getting the APK
 
-The GitHub Actions workflow builds it, so you never need Android Studio.
+Download it from the
+[latest release](https://github.com/vikas-kumawatt/AnyDown/releases/latest) and
+open it on the phone. Android will ask you to allow installs from that source.
+It needs Android 7 or newer.
 
-1. Push this repo to GitHub.
-2. Open **Actions → Android APK**, and either wait for the push-triggered run or
-   hit **Run workflow**.
-3. When it's green, download the **anydown-debug-apk** artifact from the run
-   summary. It contains:
-   - `app-arm64-v8a-debug.apk` — the one you want for any phone from roughly
-     2017 onward
-   - `app-armeabi-v7a-debug.apk` — older 32-bit devices
-   - `app-universal-debug.apk` — both, if you're not sure
-4. Copy it to the phone and open it. Android will ask you to allow installs from
-   that source.
+- `app-arm64-v8a-release.apk` — the one you want for any phone from roughly 2017
+  onward
+- `app-armeabi-v7a-release.apk` — older 32-bit devices
+- `app-universal-release.apk` — both, if you're not sure
 
-Pushing a `v*` tag builds the **release** APKs — minified, and signed with
-your own key — and attaches them to a GitHub Release, which is a friendlier
-download link on a phone. Install those for everyday use. The debug APKs are
-signed with a throwaway key, so Android won't install a release build over a
-debug one (or the reverse): uninstall first when switching.
+Every release is signed with the same key, so a new one installs over the old one
+and keeps your data.
+
+### Making a release
+
+GitHub Actions builds everything, so you never need Android Studio.
+
+1. Raise `versionCode` and `versionName` in `app/build.gradle.kts` and merge that
+   into `main`.
+2. Publish a GitHub Release with a new tag, `v` plus the version name, on `main`.
+3. The **Android APK** workflow runs the tests and lint, builds the minified,
+   signed APKs and attaches them to the release.
+
+Pushes to `main` and pull requests that touch the app are built too. Their
+**anydown-debug-apk** artifact is signed with a throwaway key, so Android won't
+install a release build over a debug one (or the reverse): uninstall first when
+switching.
 
 <details>
 <summary>Release signing setup (once)</summary>
@@ -104,19 +112,54 @@ gradle wrapper --gradle-version 8.14.3   # once
   advantage this build has over the hosted version, where fixing extractor rot
   means a redeploy.
 
-**Recreate** rebuilds a reference edit from your original footage. It finds the
-shots, shows each one next to the reference, and waits: fix the source, the start
-time or the crop, split, join or remove shots, then render. Later changes only
-re-render the shots they touch. Projects are kept in the app, with copies of
-their videos, until you delete them.
-
-Pick several references cut from the same originals and each becomes its own
-video. They're done one after another, and one that fails or needs checking
-doesn't hold up the rest. The originals are copied and read only once.
+- If your network blocks a site, **ADVANCED** takes a proxy, or finds a free public
+  one that works right now.
 
 Downloads run in a foreground service with a progress notification. That isn't
 decoration: Android freezes background processes, and without it any download
 longer than a few seconds dies as soon as you leave the app.
+
+---
+
+## Recreate
+
+Rebuilds a finished edit (the reference) from your original footage, without the
+text on top.
+
+1. Pick the reference, and the originals it was cut from: films, clips or still
+   images.
+2. Choose the quality (720p or 1080p), aspect ratio (1:1, 4:5, 3:4, 9:16, 16:9,
+   4:3 or 3:2), framing, and whose sound to keep.
+3. It finds where each shot came from, including speed changes, reversed and
+   mirrored clips, freeze-frames, crops and fades, and shows each one next to the
+   reference.
+4. Fix anything that's off, then render. For each shot you can change the source,
+   start time, speed, crop and effects, or split, join or remove it. Later changes
+   only re-render the shots they touch.
+
+Finished videos go to `Downloads/AnyDown/`. Projects are kept in the app, with
+copies of their videos, until you delete them.
+
+Each shot is marked:
+
+| Mark | Meaning |
+|---|---|
+| **Match** | Found, nothing to do |
+| **Check** | Found, but have a look. Either it's less certain, or the original is cropped differently and doesn't show everything the reference does |
+| **Not found** | Nothing in the originals looks like it, so it stays black. The edit may be using another clip there: add that one, or set the shot by hand |
+| **Manual** | You set it yourself |
+
+**Several at once.** Pick several references cut from the same originals and each
+becomes its own video. They're done one after another, and one that fails or
+needs checking doesn't hold up the rest. The originals are copied and read only
+once.
+
+**Whole films.** An original can run for hours. The app skims it for the likeliest
+places and reads only those closely, which still takes a while on a phone. The
+phone is kept awake while it works, so you can leave the app.
+
+**What it can miss.** Very short, very blurry or nearly blank shots, and dark
+scenes that look like many others.
 
 ---
 
@@ -191,8 +234,9 @@ What did carry over is the judgement, ported to Kotlin and unit tested:
 | `domain/Errors.kt` | `backend/app/errors.py` | Turning yt-dlp stderr into something readable |
 | `domain/Filenames.kt` | `backend/app/streaming.py` | Filename sanitising, size and duration formatting |
 
-Those four are deliberately free of Android and library imports, so CI unit
-tests them on the JVM. Everything platform-specific sits behind them.
+Everything in `domain/`, including the shot matching behind Recreate
+(`domain/recreator/`), deliberately stays off Android's own APIs, so CI unit tests
+it on the JVM. Everything platform-specific sits behind it.
 
 Two changes worth knowing:
 
@@ -202,13 +246,12 @@ platform offers is listed — including 1440p and 2160p. Those are usually
 VP9/AV1, which MP4 can't hold reliably, so the label will say **MKV**. VLC plays
 them; Android's default gallery sometimes won't.
 
-**Any site yt-dlp supports.** The web version's allow-list doubled as an SSRF
-control — a server must not be talked into fetching arbitrary addresses. There's
-no server here, so the gate was blocking good links for no benefit (Reddit,
-Vimeo, VK and LinkedIn never reached yt-dlp at all). Anything that parses as an
-http(s) URL is now passed straight to yt-dlp, which supports well over a
-thousand sites. `Platforms.ALL` only drives the "Detected: …" label; an unlisted
-host still works, it's just unlabelled.
+**No check on where a link points.** The server refuses links to private
+addresses, so nobody can use it to reach inside its own network. There's no server
+here, so anything that parses as an http(s) URL is passed on to yt-dlp, which
+supports well over a thousand sites. `Platforms.ALL` only names the site; an
+unlisted one still works. Threads, TeraBox and Reddit are tried by the app's own
+code first (`data/CustomResolvers.kt`).
 
 ---
 
@@ -225,12 +268,6 @@ The app no longer hides this. When ffmpeg is missing the top bar reads
 **LIMITED**, a warning notice explains why, and a link whose every option needs
 merging reports exactly that rather than claiming no media was found. That last
 case used to look like a broken extractor and was in fact a missing ffmpeg.
-
-**The library API was written from its documentation, not a local compile.**
-`data/YtDlpSource.kt` is the only file that touches youtubedl-android, and its
-header lists the three symbols most likely to need adjusting (the update-channel
-constant, the `execute` callback signature, and `VideoFormat` field names). If
-the first CI run fails to compile, it will be there.
 
 **Sideloading is getting stricter.** Google's developer verification opened to
 all developers in March 2026 and starts enforcing on 30 September 2026 in Brazil,
