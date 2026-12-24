@@ -67,6 +67,7 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.QualityPreset
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
 import com.anydown.downloader.domain.recreator.Timecode
 import com.anydown.downloader.service.RecreatorBus
+import com.anydown.downloader.service.RecreatorBus.ItemStatus
 import java.io.File
 
 /**
@@ -79,10 +80,11 @@ import java.io.File
 fun RecreatorScreen(
     state: RecreatorViewModel.UiState,
     job: RecreatorBus.Snapshot,
+    batch: List<RecreatorBus.BatchItem>,
     engineReady: Boolean,
     canMerge: Boolean,
-    onPickRef: (android.net.Uri) -> Unit,
-    onClearRef: () -> Unit,
+    onAddRefs: (List<android.net.Uri>) -> Unit,
+    onRemoveRef: (android.net.Uri) -> Unit,
     onAddOgs: (List<android.net.Uri>) -> Unit,
     onRemoveOg: (android.net.Uri) -> Unit,
     onPresetChange: (QualityPreset) -> Unit,
@@ -92,6 +94,8 @@ fun RecreatorScreen(
     onAutoTimingChange: (Boolean) -> Unit,
     onStart: () -> Unit,
     onCancel: () -> Unit,
+    onRenderBatch: () -> Unit,
+    onRetryBatch: () -> Unit,
     onReviewFirstChange: (Boolean) -> Unit,
     edit: ShotEdits,
     onUndo: () -> Unit,
@@ -102,15 +106,15 @@ fun RecreatorScreen(
     onShareFile: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val refPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) onPickRef(uri)
+    val refPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) onAddRefs(uris)
     }
     val ogPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) onAddOgs(uris)
     }
 
     val running = job.status == RecreatorBus.Status.RUNNING
-    val canStart = engineReady && canMerge && !running && state.refVideo != null && state.ogVideos.isNotEmpty()
+    val canStart = engineReady && canMerge && !running && state.refVideos.isNotEmpty() && state.ogVideos.isNotEmpty()
     val (outW, outH) = state.aspect.dimensions(state.preset.size)
     val activeAspectLabel = job.plan?.render?.aspect?.label ?: state.aspect.label
 
@@ -141,20 +145,30 @@ fun RecreatorScreen(
 
         // Reference picker
         Spacer(Modifier.height(22.dp))
-        Text("REFERENCE MEME VIDEO", style = Type.label)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("REFERENCE MEME VIDEO(S)", style = Type.label, modifier = Modifier.weight(1f))
+            if (state.refVideos.isNotEmpty() && !running) TextAction(
+                label = "+ Add reference",
+                onClick = { refPicker.launch(arrayOf("video/*")) },
+                color = Palette.text,
+            )
+        }
         Spacer(Modifier.height(8.dp))
-        if (state.refVideo == null) {
+        if (state.refVideos.isEmpty()) {
             PickerCard(
-                title = "Pick reference video",
-                subtitle = "The meme edit/compilation with text & music",
+                title = "Pick reference video(s)",
+                subtitle = "The meme edit with text & music. Pick several made from the same original to get a video for each",
                 onClick = { refPicker.launch(arrayOf("video/*")) },
             )
         } else {
-            FileRow(
-                label = "REF",
-                name = state.refVideo.name,
-                onRemove = if (running) null else onClearRef,
-            )
+            state.refVideos.forEachIndexed { idx, ref ->
+                FileRow(
+                    label = if (state.refVideos.size == 1) "REF" else "REF ${idx + 1}",
+                    name = ref.name,
+                    onRemove = if (running) null else ({ onRemoveRef(ref.uri) }),
+                )
+                Spacer(Modifier.height(8.dp))
+            }
         }
 
         // OG picker
@@ -251,7 +265,11 @@ fun RecreatorScreen(
 
         Spacer(Modifier.height(16.dp))
         PrimaryButton(
-            label = if (state.reviewFirst) "Match Shots" else "Recreate ${state.aspect.label} Video",
+            label = when {
+                state.refVideos.size > 1 -> "${if (state.reviewFirst) "Match" else "Recreate"} ${state.refVideos.size} Videos"
+                state.reviewFirst -> "Match Shots"
+                else -> "Recreate ${state.aspect.label} Video"
+            },
             onClick = onStart,
             enabled = canStart,
             loading = running,
@@ -304,6 +322,21 @@ fun RecreatorScreen(
         job.error?.let { err ->
             Spacer(Modifier.height(14.dp))
             Notice(err, tone = NoticeTone.ERROR)
+        }
+
+        if (batch.isNotEmpty()) {
+            Spacer(Modifier.height(22.dp))
+            BatchList(
+                items = batch,
+                openId = job.projectId,
+                running = running,
+                canRetry = canStart,
+                onOpen = onOpenProject,
+                onRender = onRenderBatch,
+                onRetry = onRetryBatch,
+                onOpenFile = onOpenFile,
+                onShareFile = onShareFile,
+            )
         }
 
         if (job.status == RecreatorBus.Status.REVIEW) {
@@ -441,6 +474,81 @@ class ShotEdits(
     val delete: (shotId: Int) -> Unit,
 )
 
+/** How each video of a batch is getting on, and what can be done with it. */
+@Composable
+private fun BatchList(
+    items: List<RecreatorBus.BatchItem>,
+    openId: String?,
+    running: Boolean,
+    canRetry: Boolean,
+    onOpen: (String) -> Unit,
+    onRender: () -> Unit,
+    onRetry: () -> Unit,
+    onOpenFile: (String) -> Unit,
+    onShareFile: (String) -> Unit,
+) {
+    Text("YOUR ${items.size} VIDEOS", style = Type.label)
+    Spacer(Modifier.height(2.dp))
+    Text(RecreatorBus.summary(items), style = Type.small)
+    Spacer(Modifier.height(8.dp))
+    items.forEach { item ->
+        val (status, tone) = when (item.status) {
+            ItemStatus.WAITING -> "Waiting" to NoticeTone.NEUTRAL
+            ItemStatus.RUNNING -> "Working" to NoticeTone.NEUTRAL
+            ItemStatus.REVIEW -> "To check" to NoticeTone.WARNING
+            ItemStatus.DONE -> "Ready" to NoticeTone.SUCCESS
+            ItemStatus.FAILED -> "Failed" to NoticeTone.ERROR
+            ItemStatus.STOPPED -> "Stopped" to NoticeTone.NEUTRAL
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(CardRadius))
+                .background(Palette.surface)
+                .border(1.dp, Palette.border, RoundedCornerShape(CardRadius))
+                .padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    item.name,
+                    style = Type.bodyBright.copy(fontSize = 14.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                StatusChip(label = status, tone = tone)
+            }
+            val detail = item.error ?: when (item.missing) {
+                0 -> null
+                1 -> "1 shot wasn't found"
+                else -> "${item.missing} shots weren't found"
+            }
+            if (detail != null) Text(detail, style = Type.small.copy(color = Palette.textTertiary))
+            Row {
+                item.outputPath?.let { path ->
+                    TextAction("Play", { onOpenFile(path) }, color = Palette.text)
+                    TextAction("Share", { onShareFile(path) }, color = Palette.text)
+                }
+                if (item.id == openId) TextAction("Open below", {}, color = Palette.success)
+                else if (item.isMatched && !running) TextAction(
+                    if (item.status == ItemStatus.DONE) "Edit shots" else "Check shots",
+                    { onOpen(item.id) },
+                    color = Palette.text,
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+    if (running) return
+    val renderable = items.count { it.canRender }
+    if (renderable > 0) PrimaryButton(
+        label = if (renderable == 1) "Render 1 Video" else "Render $renderable Videos",
+        onClick = onRender,
+    )
+    val retryable = items.count { it.needsRetry }
+    if (retryable > 0 && canRetry) TextAction("Try the unfinished $retryable again", onRetry, color = Palette.text)
+}
+
 @Composable
 private fun SavedProjects(
     projects: List<RecreatorProjects.Summary>,
@@ -477,6 +585,7 @@ private fun SavedProjects(
                     listOfNotNull(
                         "${project.shots} shots",
                         Filenames.formatBytes(project.bytes),
+                        project.sharedBytes.takeIf { it > 0 }?.let { "+ ${Filenames.formatBytes(it)} shared" },
                         DateUtils.getRelativeTimeSpanString(project.updatedAt).toString(),
                     ).joinToString(" · "),
                     style = Type.small.copy(color = Palette.textTertiary),

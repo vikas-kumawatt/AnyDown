@@ -35,8 +35,77 @@ object RecreatorBus {
         val hasUnrenderedChanges: Boolean get() = plan != null && plan != renderedPlan
     }
 
+    enum class ItemStatus { WAITING, RUNNING, REVIEW, DONE, FAILED, STOPPED }
+
+    /** One of several references being recreated in the same run. */
+    data class BatchItem(
+        /** Also the id of the project it becomes. */
+        val id: String,
+        val name: String,
+        val refUri: String,
+        val status: ItemStatus = ItemStatus.WAITING,
+        /** Matched and saved, so it can be opened, fixed and rendered. */
+        val isMatched: Boolean = false,
+        /** Shots that weren't found in the originals. */
+        val missing: Int = 0,
+        val error: String? = null,
+        val outputPath: String? = null,
+    ) {
+        private val isUnfinished get() = status == ItemStatus.FAILED || status == ItemStatus.STOPPED
+
+        /** Shots that weren't found need a person first. */
+        val canRender: Boolean get() = isMatched && missing == 0 && (isUnfinished || status == ItemStatus.REVIEW)
+        val needsRetry: Boolean get() = !isMatched && isUnfinished
+    }
+
     private val _state = MutableStateFlow(Snapshot())
     val state: StateFlow<Snapshot> = _state
+
+    /** The last run of several references. Empty when the last run was just one. */
+    private val _batch = MutableStateFlow(emptyList<BatchItem>())
+    val batch: StateFlow<List<BatchItem>> = _batch
+
+    fun startBatch(jobId: String, items: List<BatchItem>, initialStage: String) {
+        reset(jobId, initialStage)
+        _batch.value = items
+    }
+
+    /** Renders those of the batch in [ids], which are matched already. */
+    fun startBatchRender(jobId: String, ids: List<String>, initialStage: String) {
+        val items = _batch.value.map { if (it.id in ids) it.copy(status = ItemStatus.WAITING, error = null) else it }
+        startBatch(jobId, items, initialStage)
+    }
+
+    /** Leaves the batch alone if [jobId] has been stopped or replaced. */
+    fun updateItem(jobId: String, id: String, transform: (BatchItem) -> BatchItem) {
+        if (!_state.value.isStale(jobId)) changeItem(id, transform)
+    }
+
+    private fun changeItem(id: String?, transform: (BatchItem) -> BatchItem) =
+        _batch.update { items -> items.map { if (it.id == id) transform(it) else it } }
+
+    private fun stopBatch() = _batch.update { items ->
+        items.map {
+            if (it.status == ItemStatus.WAITING || it.status == ItemStatus.RUNNING) it.copy(status = ItemStatus.STOPPED) else it
+        }
+    }
+
+    /** The batch itself says how it went, so there's nothing else left to show. */
+    fun batchFinished(jobId: String) {
+        _state.update { if (it.isStale(jobId)) it else Snapshot() }
+    }
+
+    /** Such as "3 ready · 1 to check". */
+    fun summary(items: List<BatchItem>): String = listOf(
+        ItemStatus.DONE to "ready",
+        ItemStatus.REVIEW to "to check",
+        ItemStatus.FAILED to "failed",
+        ItemStatus.STOPPED to "stopped",
+        ItemStatus.RUNNING to "in progress",
+        ItemStatus.WAITING to "waiting",
+    ).mapNotNull { (status, label) ->
+        items.count { it.status == status }.takeIf { it > 0 }?.let { "$it $label" }
+    }.joinToString(" · ")
 
     fun reset(jobId: String, initialStage: String = "Starting…") {
         _state.value = Snapshot(
@@ -46,6 +115,7 @@ object RecreatorBus {
             stage = initialStage,
             logs = listOf("Started local 1:1 recreate job ($jobId)…"),
         )
+        _batch.value = emptyList()
     }
 
     fun resetForRerender(jobId: String, initialStage: String = "Re-rendering…") {
@@ -131,6 +201,7 @@ object RecreatorBus {
     /** Forgets the open project, for when it has been deleted. */
     fun close(projectId: String) {
         _state.update { if (it.projectId == projectId && it.status != Status.RUNNING) Snapshot() else it }
+        _batch.update { items -> items.filterNot { it.id == projectId } }
     }
 
     fun complete(
@@ -141,6 +212,10 @@ object RecreatorBus {
         refDurationSec: Double,
         jobId: String? = null,
     ) {
+        val current = _state.value
+        if (!current.isStale(jobId)) {
+            changeItem(current.projectId) { it.copy(status = ItemStatus.DONE, outputPath = outputPath, error = null) }
+        }
         _state.update { cur ->
             if (cur.isStale(jobId)) return@update cur
             cur.copy(
@@ -160,6 +235,7 @@ object RecreatorBus {
     }
 
     fun fail(message: String, jobId: String? = null) {
+        if (!_state.value.isStale(jobId)) stopBatch()
         _state.update { cur ->
             if (cur.isStale(jobId)) return@update cur
             cur.copy(
@@ -173,6 +249,7 @@ object RecreatorBus {
     }
 
     fun cancelled() {
+        stopBatch()
         _state.update { cur ->
             cur.copy(
                 status = Status.CANCELLED,
@@ -185,5 +262,6 @@ object RecreatorBus {
 
     fun updatePlan(plan: EditPlan) {
         _state.update { it.copy(plan = plan) }
+        changeItem(_state.value.projectId) { item -> item.copy(missing = plan.shots.count { it.isMissing }) }
     }
 }

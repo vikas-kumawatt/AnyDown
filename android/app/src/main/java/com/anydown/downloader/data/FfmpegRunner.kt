@@ -12,6 +12,8 @@ import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -58,6 +60,29 @@ object FfmpegRunner {
         }
     }
 
+    /**
+     * What a process prints, up to where it ends.
+     *
+     * Android closes a process's output from another thread once it exits, and a
+     * read that's waiting right then fails instead of ending. What was still to
+     * come is kept, so asking again gets it. Stopping a process also ends up here.
+     */
+    internal class Output(private val source: InputStream) : InputStream() {
+        override fun read(): Int = attempt { source.read() }
+        override fun read(b: ByteArray, off: Int, len: Int): Int = attempt { source.read(b, off, len) }
+        override fun close() = source.close()
+
+        private fun attempt(read: () -> Int): Int = try {
+            read()
+        } catch (_: IOException) {
+            try {
+                read()
+            } catch (_: IOException) {
+                -1
+            }
+        }
+    }
+
     suspend fun runFfmpeg(
         context: Context,
         jobId: String,
@@ -76,7 +101,7 @@ object FfmpegRunner {
         activeProcs[jobId] = proc
         val output = StringBuilder()
         try {
-            proc.inputStream.bufferedReader().useLines { lines ->
+            Output(proc.inputStream).bufferedReader().useLines { lines ->
                 lines.forEach { line ->
                     if (output.length < 16_000) {
                         output.append(line).append('\n')
@@ -119,10 +144,10 @@ object FfmpegRunner {
             val stderr = ByteArrayOutputStream()
             try {
                 val errThread = Thread {
-                    proc.errorStream.copyTo(stderr)
+                    Output(proc.errorStream).copyTo(stderr)
                 }
                 errThread.start()
-                proc.inputStream.copyTo(stdout)
+                Output(proc.inputStream).copyTo(stdout)
                 errThread.join(5_000)
                 val code = proc.waitFor()
                 if (code != 0) {
@@ -239,7 +264,7 @@ object FfmpegRunner {
                 }
             }
             stderrThread.start()
-            BufferedInputStream(proc.inputStream, 64 * 1024).use { input ->
+            BufferedInputStream(Output(proc.inputStream), 64 * 1024).use { input ->
                 while (count < maxFrames) {
                     val buf = ByteArray(frameBytes)
                     var read = 0

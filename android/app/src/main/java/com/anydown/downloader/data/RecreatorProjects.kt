@@ -13,6 +13,10 @@ import java.io.File
  * lets us, and ffmpeg needs a real path. That makes projects big, so the list
  * shows what each one takes up, and only the open one keeps its rendered shots.
  *
+ * Originals are kept apart from the projects, because several references cut
+ * from the same originals share one copy. It goes when the last project using
+ * it does.
+ *
  * They live outside the cache folder, which Android empties when it likes, and
  * outside cloud backup, which they would fill.
  */
@@ -31,9 +35,23 @@ object RecreatorProjects {
         val outputIsCurrent: Boolean,
     )
 
-    data class Summary(val id: String, val name: String, val shots: Int, val bytes: Long, val updatedAt: Long)
+    data class Summary(
+        val id: String,
+        val name: String,
+        val shots: Int,
+        /** What deleting it would free. */
+        val bytes: Long,
+        /** Originals that other projects use as well. */
+        val sharedBytes: Long,
+        val updatedAt: Long,
+    )
 
     private fun root(context: Context) = File(context.noBackupFilesDir, "recreator").apply { mkdirs() }
+
+    private fun originalsRoot(context: Context) = File(context.noBackupFilesDir, "recreator-originals").apply { mkdirs() }
+
+    /** Where the originals picked for one run go. */
+    fun originals(context: Context, run: String) = File(originalsRoot(context), run).apply { mkdirs() }
 
     fun dir(context: Context, id: String) = File(root(context), id).apply { mkdirs() }
     fun inputs(context: Context, id: String) = File(dir(context, id), "inputs").apply { mkdirs() }
@@ -80,36 +98,67 @@ object RecreatorProjects {
         )
     }.getOrNull()
 
+    /** How many projects use each folder of originals. */
+    private fun originalsInUse(context: Context): Map<File, Int> =
+        root(context).listFiles().orEmpty().flatMap { folder ->
+            runCatching {
+                EditPlan.fromJson(JSONObject(File(folder, FILE).readText()).getJSONObject("plan"))
+                    .sources.mapNotNull { File(it.path).parentFile }.distinct()
+            }.getOrDefault(emptyList())
+        }.groupingBy { it }.eachCount()
+
+    private fun dropUnusedOriginals(context: Context) {
+        val inUse = originalsInUse(context)
+        originalsRoot(context).listFiles().orEmpty().filter { it !in inUse }.forEach { it.deleteRecursively() }
+    }
+
+    private fun File.totalBytes() = walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
     /** Newest first. */
-    fun list(context: Context): List<Summary> =
-        root(context).listFiles().orEmpty().mapNotNull { folder ->
+    fun list(context: Context): List<Summary> {
+        val inUse = originalsInUse(context)
+        val originalsRoot = originalsRoot(context)
+        return root(context).listFiles().orEmpty().mapNotNull { folder ->
             val file = File(folder, FILE)
             val project = load(context, folder.name) ?: return@mapNotNull null
+            val (shared, own) = project.plan.sources.mapNotNull { File(it.path).parentFile }.distinct()
+                .filter { it.parentFile == originalsRoot }
+                .partition { (inUse[it] ?: 0) > 1 }
             Summary(
                 id = project.id,
                 name = project.name,
                 shots = project.plan.shots.size,
-                bytes = folder.walkTopDown().filter { it.isFile }.sumOf { it.length() },
+                bytes = folder.totalBytes() + own.sumOf { it.totalBytes() },
+                sharedBytes = shared.sumOf { it.totalBytes() },
                 updatedAt = file.lastModified(),
             )
         }.sortedByDescending { it.updatedAt }
+    }
 
+    /** Not while a run is going: its originals belong to no project until the first is matched. */
     @Synchronized
     fun delete(context: Context, id: String) {
         // Ids come from this app, but a blank one would mean every project.
-        if (id.isNotBlank()) File(root(context), id).deleteRecursively()
+        if (id.isBlank()) return
+        File(root(context), id).deleteRecursively()
+        dropUnusedOriginals(context)
+    }
+
+    fun dropSegments(context: Context, id: String) {
+        File(File(root(context), id), SEGMENTS).deleteRecursively()
     }
 
     /**
-     * Clears what nothing can use any more: rendered shots of projects other than
-     * [openId], runs that never got as far as a plan, and the cache folder that
-     * versions before 1.12 left full copies of every video in.
+     * Clears what nothing can use any more: rendered shots, runs that never got as
+     * far as a plan, originals no project uses, and the cache folder that versions
+     * before 1.12 left full copies of every video in. For before a run starts.
      */
-    fun cleanUp(context: Context, openId: String?) {
+    @Synchronized
+    fun cleanUp(context: Context) {
         File(context.cacheDir, "recreator").deleteRecursively()
-        root(context).listFiles().orEmpty().filter { it.name != openId }.forEach { folder ->
-            if (File(folder, FILE).isFile) File(folder, SEGMENTS).deleteRecursively()
-            else folder.deleteRecursively()
+        root(context).listFiles().orEmpty().forEach { folder ->
+            if (File(folder, FILE).isFile) dropSegments(context, folder.name) else folder.deleteRecursively()
         }
+        dropUnusedOriginals(context)
     }
 }

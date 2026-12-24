@@ -5,6 +5,7 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.EditPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.RenderConfig
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.SourceMeta
+import com.anydown.downloader.service.RecreatorBus.ItemStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -93,5 +94,60 @@ class RecreatorBusTest {
         assertEquals(true, RecreatorBus.state.value.hasUnrenderedChanges)
         RecreatorBus.close("p")
         assertEquals(RecreatorBus.Status.IDLE, RecreatorBus.state.value.status)
+    }
+
+    private fun startBatch() = RecreatorBus.startBatch(
+        "run", listOf("a", "b", "c").map { RecreatorBus.BatchItem(it, it, "content://$it") }, "Preparing…",
+    )
+
+    private fun item(id: String) = RecreatorBus.batch.value.first { it.id == id }
+
+    @Test
+    fun `stopping a batch keeps what's finished and says what can be done with the rest`() {
+        startBatch()
+        RecreatorBus.updateItem("run", "a") { it.copy(status = ItemStatus.DONE, isMatched = true, outputPath = "/a.mp4") }
+        RecreatorBus.updateItem("run", "b") { it.copy(status = ItemStatus.RUNNING, isMatched = true) }
+        RecreatorBus.cancelled()
+        assertEquals("1 ready · 2 stopped", RecreatorBus.summary(RecreatorBus.batch.value))
+        assertEquals(listOf("b"), RecreatorBus.batch.value.filter { it.canRender }.map { it.id })
+        assertEquals(listOf("c"), RecreatorBus.batch.value.filter { it.needsRetry }.map { it.id })
+
+        // What the stopped run was still doing when it was stopped.
+        RecreatorBus.updateItem("run", "b") { it.copy(status = ItemStatus.FAILED) }
+        RecreatorBus.batchFinished("run")
+        assertEquals(ItemStatus.STOPPED, item("b").status)
+        assertEquals(RecreatorBus.Status.CANCELLED, RecreatorBus.state.value.status)
+    }
+
+    @Test
+    fun `a batch video with shots missing can be rendered once they're fixed`() {
+        startBatch()
+        RecreatorBus.updateItem("run", "a") { it.copy(status = ItemStatus.REVIEW, isMatched = true, missing = 1) }
+        RecreatorBus.batchFinished("run")
+        assertEquals(RecreatorBus.Status.IDLE, RecreatorBus.state.value.status)
+        assertEquals(false, item("a").canRender)
+
+        RecreatorBus.open("a", "a", plan, null, null, false)
+        RecreatorBus.updatePlan(plan)
+        assertEquals(true, item("a").canRender)
+
+        RecreatorBus.startBatchRender("render", listOf("a"), "Rendering…")
+        assertEquals(ItemStatus.WAITING, item("a").status)
+    }
+
+    @Test
+    fun `rendering, deleting and starting over all show in the batch`() {
+        startBatch()
+        RecreatorBus.updateItem("run", "a") { it.copy(status = ItemStatus.REVIEW, isMatched = true) }
+        RecreatorBus.batchFinished("run")
+        RecreatorBus.open("a", "a", plan, null, null, false)
+        RecreatorBus.resetForRerender("one")
+        RecreatorBus.complete(plan, "/a.mp4", "/grid.png", 1.0, 1.0, jobId = "one")
+        assertEquals(ItemStatus.DONE to "/a.mp4", item("a").let { it.status to it.outputPath })
+
+        RecreatorBus.close("b")
+        assertEquals(listOf("a", "c"), RecreatorBus.batch.value.map { it.id })
+        RecreatorBus.reset("single")
+        assertEquals(emptyList<RecreatorBus.BatchItem>(), RecreatorBus.batch.value)
     }
 }

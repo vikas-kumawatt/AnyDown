@@ -154,6 +154,7 @@ class MainActivity : ComponentActivity() {
                 val jobs by DownloadBus.jobs.collectAsState()
                 val recState by recreatorViewModel.state.collectAsState()
                 val recJob by RecreatorBus.state.collectAsState()
+                val recBatch by RecreatorBus.batch.collectAsState()
                 var activeTab by rememberSaveable { mutableStateOf(TAB_DOWNLOAD) }
                 LaunchedEffect(requestedTab) {
                     requestedTab?.let { activeTab = it }
@@ -215,10 +216,11 @@ class MainActivity : ComponentActivity() {
                                     RecreatorScreen(
                                         state = recState,
                                         job = recJob,
+                                        batch = recBatch,
                                         engineReady = state.engineReady,
                                         canMerge = state.canMerge,
-                                        onPickRef = recreatorViewModel::setRefVideo,
-                                        onClearRef = recreatorViewModel::clearRefVideo,
+                                        onAddRefs = recreatorViewModel::addRefVideos,
+                                        onRemoveRef = recreatorViewModel::removeRefVideo,
                                         onAddOgs = recreatorViewModel::addOgVideos,
                                         onRemoveOg = recreatorViewModel::removeOgVideo,
                                         onPresetChange = recreatorViewModel::setPreset,
@@ -230,6 +232,12 @@ class MainActivity : ComponentActivity() {
                                             withStorageAccess { recreatorViewModel.startRecreate() }
                                         },
                                         onCancel = recreatorViewModel::cancelRecreate,
+                                        onRenderBatch = {
+                                            withStorageAccess { recreatorViewModel.renderBatch() }
+                                        },
+                                        onRetryBatch = {
+                                            withStorageAccess { recreatorViewModel.retryBatch() }
+                                        },
                                         onReviewFirstChange = recreatorViewModel::setReviewFirst,
                                         edit = shotEdits,
                                         onUndo = recreatorViewModel::undoEdit,
