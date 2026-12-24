@@ -148,6 +148,15 @@ class ShotMatcherTest {
     }
 
     @Test
+    fun `a shot starting just after the last one ended isn't taken for it playing on`() {
+        // Scores from real edits. The first few frames here are still the old scene.
+        assertFalse(ShotMatcher.playsOn(List(3) { 0.09f } + List(37) { 0.93f }))
+        // Here only the join is a frame out.
+        assertTrue(ShotMatcher.playsOn(listOf(0.23f, 0.98f, 0.97f, 0.98f, 0.96f, 0.98f, 0.95f)))
+        assertFalse(ShotMatcher.playsOn(List(40) { 0.8f }))
+    }
+
+    @Test
     fun `a clip playing on through a flash stays one shot`() {
         val result = match(
             meme(4.0) { x, y, t ->
@@ -182,6 +191,12 @@ class ShotMatcherTest {
         // A stray line along the bottom, which some encoders leave.
         val barred = frames { x, y, f -> if (y == 53) 36 else if (y < 6 || y >= 48) 0 else 40 + (x * 3 + f * 20) % 90 }
         assertEquals(ActiveBox(0, 140, 1920, 800), ShotMatcher.sourceBox(barred, 1920, 1080))
+
+        // A logo sitting in the bar beside the picture isn't part of the picture.
+        val logo = frames { x, y, f ->
+            if (x in 88..93 && y in 44..48) 60 + x % 2 * 150 else if (x < 8 || x >= 84) 0 else 40 + (x * 3 + y + f * 20) % 90
+        }
+        assertEquals(ActiveBox(180, 0, 1480, 1080), ShotMatcher.sourceBox(logo, 1920, 1080))
 
         val dark = frames { x, y, f -> if (f % 4 == 0 || (y > 20 && x > 30)) 20 + (x + y + f) % 40 else 0 }
         assertEquals(ActiveBox.full(1920, 1080), ShotMatcher.sourceBox(dark, 1920, 1080))

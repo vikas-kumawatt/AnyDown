@@ -360,7 +360,7 @@ class ShotMatcher(
         // Edits often just carry on through the original.
         val next = previous?.takeIf { !it.candidate.source.meta.isImage && !it.reverse }
             ?.let { carryOn(cut.shot, cut.durationSec, it) }
-        if (next != null && next.confidence > 0.9f) return next
+        if (next != null && playsOn(next.fit)) return next
         return tryAll(cut, indexed, next, autoTiming)
     }
 
@@ -853,7 +853,7 @@ class ShotMatcher(
             val full = ActiveBox.full(width, height)
             if (frames.isEmpty()) return full
             val small = frames.first()
-            val box = trimFlatBars(frames.map { Plane.of(it) })
+            val box = trimFlatBars(frames.map { Plane.of(it) }, allowLogos = true)
             // One in from each bar: a sliver of black along the edge shows up in the video.
             fun scaled(at: Int, size: Int, real: Int, inset: Int): Int =
                 if (at == 0 || at == size) at / size * real else ((at + inset) * real / size.toDouble()).roundToInt() / 2 * 2
@@ -866,20 +866,31 @@ class ShotMatcher(
             return ActiveBox(x0, y0, x1 - x0, y1 - y0)
         }
 
-        /** Trims only what is one even colour from edge to edge, all the way through. */
-        private fun trimFlatBars(planes: List<Plane>): ActiveBox {
+        /**
+         * Whether a shot is the last one carrying on, from how well each frame fits.
+         *
+         * One bad frame is only rounding at the join. A few in a row mean the edit
+         * skipped something here, however well the rest fits.
+         */
+        internal fun playsOn(fit: List<Float>): Boolean = typical(fit) > 0.9f && fit.count { it < 0.6f } <= 1
+
+        /**
+         * Trims only what is one even colour from edge to edge, all the way through.
+         * With [allowLogos], something small that never changes may sit on it.
+         */
+        private fun trimFlatBars(planes: List<Plane>, allowLogos: Boolean = false): ActiveBox {
             val w = planes.first().w
             val h = planes.first().h
-            fun even(range: Iterable<Int>, at: (Plane, Int) -> Float): Boolean {
-                var lo = Float.MAX_VALUE
-                var hi = -1f
-                for (p in planes) for (i in range) {
-                    val v = at(p, i)
-                    if (v < lo) lo = v
-                    if (v > hi) hi = v
-                    if (hi - lo > 12f) return false
-                }
-                return true
+            val lo = FloatArray(w * h) { i -> planes.minOf { it.v[i] } }
+            val hi = FloatArray(w * h) { i -> planes.maxOf { it.v[i] } }
+            // In a still picture nothing changes, so that wouldn't tell a logo apart.
+            val logos = allowLogos && lo.indices.count { hi[it] - lo[it] > 20f } > lo.size * 0.3
+            fun even(line: List<Int>): Boolean {
+                if (line.maxOf { hi[it] } - line.minOf { lo[it] } <= 12f) return true
+                if (!logos) return false
+                val shade = line.map { lo[it] }.sorted()[line.size / 2]
+                val (bar, rest) = line.partition { lo[it] >= shade - 8 && hi[it] <= shade + 8 }
+                return bar.size >= line.size * 0.7 && rest.all { hi[it] - lo[it] <= 20f }
             }
             /** How many lines from the edge are bar, going no further than [limit]. */
             fun bar(limit: Int, isEven: (Int) -> Boolean): Int {
@@ -889,10 +900,10 @@ class ShotMatcher(
             }
             val maxRows = (h * 0.45).toInt()
             val maxCols = (w * 0.45).toInt()
-            val top = bar(maxRows) { i -> even(0 until w) { p, x -> p.v[i * w + x] } }
-            val bottom = h - bar(maxRows) { i -> even(0 until w) { p, x -> p.v[(h - 1 - i) * w + x] } }
-            val left = bar(maxCols) { i -> even(top until bottom) { p, y -> p.v[y * w + i] } }
-            val right = w - bar(maxCols) { i -> even(top until bottom) { p, y -> p.v[y * w + w - 1 - i] } }
+            val top = bar(maxRows) { i -> even((0 until w).map { x -> i * w + x }) }
+            val bottom = h - bar(maxRows) { i -> even((0 until w).map { x -> (h - 1 - i) * w + x }) }
+            val left = bar(maxCols) { i -> even((top until bottom).map { y -> y * w + i }) }
+            val right = w - bar(maxCols) { i -> even((top until bottom).map { y -> y * w + w - 1 - i }) }
             return ActiveBox(left, top, right - left, bottom - top)
         }
 
