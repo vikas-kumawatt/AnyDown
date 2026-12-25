@@ -224,6 +224,20 @@ class ShotMatcherTest {
     }
 
     @Test
+    fun `the start of a clip is found from the rest of it, when a flash cuts it off`() {
+        // Too long to look at every moment of it, and the camera whips round to the scene.
+        val long = Clip(640, 360, 240.0) { x, y, t ->
+            place((t / 4).toInt() + 1, x + 3 * (1.65 - t % 4).coerceAtLeast(0.0), y, t % 4)
+        }
+        fun stain(x: Double, y: Double) = (12 * sin(9 * x + 2) * sin(8 * y + 1)).toInt()
+        val shot = match(
+            meme(2.4) { x, y, t -> long.colour(x, y, 121.35 + t).map { if (t < 0.3) it + 110 + stain(x, y) else it }.toIntArray() }, long,
+        ).shots.single()
+        shot.isAt(121.35, 123.75)
+        assertTrue("$shot", shot.confidence > 0.9)
+    }
+
+    @Test
     fun `a shot starting just after the last one ended isn't taken for it playing on`() {
         // Scores from real edits. The first few frames here are still the old scene.
         assertFalse(ShotMatcher.playsOn(List(3) { 0.09f } + List(37) { 0.93f }))
