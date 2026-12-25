@@ -49,8 +49,8 @@ New releases install over the old one and keep your data.
 **Recreate**
 - Give it a finished edit and the original footage. It finds where each shot came
   from and rebuilds the edit from the originals, without the text on top.
-- Works out speed changes, reversed and mirrored clips, freeze-frames, crops and
-  fades.
+- Works out speed changes, reversed and mirrored clips, freeze-frames, crops,
+  fades and glitch transitions.
 - The original can be a whole film.
 - Several edits of the same original can be done in one go.
 - Check and fix every shot before rendering.

@@ -131,8 +131,8 @@ text on top.
 2. Choose the quality (720p or 1080p), aspect ratio (1:1, 4:5, 3:4, 9:16, 16:9,
    4:3 or 3:2), framing, and whose sound to keep.
 3. It finds where each shot came from, including speed changes, reversed and
-   mirrored clips, freeze-frames, crops and fades, and shows each one next to the
-   reference.
+   mirrored clips, freeze-frames, crops, fades and glitch transitions, and shows
+   each one next to the reference.
 4. Fix anything that's off, then render. For each shot you can change the source,
    start time, speed, crop and effects, or split, join or remove it. Later changes
    only re-render the shots they touch.
@@ -147,7 +147,15 @@ Each shot is marked:
 | **Match** | Found, nothing to do |
 | **Check** | Found, but have a look. Either it's less certain, or the original is cropped differently and doesn't show everything the reference does |
 | **Not found** | Nothing in the originals looks like it, so it stays black. The edit may be using another clip there: add that one, or set the shot by hand |
+| **Glitch** | A glitch transition, made again on your own footage |
 | **Manual** | You set it yourself |
+
+**Glitch transitions.** A few frames of black, flat colours, or a torn or
+upside-down picture between two scenes are an effect the editor added, so they're in
+no original. The app works out what happens on each frame and does the same to the
+scene before it. The timing and colours follow the reference, but the exact
+shapes differ. **Remove glitch** in the shot's settings lets the scene play on
+instead.
 
 **Several at once.** Pick several references cut from the same originals and each
 becomes its own video. They're done one after another, and one that fails or

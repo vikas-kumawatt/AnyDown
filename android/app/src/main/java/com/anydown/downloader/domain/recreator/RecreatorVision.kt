@@ -195,7 +195,7 @@ object RecreatorVision {
      * Build a boolean ignore mask (true = likely static meme text / watermark overlay).
      * Flags pixels that remain consistently high-contrast with low temporal variance.
      */
-    fun buildTextIgnoreMask(frames: List<RgbFrame>, maxMaskRatio: Double = 0.40): BooleanArray {
+    fun buildTextIgnoreMask(frames: List<RgbFrame>, maxMaskRatio: Double = 0.40, brightOnly: Boolean = false): BooleanArray {
         val w = frames.first().width
         val h = frames.first().height
         val size = w * h
@@ -241,7 +241,7 @@ object RecreatorVision {
             val std = sqrt(varLuma[i] / n)
             val eRatio = edgeCount[i].toFloat() / n
             // Static high-edge outline + extreme bright/dark fill typical of meme text
-            if (std < 9.5f && eRatio > 0.72f && (meanLuma[i] > 185f || meanLuma[i] < 45f)) {
+            if (std < 9.5f && eRatio > 0.72f && (meanLuma[i] > 185f || !brightOnly && meanLuma[i] < 45f)) {
                 mask[i] = true
                 candidates += i
             }

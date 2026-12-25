@@ -159,9 +159,10 @@ class ShotMatcher(
         val refFps = RecreatorSampling.evenFps(ref.durationSec, budget, maxFps = ref.fps.coerceIn(10.0, 30.0))
         val refFrames = read(ref.path, REF_W, refH, refFps, 0.0, null, box, null, budget)
         if (refFrames.isEmpty()) error("Couldn't read any frames from the reference video.")
-        val mask = RecreatorVision.buildTextIgnoreMask(refFrames)
-        val maskRatio = mask.count { it }.toDouble() / mask.size
-        val cuts = findCuts(refFrames.map { Plane.of(it) }, mask, refFps)
+        val always = RecreatorVision.buildTextIgnoreMask(refFrames)
+        val cuts = findCuts(refFrames.map { Plane.of(it) }, always, refFps)
+        val masks = captionMasks(refFrames, cuts, always)
+        val maskRatio = masks.maxOf { mask -> mask.count { it }.toDouble() / mask.size }
         log(
             40f, "Found ${cuts.size} shot(s)",
             "      Found ${cuts.size} shot(s), picture=${box.w}x${box.h} @ ${box.x},${box.y}, mask=${"%.1f".format(maskRatio * 100)}%",
@@ -170,7 +171,7 @@ class ShotMatcher(
         fun cut(range: IntRange) = Cut(
             range.first / refFps,
             if (range.last == refFrames.lastIndex) max(ref.durationSec, range.first / refFps + 0.04) else (range.last + 1) / refFps,
-            RefShot(refFrames.subList(range.first, range.last + 1), mask, refFps),
+            RefShot(refFrames.subList(range.first, range.last + 1), masks[cuts.indexOfFirst { range.first in it }], refFps),
         )
         val films = indexed.filter { it.keyframesOnly }
         val been = mutableListOf<Place>()
@@ -206,6 +207,16 @@ class ShotMatcher(
                 "      Shot ${matches.size} (${"%.2f".format(cut.startSec)}s): ${describe(found)}",
             )
         }
+        // The next shot can be this one playing on, too.
+        for (i in matches.indices.reversed().drop(1)) {
+            val (cut, found) = matches[i]
+            val next = matches[i + 1].second
+            if (found?.isFound == true || next?.isFound != true || next.candidate.source.meta.isImage || next.reverse || next.freezes.isNotEmpty()) continue
+            val led = carryOn(cut.shot, cut.durationSec, next, next.startSec - cut.durationSec * next.speed)
+                ?.let { lineUp(cut.shot, cut.durationSec, it) }?.takeIf { it.isFound } ?: continue
+            matches[i] = cut to led
+            log(68f, "Matched shot ${i + 1}", "      Shot ${i + 1}, leading into the next: ${describe(led)}")
+        }
         for (i in matches.indices) matches[i] = matches[i].first to matches[i].second?.onWhole(films)
         matchParts(matches, near, films, autoTiming)
         lookCloser(matches, films, been, autoTiming)
@@ -215,12 +226,17 @@ class ShotMatcher(
             val found = rough?.takeIf { it.isFound }?.let { lineUp(cut.shot, cut.durationSec, it) }
             val joined = shots.lastOrNull()?.takeIf { found != null && !found.candidate.source.meta.isImage && continues(it, found, cut.placed(found)) }
             if (joined != null) {
-                shots[shots.lastIndex] = joined.copy(refEndSec = cut.endSec, ogEndSec = found!!.endSec)
+                // The colours come from whichever half is surer.
+                val surer = if (found!!.confidence <= joined.confidence) joined else toPlan(joined.id, cut, box, found, true, sources)
+                shots[shots.lastIndex] = surer.copy(
+                    refStartSec = joined.refStartSec, ogStartSec = joined.ogStartSec, refEndSec = cut.endSec, ogEndSec = found.endSec,
+                )
             } else {
                 shots += toPlan(shots.size, cut, box, found ?: rough, found != null, sources)
             }
         }
-        return Result(shots, box, maskRatio)
+        val filled = Glitch.fill(shots, sources, refFrames, refFps) { f -> masks[cuts.indexOfFirst { f in it }] }
+        return Result(filled, box, maskRatio)
     }
 
     private fun describe(m: Matched?): String = if (m?.isFound == true) {
@@ -674,6 +690,12 @@ class ShotMatcher(
             // Each try means decoding part of the film again.
             if (c.source.film == null && best.confidence > 0.93f) break
         }
+        if (best?.isFound == true) return best
+        for (c in shortlist.take(FILM_SHORTLIST)) {
+            currentCoroutineContext().ensureActive()
+            val m = refine(shot, cut.durationSec, c, autoTiming, thoroughly = true) ?: continue
+            if (best == null || m.rank > best.rank) best = m
+        }
         return best
     }
 
@@ -685,11 +707,12 @@ class ShotMatcher(
     }
 
     /** [previous] simply continuing, for when a flash or fast move was taken for a cut. */
-    private suspend fun carryOn(shot: RefShot, durationSec: Double, previous: Matched): Matched? {
+    private suspend fun carryOn(
+        shot: RefShot, durationSec: Double, previous: Matched, from: Double = previous.endSec,
+    ): Matched? {
         val src = previous.candidate.source
-        val from = previous.endSec
         val to = from + durationSec * previous.speed
-        if (previous.speed <= 0.01 || to > src.meta.durationSec + 0.05) return null
+        if (previous.speed <= 0.01 || from < 0 || to > src.meta.durationSec + 0.05) return null
         val (planes, times) = window(src, from, to, src.meta.fps.coerceIn(5.0, 15.0), WINDOW_FRAMES)
         if (planes.size < 2) return null
         val at = { t: Double -> from + t * previous.speed }
@@ -702,7 +725,9 @@ class ShotMatcher(
     }
 
     /** Settles the crop and timing around [c], and says how well it fits. */
-    private suspend fun refine(shot: RefShot, durationSec: Double, c: Candidate, autoTiming: Boolean): Matched? {
+    private suspend fun refine(
+        shot: RefShot, durationSec: Double, c: Candidate, autoTiming: Boolean, thoroughly: Boolean = false,
+    ): Matched? {
         val src = c.source
         val anchor = shot.times.indices.minByOrNull { abs(shot.times[it] - c.refSec) } ?: return null
 
@@ -730,30 +755,40 @@ class ShotMatcher(
             .ifEmpty { sums.indices.toList() }
             .maxByOrNull { dot(shot.vectors[anchor], shot.grid.original(sums[it], place, shot.gridMask)) } ?: 0
 
-        var place = settle(shot, listOf(anchor), listOf(sums[bestFrame(c.place)]), c.place)
-        place = settle(shot, listOf(anchor), listOf(sums[bestFrame(place)]), place)
-
-        val spread = shot.times.indices.filter { it % max(1, shot.times.size / 5) == 0 }.take(6)
-        val readings = alignTiming(shot, sums, times, place, autoTiming).map { timing ->
-            fun originalAt(i: Int) = sums[nearest(times, timing.at(shot.times[i]))]
-            // Once the times are known, several frames together pin the crop down better.
-            fun placedAt(settled: Placement): Matched {
-                val seen = shot.times.indices.map { shot.grid.original(originalAt(it), settled, shot.gridMask) }
-                return Matched(
-                    c, settled, timing.startSec, timing.endSec, timing.speed, timing.reverse, timing.freezes,
-                    seen.mapIndexed { i, v -> shot.fit(i, v) }, motionAgreement(shot.vectors, seen), timing.at,
-                )
+        suspend fun matched(near: Placement): Matched {
+            val place = settle(shot, listOf(anchor), listOf(sums[bestFrame(near)]), near)
+            val spread = shot.times.indices.filter { it % max(1, shot.times.size / 5) == 0 }.take(6)
+            val readings = alignTiming(shot, sums, times, place, autoTiming).map { timing ->
+                fun originalAt(i: Int) = sums[nearest(times, timing.at(shot.times[i]))]
+                // Once the times are known, several frames together pin the crop down better.
+                fun placedAt(settled: Placement): Matched {
+                    val seen = shot.times.indices.map { shot.grid.original(originalAt(it), settled, shot.gridMask) }
+                    return Matched(
+                        c, settled, timing.startSec, timing.endSec, timing.speed, timing.reverse, timing.freezes,
+                        seen.mapIndexed { i, v -> shot.fit(i, v) }, motionAgreement(shot.vectors, seen), timing.at,
+                    )
+                }
+                val m = placedAt(settle(shot, spread, spread.map(::originalAt), place))
+                // Frames from another scene, or a moment out in a fast move, only drag the crop away.
+                if (spread.all { m.fit[it] >= NEARLY }) m else maxOf(m, placedAt(place), compareBy { it.confidence })
             }
-            val m = placedAt(settle(shot, spread, spread.map(::originalAt), place))
-            // Frames from another scene, or a moment out in a fast move, only drag the crop away.
-            if (spread.all { m.fit[it] >= NEARLY }) m else maxOf(m, placedAt(place), compareBy { it.confidence })
+            val clever = readings.getOrNull(1) ?: return readings.first()
+            // Anything still or slow fits odd speeds nearly as well as the right one, and
+            // being half a frame out looks the same. So both get lined up exactly first.
+            val simple = lineUp(shot, durationSec, readings.first())
+            val exact = lineUp(shot, durationSec, clever)
+            // Played much faster or slower isn't the simple answer any more.
+            val margin = if (abs(simple.speed - 1) > 0.1) 1f else 0.75f
+            return if (1 - exact.confidence < (1 - simple.confidence) * margin) exact else simple
         }
-        val clever = readings.getOrNull(1) ?: return readings.first()
-        // Anything still or slow fits odd speeds nearly as well as the right one, and
-        // being half a frame out looks the same. So both get lined up exactly first.
-        val simple = lineUp(shot, durationSec, readings.first())
-        val exact = lineUp(shot, durationSec, clever)
-        return if (1 - exact.confidence < (1 - simple.confidence) * 0.75f) exact else simple
+        if (!thoroughly) return matched(settle(shot, listOf(anchor), listOf(sums[bestFrame(c.place)]), c.place))
+        // When little moves but the camera, the wrong moment can look right with the crop a bit off,
+        // and the other way round. So a few moments each get their own crop too.
+        val apart = max(1, (0.15 * fps).roundToInt())
+        return sums.indices.filter { abs(times[it] - c.atSec) <= 0.8 && it % apart == 0 }
+            .map { i -> i to settle(shot, listOf(anchor), listOf(sums[i]), c.place) }
+            .maxByOrNull { (i, p) -> dot(shot.vectors[anchor], shot.grid.original(sums[i], p, shot.gridMask)) }
+            ?.let { (_, p) -> matched(p) }
     }
 
     private fun motionAgreement(ref: List<FloatArray>, og: List<FloatArray>): Float {
@@ -795,34 +830,48 @@ class ShotMatcher(
 
         val step = (times.last() - times.first()) / (times.size - 1)
         val reach = (0.2 / step).roundToInt()
-        fun bestStart(speed: Double): Pair<Double, Double> = (-reach..reach).map { m.at(0.0) + it * step }
-            .map { it to score(it, speed) }.maxBy { (start, s) -> s - abs(start - m.at(0.0)) * 0.001 }
+        fun bestStart(speed: Double): Pair<Double, Double> {
+            // [m] may have been right about the end of the shot instead of the start.
+            val shift = (direction * (m.speed - speed) * span / step).roundToInt()
+            return (min(0, shift) - reach..max(0, shift) + reach).map { m.at(0.0) + it * step }
+                .map { it to score(it, speed) }.maxBy { (start, s) -> s - abs(start - m.at(0.0)) * 0.001 }
+        }
 
         var speed = m.speed
         var (start, best) = bestStart(speed)
         // A picture that hardly moves fits everywhere; leave those where they were.
         if (best < score(m.at(0.0), speed) + 0.0008) start = m.at(0.0)
+        val usualStart = start
+        // The colours, or something laid over it, can keep even the right frames from fitting fully.
+        val most = fits.sumOf { it.max().toDouble() } / used.size
+        fun better(s: Double): Boolean =
+            if (speed != m.speed) s > best else 1 - s < (1 - best) * 0.65 || s - best > 0.02 && most - s < (most - best) * 0.65
         for (percent in -DRIFT_STEPS..DRIFT_STEPS) {
             val other = m.speed * (1 + percent * MAX_DRIFT / DRIFT_STEPS)
             // A frame or two apart by the end isn't worth calling a speed change.
             if (abs(other - m.speed) * span < 2.9 * step) continue
             val (otherStart, s) = bestStart(other)
-            if (1 - s < (1 - best) * (if (speed == m.speed) 0.65 else 1.0)) {
+            if (better(s)) {
                 best = s
                 speed = (other * 1000).roundToInt() / 1000.0
                 start = otherStart
             }
         }
-        val at = { t: Double -> start + direction * speed * t }
-        val first = min(at(0.0), at(durationSec)).coerceIn(0.0, max(0.0, src.meta.durationSec - 0.04))
-        val last = max(at(0.0), at(durationSec)).coerceIn(first + 0.04, max(first + 0.04, src.meta.durationSec))
-        val seen = shot.times.map { t ->
-            if (t <= span) shot.grid.original(Sums(planes[nearest(times, at(t))]), m.place, shot.gridMask) else null
+        fun playing(from: Double, speed: Double): Matched {
+            val at = { t: Double -> from + direction * speed * t }
+            val first = min(at(0.0), at(durationSec)).coerceIn(0.0, max(0.0, src.meta.durationSec - 0.04))
+            val last = max(at(0.0), at(durationSec)).coerceIn(first + 0.04, max(first + 0.04, src.meta.durationSec))
+            val seen = shot.times.map { t ->
+                if (t <= span) shot.grid.original(Sums(planes[nearest(times, at(t))]), m.place, shot.gridMask) else null
+            }
+            return Matched(
+                m.candidate, m.place, first, last, speed, m.reverse, m.freezes,
+                seen.mapIndexed { i, v -> if (v == null) m.fit[i] else shot.fit(i, v) }, m.motion, at,
+            )
         }
-        return Matched(
-            m.candidate, m.place, first, last, speed, m.reverse, m.freezes,
-            seen.mapIndexed { i, v -> if (v == null) m.fit[i] else shot.fit(i, v) }, m.motion, at,
-        )
+        val usual = playing(usualStart, m.speed)
+        // A few frames that belong elsewhere can be met halfway by another speed, at the cost of all the rest.
+        return if (speed == m.speed) usual else playing(start, speed).takeIf { it.confidence > usual.confidence } ?: usual
     }
 
     /** What the match looks like in the original, a picture for each sampled reference frame. */
@@ -1082,8 +1131,8 @@ class ShotMatcher(
         private const val MAX_SPLITS = 40
         private const val MAX_ZOOM = 3.2
         private const val MAX_LINE_UP = 6.0
-        private const val MAX_DRIFT = 0.1
-        private const val DRIFT_STEPS = 10
+        private const val MAX_DRIFT = 0.15
+        private const val DRIFT_STEPS = 15
 
         /** Below this a shot counts as not being in the originals at all. */
         private const val FOUND = 0.74f
@@ -1267,6 +1316,25 @@ class ShotMatcher(
             }
             val rows = seams(h, w) { p, y, x -> p.v[y * w + x] }.map { (a, b) -> ActiveBox(0, a, w, b - a) }
             return rows.ifEmpty { seams(w, h) { p, x, y -> p.v[y * w + x] }.map { (a, b) -> ActiveBox(a, 0, b - a, h) } }
+        }
+
+        /**
+         * What to ignore in each of [cuts]: the captions there [always], and those only
+         * there for a while. What stays put while the scene behind it changes is one.
+         */
+        private fun captionMasks(frames: List<RgbFrame>, cuts: List<IntRange>, always: BooleanArray): List<BooleanArray> {
+            val across = cuts.zipWithNext { a, b ->
+                // As many from either side, or a longer shot would decide by itself.
+                val n = min(10, min(a.count(), b.count()))
+                // Dark parts of a scene often stay dark on either side.
+                RecreatorVision.buildTextIgnoreMask(
+                    listOf(a, b).flatMap { cut -> List(n) { frames[cut.first + it * cut.count() / n] } }, brightOnly = true,
+                )
+            }
+            return cuts.indices.map { i ->
+                val near = listOfNotNull(across.getOrNull(i - 1), across.getOrNull(i))
+                BooleanArray(always.size) { p -> always[p] || near.any { it[p] } }
+            }
         }
 
         /**

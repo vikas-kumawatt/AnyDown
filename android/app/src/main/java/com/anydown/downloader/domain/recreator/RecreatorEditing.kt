@@ -102,7 +102,7 @@ object RecreatorEditing {
             freezeSegments = shot.freezeSegments
                 .filter { it.refOffsetSec < at }
                 .map { it.copy(durationSec = min(it.durationSec, at - it.refOffsetSec)) },
-            effects = shot.effects.copy(fadeOut = FadeSpec()),
+            effects = shot.effects.copy(fadeOut = FadeSpec(), glitch = shot.effects.glitch.filter { it.atSec < at }),
         )
         val second = shot.copy(
             id = plan.shots.maxOf { it.id } + 1,
@@ -114,7 +114,10 @@ object RecreatorEditing {
                 val start = max(0.0, f.refOffsetSec - at)
                 if (end - start < 0.04) null else FreezeSegment(start, f.ogSec, end - start)
             },
-            effects = shot.effects.copy(fadeIn = FadeSpec()),
+            effects = shot.effects.copy(
+                fadeIn = FadeSpec(),
+                glitch = shot.effects.glitch.filter { it.atSec + it.durationSec > at }.map { it.copy(atSec = it.atSec - at) },
+            ),
         )
         return plan.copy(
             shots = plan.shots.take(index) + first + second + plan.shots.drop(index + 1),
