@@ -218,6 +218,9 @@ object RecreatorFilterBuilder {
         }
 
         args += framedVideoArgs(src, shot, cfg, vFilters, tailFilters)
+        // The app's ffmpeg forgets the rate after setpts. The last frame then has no
+        // length, and the picture gets a frame ahead of the sound at every join.
+        args += listOf("-r", f(fps))
         args += listOf("-c:v", "libx264", "-preset", cfg.preset, "-crf", cfg.crf.toString())
         args += listOf("-movflags", "+faststart", segOutPath)
         return args

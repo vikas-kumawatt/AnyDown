@@ -128,6 +128,27 @@ class ShotMatcherTest {
     }
 
     @Test
+    fun `a caption that changes partway through is ignored, and so is its colour`() {
+        // Sits on the picture itself. Another one takes over from the third shot on.
+        fun covered(x: Double, y: Double, t: Double) =
+            if (t < 4) y in 0.55..0.68 && x in 0.3..0.75 && (x * 40).toInt() % 2 == 0
+            else y in 0.62..0.85 && x in 0.28..0.8 && (x * 40).toInt() % 2 == 0
+        val result = match(Clip(640, 360, 8.0) { x, y, t ->
+            val (r, g, b) = original(x, y, listOf(11.0, 26.0, 1.0, 31.0)[(t / 2).toInt()] + t % 2)
+            val grey = (r * 0.299 + g * 0.587 + b * 0.114)
+            if (covered(x, y, t)) intArrayOf(255, 255, 255)
+            else intArrayOf(r, g, b).map { ((grey + (it - grey) * 0.3) * 0.8).toInt() }.toIntArray()
+        })
+
+        assertEquals("${result.shots}", 4, result.shots.size)
+        for ((shot, from) in result.shots.zip(listOf(11.0, 26.0, 1.0, 31.0))) {
+            shot.isAt(from, from + 2)
+            assertTrue("$shot", shot.confidence > 0.9)
+            assertTrue("$shot", shot.effects != RecreatorModels.ShotEffects())
+        }
+    }
+
+    @Test
     fun `a shot framed to show what the original cuts off is still found`() {
         val result = match(
             meme(6.0) { x, y, t ->
@@ -187,6 +208,19 @@ class ShotMatcherTest {
         val shot = match(meme(4.0) { x, y, t -> original(x, y, 10.2 + t * 1.06) }).shots.single()
         shot.isAt(10.2, 14.44)
         assertEquals(1.06, shot.speed, 0.015)
+    }
+
+    @Test
+    fun `a clip played faster is lined up even when an edit keeps it from fitting well`() {
+        // Something laid over all of it that the original doesn't have.
+        fun stain(x: Double, y: Double) = (45 * sin(9 * x + 2) * sin(8 * y + 1)).toInt()
+        // Little happens, apart from one quick move.
+        val quiet = Clip(640, 360, 12.0) { x, y, t -> scene(5, x, y, t * 0.25 + 2 * ((t - 4.2) / 0.4).coerceIn(0.0, 1.0)) }
+        val shot = match(
+            meme(5.4) { x, y, t -> quiet.colour(x, y, 2.7 + t * 1.13).map { it + stain(x, y) }.toIntArray() }, quiet,
+        ).shots.single()
+        shot.isAt(2.7, 8.8)
+        assertEquals(1.13, shot.speed, 0.015)
     }
 
     @Test

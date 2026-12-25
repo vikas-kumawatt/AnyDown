@@ -71,6 +71,15 @@ class RecreatorFilterBuilderTest {
     }
 
     @Test
+    fun `a shot says its frame rate, or the phone's ffmpeg drops a frame at every join`() {
+        val source = RecreatorModels.SourceMeta("og", "og", "/og.mp4", 1920, 1080, 24.0, 60.0, true)
+        val shot = RecreatorModels.ShotPlan(0, 0.0, 2.0, "og", 10.0, 12.0)
+        val args = RecreatorFilterBuilder.buildShotArgs(source, shot, RecreatorModels.RenderConfig(fps = 30.0), "/out.mp4", 60)
+        assertTrue("$args", args.indexOf("-r") > args.indexOf("-vf"))
+        assertEquals("30.0000", args[args.indexOf("-r") + 1])
+    }
+
+    @Test
     fun `atempoChain chains factors outside 0_5 to 2_0`() {
         assertEquals("atempo=2.0,atempo=1.5000", RecreatorFilterBuilder.atempoChain(3.0))
         assertEquals("atempo=0.5,atempo=0.5000", RecreatorFilterBuilder.atempoChain(0.25))

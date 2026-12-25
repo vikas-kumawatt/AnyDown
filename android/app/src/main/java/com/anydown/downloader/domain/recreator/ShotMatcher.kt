@@ -159,9 +159,10 @@ class ShotMatcher(
         val refFps = RecreatorSampling.evenFps(ref.durationSec, budget, maxFps = ref.fps.coerceIn(10.0, 30.0))
         val refFrames = read(ref.path, REF_W, refH, refFps, 0.0, null, box, null, budget)
         if (refFrames.isEmpty()) error("Couldn't read any frames from the reference video.")
-        val mask = RecreatorVision.buildTextIgnoreMask(refFrames)
-        val maskRatio = mask.count { it }.toDouble() / mask.size
-        val cuts = findCuts(refFrames.map { Plane.of(it) }, mask, refFps)
+        val always = RecreatorVision.buildTextIgnoreMask(refFrames)
+        val cuts = findCuts(refFrames.map { Plane.of(it) }, always, refFps)
+        val masks = captionMasks(refFrames, cuts, always)
+        val maskRatio = masks.maxOf { mask -> mask.count { it }.toDouble() / mask.size }
         log(
             40f, "Found ${cuts.size} shot(s)",
             "      Found ${cuts.size} shot(s), picture=${box.w}x${box.h} @ ${box.x},${box.y}, mask=${"%.1f".format(maskRatio * 100)}%",
@@ -170,7 +171,7 @@ class ShotMatcher(
         fun cut(range: IntRange) = Cut(
             range.first / refFps,
             if (range.last == refFrames.lastIndex) max(ref.durationSec, range.first / refFps + 0.04) else (range.last + 1) / refFps,
-            RefShot(refFrames.subList(range.first, range.last + 1), mask, refFps),
+            RefShot(refFrames.subList(range.first, range.last + 1), masks[cuts.indexOfFirst { range.first in it }], refFps),
         )
         val films = indexed.filter { it.keyframesOnly }
         val been = mutableListOf<Place>()
@@ -795,19 +796,27 @@ class ShotMatcher(
 
         val step = (times.last() - times.first()) / (times.size - 1)
         val reach = (0.2 / step).roundToInt()
-        fun bestStart(speed: Double): Pair<Double, Double> = (-reach..reach).map { m.at(0.0) + it * step }
-            .map { it to score(it, speed) }.maxBy { (start, s) -> s - abs(start - m.at(0.0)) * 0.001 }
+        fun bestStart(speed: Double): Pair<Double, Double> {
+            // [m] may have been right about the end of the shot instead of the start.
+            val shift = (direction * (m.speed - speed) * span / step).roundToInt()
+            return (min(0, shift) - reach..max(0, shift) + reach).map { m.at(0.0) + it * step }
+                .map { it to score(it, speed) }.maxBy { (start, s) -> s - abs(start - m.at(0.0)) * 0.001 }
+        }
 
         var speed = m.speed
         var (start, best) = bestStart(speed)
         // A picture that hardly moves fits everywhere; leave those where they were.
         if (best < score(m.at(0.0), speed) + 0.0008) start = m.at(0.0)
+        // The colours, or something laid over it, can keep even the right frames from fitting fully.
+        val most = fits.sumOf { it.max().toDouble() } / used.size
+        fun better(s: Double): Boolean =
+            if (speed != m.speed) s > best else 1 - s < (1 - best) * 0.65 || s - best > 0.02 && most - s < (most - best) * 0.65
         for (percent in -DRIFT_STEPS..DRIFT_STEPS) {
             val other = m.speed * (1 + percent * MAX_DRIFT / DRIFT_STEPS)
             // A frame or two apart by the end isn't worth calling a speed change.
             if (abs(other - m.speed) * span < 2.9 * step) continue
             val (otherStart, s) = bestStart(other)
-            if (1 - s < (1 - best) * (if (speed == m.speed) 0.65 else 1.0)) {
+            if (better(s)) {
                 best = s
                 speed = (other * 1000).roundToInt() / 1000.0
                 start = otherStart
@@ -1082,8 +1091,8 @@ class ShotMatcher(
         private const val MAX_SPLITS = 40
         private const val MAX_ZOOM = 3.2
         private const val MAX_LINE_UP = 6.0
-        private const val MAX_DRIFT = 0.1
-        private const val DRIFT_STEPS = 10
+        private const val MAX_DRIFT = 0.15
+        private const val DRIFT_STEPS = 15
 
         /** Below this a shot counts as not being in the originals at all. */
         private const val FOUND = 0.74f
@@ -1267,6 +1276,22 @@ class ShotMatcher(
             }
             val rows = seams(h, w) { p, y, x -> p.v[y * w + x] }.map { (a, b) -> ActiveBox(0, a, w, b - a) }
             return rows.ifEmpty { seams(w, h) { p, x, y -> p.v[y * w + x] }.map { (a, b) -> ActiveBox(a, 0, b - a, h) } }
+        }
+
+        /**
+         * What to ignore in each of [cuts]: the captions there [always], and those only
+         * there for a while. What stays put while the scene behind it changes is one.
+         */
+        private fun captionMasks(frames: List<RgbFrame>, cuts: List<IntRange>, always: BooleanArray): List<BooleanArray> {
+            val across = cuts.zipWithNext { a, b ->
+                // As many from either side, or a longer shot would decide by itself.
+                val n = min(10, min(a.count(), b.count()))
+                RecreatorVision.buildTextIgnoreMask(listOf(a, b).flatMap { cut -> List(n) { frames[cut.first + it * cut.count() / n] } })
+            }
+            return cuts.indices.map { i ->
+                val near = listOfNotNull(across.getOrNull(i - 1), across.getOrNull(i))
+                BooleanArray(always.size) { p -> always[p] || near.any { it[p] } }
+            }
         }
 
         /**
