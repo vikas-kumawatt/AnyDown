@@ -178,6 +178,45 @@ object RecreatorModels {
         }
     }
 
+    data class Rgb(val r: Int, val g: Int, val b: Int) {
+        fun toJson(): JSONArray = JSONArray(listOf(r, g, b))
+
+        companion object {
+            fun fromJson(a: JSONArray?): Rgb? = if (a == null || a.length() < 3) null else Rgb(a.getInt(0), a.getInt(1), a.getInt(2))
+        }
+    }
+
+    /** What a glitch does to the picture for a moment, from [atSec] into the shot. */
+    data class GlitchLook(
+        val atSec: Double,
+        val durationSec: Double,
+        /** With [bright], the only two colours left: this one up to a brightness of [split]. */
+        val dark: Rgb? = null,
+        val bright: Rgb? = null,
+        val split: Int = 128,
+        val upsideDown: Boolean = false,
+        val torn: Boolean = false,
+        /** Brightness, where 0 is black and 1 as it was. */
+        val light: Double = 1.0,
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("at_sec", atSec)
+            .put("duration_sec", durationSec)
+            .apply { if (dark != null) put("dark", dark.toJson()) }
+            .apply { if (bright != null) put("bright", bright.toJson()) }
+            .put("split", split)
+            .put("upside_down", upsideDown)
+            .put("torn", torn)
+            .put("light", light)
+
+        companion object {
+            fun fromJson(o: JSONObject) = GlitchLook(
+                o.getDouble("at_sec"), o.getDouble("duration_sec"), Rgb.fromJson(o.optJSONArray("dark")), Rgb.fromJson(o.optJSONArray("bright")),
+                o.optInt("split", 128), o.optBoolean("upside_down"), o.optBoolean("torn"), o.optDouble("light", 1.0),
+            )
+        }
+    }
+
     data class ShotEffects(
         val grayscale: Boolean = false,
         val sepia: Boolean = false,
@@ -189,6 +228,7 @@ object RecreatorModels {
         val vignette: Double = 0.0,
         val fadeIn: FadeSpec = FadeSpec(),
         val fadeOut: FadeSpec = FadeSpec(),
+        val glitch: List<GlitchLook> = emptyList(),
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("grayscale", grayscale)
@@ -201,6 +241,7 @@ object RecreatorModels {
             .put("vignette", vignette)
             .put("fade_in", fadeIn.toJson())
             .put("fade_out", fadeOut.toJson())
+            .put("glitch", JSONArray().apply { glitch.forEach { put(it.toJson()) } })
 
         companion object {
             fun fromJson(o: JSONObject?): ShotEffects {
@@ -218,6 +259,7 @@ object RecreatorModels {
                     vignette = o.optDouble("vignette", 0.0),
                     fadeIn = FadeSpec.fromJson(o.optJSONObject("fade_in")),
                     fadeOut = FadeSpec.fromJson(o.optJSONObject("fade_out")),
+                    glitch = o.optJSONArray("glitch").objects().map(GlitchLook::fromJson),
                 )
             }
         }
@@ -298,6 +340,9 @@ object RecreatorModels {
 
             /** Found, but the original shows less of the scene than the reference does. */
             const val PART_FOUND = "part_matched"
+
+            /** An effect the edit made, put on the scene before it. */
+            const val GLITCH = "glitch"
 
             /** From here up, a match can be taken as right without a second look. */
             const val GOOD_MATCH = 0.8

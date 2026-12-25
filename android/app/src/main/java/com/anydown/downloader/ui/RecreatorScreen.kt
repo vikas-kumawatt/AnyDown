@@ -784,6 +784,7 @@ private fun ShotEditorCard(
         if (shot.flip) add("FLIP")
         if (shot.effects.grayscale) add("B&W")
         if (shot.effects.sepia) add("SEPIA")
+        if (shot.effects.glitch.isNotEmpty()) add("GLITCH")
         if (shot.effects.fadeIn.type != "none") add("IN:${shot.effects.fadeIn.type}")
         if (shot.effects.fadeOut.type != "none") add("OUT:${shot.effects.fadeOut.type}")
     }
@@ -829,11 +830,12 @@ private fun ShotEditorCard(
                 label = when {
                     shot.isMissing -> "Not found"
                     shot.matchMethod == "manual" -> "Manual"
+                    shot.matchMethod == ShotPlan.GLITCH -> "Glitch"
                     shot.isGoodMatch -> "Match"
                     else -> "Check"
                 },
                 tone = when {
-                    shot.matchMethod == "manual" -> NoticeTone.NEUTRAL
+                    shot.matchMethod == "manual" || shot.matchMethod == ShotPlan.GLITCH -> NoticeTone.NEUTRAL
                     shot.isGoodMatch -> NoticeTone.SUCCESS
                     else -> NoticeTone.WARNING
                 },
@@ -1035,6 +1037,12 @@ private fun ShotEditorCard(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                if (shot.effects.glitch.isNotEmpty()) {
+                    GhostButton(
+                        "Remove glitch",
+                        { if (enabled) onUpdate { it.copy(matchMethod = "manual", effects = it.effects.copy(glitch = emptyList())) } },
+                    )
+                }
                 if (shot.refDurationSec >= RecreatorEditing.MIN_SPLIT_SEC) {
                     GhostButton("Split here", { if (enabled) edit.split(shot.id, offsetSec) })
                 }

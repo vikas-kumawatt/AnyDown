@@ -4,6 +4,7 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.ActiveBox
 import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.FadeSpec
+import com.anydown.downloader.domain.recreator.RecreatorModels.GlitchLook
 import com.anydown.downloader.domain.recreator.RecreatorModels.RenderConfig
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotEffects
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
@@ -155,6 +156,37 @@ object RecreatorFilterBuilder {
         return filters
     }
 
+    /** What each of [looks] does, only while it lasts, or with [atSec] just the one there for good. */
+    fun buildGlitchFilters(looks: List<GlitchLook>, atSec: Double? = null): List<String> {
+        val filters = looks.withIndex().flatMap { (i, look) ->
+            val end = look.atSec + look.durationSec
+            if (atSec != null && i != looks.indexOfLast { it.atSec <= atSec }) return@flatMap emptyList()
+            // A little early, as a frame's time can round to just before the moment it's for.
+            val only = if (atSec != null) "" else ":enable='gte(t,${f(look.atSec - 0.004)})*lt(t,${f(end - 0.004)})'"
+            buildList {
+                if (look.upsideDown) add("vflip" + only.replaceFirst(':', '='))
+                if (look.torn) {
+                    // Strips of the picture, most of them pushed sideways, differently each time.
+                    val strip = "floor(Y/H*28)"
+                    val push = "W*0.1*sin($strip*12.9+${i * 7})*gt(sin($strip*78.2+${i * 3}),-0.2)"
+                    add("geq=" + listOf("r", "g", "b").joinToString(":") { "$it='$it(mod(X+$push+W,W),Y)'" } + only)
+                }
+                if (look.dark != null && look.bright != null) {
+                    add("colorchannelmixer=" + listOf("r", "g", "b").joinToString(":") { "${it}r=.299:${it}g=.587:${it}b=.114" } + only)
+                    fun pick(dark: Int, bright: Int) = "'if(gt(val,${look.split}),$bright,$dark)'"
+                    add(
+                        "lutrgb=r=${pick(look.dark.r, look.bright.r)}:g=${pick(look.dark.g, look.bright.g)}:" +
+                            "b=${pick(look.dark.b, look.bright.b)}$only",
+                    )
+                } else if (abs(look.light - 1) > 0.15) {
+                    val scaled = "'clip(val*${f(look.light, 3)},0,255)'"
+                    add("lutrgb=r=$scaled:g=$scaled:b=$scaled$only")
+                }
+            }
+        }
+        return if (filters.isEmpty()) filters else listOf("format=gbrp") + filters
+    }
+
     fun atempoChain(speed: Double): String {
         if (speed <= 0.0) return ""
         val parts = mutableListOf<String>()
@@ -206,6 +238,7 @@ object RecreatorFilterBuilder {
             if (!isImage) add("tpad=stop_mode=clone:stop_duration=${f(shotDur + 1.0)}")
             add(if (frames != null) "trim=end_frame=$frames" else "trim=duration=${f(shotDur)}")
             add("setpts=PTS-STARTPTS")
+            addAll(buildGlitchFilters(shot.effects.glitch))
             add("format=yuv420p")
             add("setsar=1")
         }
@@ -308,7 +341,7 @@ object RecreatorFilterBuilder {
         return listOf("-y", "-hide_banner", "-loglevel", "error") + seek + listOf("-i", src.path) +
             framedVideoArgs(
                 src, shot, cfg.copy(size = PREVIEW_SIZE), before,
-                buildEffectFilters(effects, shot.refDurationSec) + "setsar=1",
+                buildEffectFilters(effects, shot.refDurationSec) + buildGlitchFilters(effects.glitch, offsetSec) + "setsar=1",
             ) + listOf("-frames:v", "1", "-pix_fmt", "rgb24", outPath)
     }
 

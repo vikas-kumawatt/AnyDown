@@ -235,7 +235,8 @@ class ShotMatcher(
                 shots += toPlan(shots.size, cut, box, found ?: rough, found != null, sources)
             }
         }
-        return Result(shots, box, maskRatio)
+        val filled = Glitch.fill(shots, sources, refFrames, refFps) { f -> masks[cuts.indexOfFirst { f in it }] }
+        return Result(filled, box, maskRatio)
     }
 
     private fun describe(m: Matched?): String = if (m?.isFound == true) {

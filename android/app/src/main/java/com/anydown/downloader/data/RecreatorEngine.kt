@@ -505,6 +505,7 @@ object RecreatorEngine {
                 if (ogSrc?.isImage != true && shot.freezeSegments.isNotEmpty()) add("FREEZE")
                 if (shot.effects.grayscale) add("B&W")
                 if (shot.effects.sepia) add("SEPIA")
+                if (shot.effects.glitch.isNotEmpty()) add("GLITCH")
                 if (shot.effects.fadeIn.type != "none") add("IN:${shot.effects.fadeIn.type}")
                 if (shot.effects.fadeOut.type != "none") add("OUT:${shot.effects.fadeOut.type}")
             }.joinToString(" ").ifBlank { "clean" }
