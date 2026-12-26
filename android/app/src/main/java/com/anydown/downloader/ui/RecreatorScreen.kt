@@ -809,7 +809,7 @@ private fun ShotEditorCard(
             }
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (shot.isMissing) {
+                    if (shot.isBlank) {
                         "Shot $number · ${"%.1f".format(shot.refDurationSec)}s"
                     } else if (isImageSource) {
                         "Shot $number · Image (${"%.1f".format(shot.refDurationSec)}s)"
@@ -829,13 +829,14 @@ private fun ShotEditorCard(
             StatusChip(
                 label = when {
                     shot.isMissing -> "Not found"
+                    shot.matchMethod == ShotPlan.BLACK -> "Black"
                     shot.matchMethod == "manual" -> "Manual"
                     shot.matchMethod == ShotPlan.GLITCH -> "Glitch"
                     shot.isGoodMatch -> "Match"
                     else -> "Check"
                 },
                 tone = when {
-                    shot.matchMethod == "manual" || shot.matchMethod == ShotPlan.GLITCH -> NoticeTone.NEUTRAL
+                    shot.matchMethod in listOf("manual", ShotPlan.GLITCH, ShotPlan.BLACK) -> NoticeTone.NEUTRAL
                     shot.isGoodMatch -> NoticeTone.SUCCESS
                     else -> NoticeTone.WARNING
                 },

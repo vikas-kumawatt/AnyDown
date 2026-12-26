@@ -182,7 +182,7 @@ object RecreatorEditing {
         return shot.retimed(startSec = start).copy(
             freezeSegments = moved,
             // Someone has now said where it's from.
-            matchMethod = if (shot.isMissing) "manual" else shot.matchMethod,
+            matchMethod = if (shot.isBlank) "manual" else shot.matchMethod,
         )
     }
 
