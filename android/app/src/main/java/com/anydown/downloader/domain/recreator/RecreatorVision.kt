@@ -196,58 +196,54 @@ object RecreatorVision {
      * Flags pixels that remain consistently high-contrast with low temporal variance.
      */
     fun buildTextIgnoreMask(frames: List<RgbFrame>, maxMaskRatio: Double = 0.40, brightOnly: Boolean = false): BooleanArray {
-        val w = frames.first().width
-        val h = frames.first().height
-        val size = w * h
-        val mask = BooleanArray(size)
-        if (frames.size < 4) return mask
-
         val step = max(1, frames.size / 20)
-        val chosen = frames.filterIndexed { idx, _ -> idx % step == 0 }.take(20)
-        val n = chosen.size
+        val finder = CaptionFinder(frames.first().width, frames.first().height, brightOnly)
+        frames.filterIndexed { idx, _ -> idx % step == 0 }.take(20).forEach(finder::add)
+        return finder.mask(maxMaskRatio)
+    }
 
-        val meanLuma = FloatArray(size)
-        val varLuma = FloatArray(size)
-        val edgeCount = IntArray(size)
+    /** Finds what [buildTextIgnoreMask] does in frames that come one at a time, so large ones needn't be kept. */
+    class CaptionFinder(private val w: Int, private val h: Int, private val brightOnly: Boolean = false) {
+        private val sum = FloatArray(w * h)
+        private val squares = FloatArray(w * h)
+        private val edgeCount = IntArray(w * h)
+        private var n = 0
 
-        for (f in chosen) {
+        fun add(f: RgbFrame) {
+            val luma = FloatArray(w * h) { f.luma(it % w, it / w) }
             for (y in 0 until h) {
                 for (x in 0 until w) {
                     val idx = y * w + x
-                    val lv = f.luma(x, y)
-                    meanLuma[idx] += lv
-                }
-            }
-        }
-        for (i in 0 until size) meanLuma[i] /= n
-
-        for (f in chosen) {
-            for (y in 0 until h) {
-                for (x in 0 until w) {
-                    val idx = y * w + x
-                    val d = f.luma(x, y) - meanLuma[idx]
-                    varLuma[idx] += d * d
+                    sum[idx] += luma[idx]
+                    squares[idx] += luma[idx] * luma[idx]
                     if (x in 1 until (w - 1) && y in 1 until (h - 1)) {
-                        val gx = abs(f.luma(x + 1, y) - f.luma(x - 1, y))
-                        val gy = abs(f.luma(x, y + 1) - f.luma(x, y - 1))
+                        val gx = abs(luma[idx + 1] - luma[idx - 1])
+                        val gy = abs(luma[idx + w] - luma[idx - w])
                         if (gx + gy > 42f) edgeCount[idx]++
                     }
                 }
             }
+            n++
         }
 
-        val candidates = ArrayList<Int>()
-        for (i in 0 until size) {
-            val std = sqrt(varLuma[i] / n)
-            val eRatio = edgeCount[i].toFloat() / n
-            // Static high-edge outline + extreme bright/dark fill typical of meme text
-            if (std < 9.5f && eRatio > 0.72f && (meanLuma[i] > 185f || !brightOnly && meanLuma[i] < 45f)) {
-                mask[i] = true
-                candidates += i
+        fun mask(maxMaskRatio: Double = 0.40): BooleanArray {
+            val size = w * h
+            val mask = BooleanArray(size)
+            if (n < 4) return mask
+            var found = 0
+            for (i in 0 until size) {
+                val mean = sum[i] / n
+                val std = sqrt(max(0f, squares[i] / n - mean * mean))
+                val eRatio = edgeCount[i].toFloat() / n
+                // Static high-edge outline + extreme bright/dark fill typical of meme text
+                if (std < 9.5f && eRatio > 0.72f && (mean > 185f || !brightOnly && mean < 45f)) {
+                    mask[i] = true
+                    found++
+                }
             }
-        }
-        // Dilate slightly by 1px to cover anti-aliased outlines
-        if (candidates.size < size * maxMaskRatio) {
+            // Too aggressive — safer to return empty mask
+            if (found >= size * maxMaskRatio) return BooleanArray(size)
+            // Dilate slightly by 1px to cover anti-aliased outlines
             val dilated = mask.copyOf()
             for (y in 1 until h - 1) {
                 for (x in 1 until w - 1) {
@@ -260,11 +256,8 @@ object RecreatorVision {
                     }
                 }
             }
-            var count = 0
-            for (b in dilated) if (b) count++
-            return if (count <= size * maxMaskRatio) dilated else mask
+            return if (dilated.count { it } <= size * maxMaskRatio) dilated else mask
         }
-        return BooleanArray(size) // Too aggressive — safer to return empty mask
     }
 
     /** Compute a crop rectangle inside (w, h) matching target aspect ratio and zoom. */

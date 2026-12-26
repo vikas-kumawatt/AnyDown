@@ -163,8 +163,10 @@ needs checking doesn't hold up the rest. The originals are copied and read only
 once.
 
 **Whole films.** An original can run for hours. The app skims it for the likeliest
-places and reads only those closely, which still takes a while on a phone. The
-phone is kept awake while it works, so you can leave the app.
+place and reads only that closely. If the edit also uses scenes from elsewhere, it
+looks through the whole film, which adds several minutes on a phone, but only once
+for all the references of that film. The phone is kept awake while it works, so you
+can leave the app.
 
 **What it can miss.** Very short, very blurry or nearly blank shots, and dark
 scenes that look like many others.
