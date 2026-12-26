@@ -43,6 +43,13 @@ class RecreatorEditingTest {
     }
 
     @Test
+    fun `scenes that flash by get one frame each`() {
+        val flashes = (0 until 20).map { shot(it, 1 + it / 30.0, 1 + (it + 1) / 30.0) }
+        val counts = RecreatorEditing.frameCounts(listOf(shot(99, 0.0, 1.0)) + flashes, 30.0)
+        assertEquals(listOf(30) + List(20) { 1 }, counts)
+    }
+
+    @Test
     fun `a shot nobody found becomes manual once it's given a time`() {
         val missing = shot(0, 0.0, 2.0).copy(matchMethod = ShotPlan.NOT_FOUND)
         assertTrue(ShotPlan.fromJson(missing.toJson()).isMissing)
