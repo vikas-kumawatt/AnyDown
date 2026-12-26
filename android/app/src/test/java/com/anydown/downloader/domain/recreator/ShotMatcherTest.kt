@@ -128,6 +128,33 @@ class ShotMatcherTest {
     }
 
     @Test
+    fun `a big caption across the middle isn't taken for the picture`() {
+        // Boxed letters, so the caption has edges as straight as a picture's.
+        fun lettering(x: Double, y: Double) = y in 0.42..0.6 && x in 0.06..0.94 && ((x * 34).toInt() % 3 != 0 || (y * 60).toInt() % 4 == 0)
+        val result = match(Clip(360, 640, 6.0) { x, y, t ->
+            if (lettering(x, y)) intArrayOf(255, 255, 255) else original(0.42 + x * 0.316, y, 11 + t % 3 + if (t < 3) 0 else 15)
+        })
+        assertEquals("${result.pictureBox}", 640.0, result.pictureBox.h.toDouble(), 20.0)
+        result.shots.first().isAt(11.0, 14.0)
+        result.shots.last().isAt(26.0, 29.0)
+    }
+
+    @Test
+    fun `a box that cuts through a moving picture is no option, one around it is`() {
+        fun frames(picture: (Int, Int, Int) -> Int) = List(8) { f ->
+            RgbFrame(90, 160, ByteArray(90 * 160 * 3) { i -> picture(i / 3 % 90, i / 3 / 90, f).toByte() })
+        }
+        fun lively(x: Int, y: Int, f: Int) = 130 + (60 * sin(x / 3.0 + f) * sin(y / 4.0 + 2 * f)).toInt()
+        fun heights(frames: List<RgbFrame>) = ShotMatcher.pictureBoxes(frames, frames.map { ShotMatcher.Plane.of(it) }).map { it.h }
+
+        val captioned = frames { x, y, f -> if (y in 66..94) (if (x % 4 < 3) 250 else 5) else lively(x, y, f) }
+        assertTrue("${heights(captioned)}", heights(captioned).all { it > 150 })
+        // Around this one is only a blur of it, which moves too.
+        val framed = frames { x, y, f -> if (y in 50..109) lively(x, y, f) else 60 + (30 * sin(x / 30.0 + f)).toInt() }
+        assertTrue("${heights(framed)}", heights(framed).any { it in 56..64 })
+    }
+
+    @Test
     fun `a caption that changes partway through is ignored, and so is its colour`() {
         // Sits on the picture itself. Another one takes over from the third shot on.
         fun covered(x: Double, y: Double, t: Double) =
@@ -285,45 +312,86 @@ class ShotMatcherTest {
         return intArrayOf(l.toInt(), (l * 0.9).toInt(), (l * 0.8).toInt())
     }
 
-    @Test
-    fun `scenes between a long film's keyframes are found without reading all of it`() {
+    /** A film of [sec], a new scene every 5 seconds but a keyframe only every 8, and a note of what's read of it. */
+    private inner class LongFilm(val sec: Double) {
         val colour = { x: Double, y: Double, t: Double -> place((t / 5).toInt() + 1, x, y, t % 5) }
-        val film = Clip(640, 360, 1500.0, colour)
-        val meta = ogMeta.copy(durationSec = 1500.0, fps = 10.0)
-        // The scene from 960 s has a keyframe. The one from 970 s doesn't, and the last isn't in the film.
-        val ref = captioned(6.0) { x, y, t ->
-            when {
-                t < 2 -> colour(x, y, 960.2 + t)
-                t < 4 -> colour(x, y, 970.5 + t - 2)
-                else -> place(9001, x, y, t - 4)
-            }
-        }
-        val source = reader(mapOf("ref" to ref, "film" to film))
         val stretches = mutableListOf<Double>()
-        val matcher = ShotMatcher({ path, w, h, fps, start, length, crop, skip, max, onFrame ->
+        var timesReadThrough = 0
+        private lateinit var source: ShotMatcher.FrameReader
+
+        private val matcher = ShotMatcher({ path, w, h, fps, start, length, crop, skip, max, onFrame ->
             if (skip == "nokey") {
-                // One every 8 seconds, each repeated until the next.
+                // Each is repeated until the next.
                 var last: RgbFrame? = null
-                for (i in 0 until minOf(max, (1500 * fps).toInt())) {
+                for (i in 0 until minOf(max, (sec * fps).toInt())) {
                     if (last == null || (i / fps / 8).toInt() != ((i - 1) / fps / 8).toInt()) {
                         source.read(path, w, h, 1.0, (i / fps / 8).toInt() * 8.0, 1.0, crop, null, 1) { last = it }
                     }
                     onFrame(last!!)
                 }
             } else {
-                if (path == "film") stretches += length ?: film.sec
+                if (path == "film" && length == null) timesReadThrough++
+                else if (path == "film") stretches += length!!
                 source.read(path, w, h, fps, start, length, crop, skip, max, onFrame)
             }
         })
-        val shots = runBlocking {
-            matcher.match(VideoMeta("ref", ref.w, ref.h, 30.0, ref.sec, true, "aac", "h264"), listOf(meta.copy(path = "film")), true)
-        }.shots
-        assertEquals("$shots", 3, shots.size)
+
+        fun match(ref: Clip): List<ShotPlan> = runBlocking {
+            source = reader(mapOf("ref" to ref, "film" to Clip(640, 360, sec, colour)))
+            matcher.match(
+                VideoMeta("ref", ref.w, ref.h, 30.0, ref.sec, true, "aac", "h264"),
+                listOf(ogMeta.copy(path = "film", durationSec = sec, fps = 10.0)), true,
+            ).shots
+        }
+    }
+
+    @Test
+    fun `scenes between a long film's keyframes are found without reading all of it`() {
+        val film = LongFilm(1500.0)
+        // The scene from 960 s has a keyframe. The one from 970 s doesn't.
+        val shots = film.match(captioned(4.0) { x, y, t -> film.colour(x, y, if (t < 2) 960.2 + t else 970.5 + t - 2) })
+        assertEquals("$shots", 2, shots.size)
         // To a frame, of which this film has 10 a second.
         shots[0].isAt(960.2, 962.2, within = 0.15)
         shots[1].isAt(970.5, 972.5, within = 0.15)
-        assertTrue("$shots", shots[2].isMissing)
-        assertTrue("$stretches", stretches.max() <= 150)
+        assertEquals(0, film.timesReadThrough)
+        assertTrue("${film.stretches}", film.stretches.max() <= 150)
+    }
+
+    @Test
+    fun `scenes from all over a long film are found, and it's read through only once`() {
+        val film = LongFilm(1300.0)
+        // Only the first has a keyframe. The last isn't in the film.
+        val shots = film.match(captioned(8.0) { x, y, t ->
+            when {
+                t < 2 -> film.colour(x, y, 960.2 + t)
+                t < 4 -> film.colour(x, y, 130.5 + t - 2)
+                t < 6 -> film.colour(x, y, 1210.4 + t - 4)
+                else -> place(9001, x, y, t - 6)
+            }
+        })
+        assertEquals("$shots", 4, shots.size)
+        shots[0].isAt(960.2, 962.2, within = 0.15)
+        shots[1].isAt(130.5, 132.5, within = 0.15)
+        shots[2].isAt(1210.4, 1212.4, within = 0.15)
+        assertTrue("$shots", shots[3].isMissing)
+
+        val others = film.match(captioned(4.0) { x, y, t -> film.colour(x, y, if (t < 2) 610.8 + t else 330.3 + t - 2) })
+        assertEquals("$others", 2, others.size)
+        others[0].isAt(610.8, 612.8, within = 0.15)
+        others[1].isAt(330.3, 332.3, within = 0.15)
+        assertEquals(1, film.timesReadThrough)
+    }
+
+    @Test
+    fun `a moment of black is a blink, a longer one isn't`() {
+        fun frames(isBlack: (Int) -> Boolean) = List(30) { f ->
+            ShotMatcher.Plane(16, 16, FloatArray(256) { if (isBlack(f)) 2f else (it * 37 + f * 5) % 200f })
+        }
+        val open = BooleanArray(256)
+        assertEquals(setOf(5, 11, 12), ShotMatcher.blinks(frames { it == 5 || it in 11..12 }, open, 30.0))
+        // Black for a while, or from the start, or to the end, is how an edit goes dark.
+        assertEquals(emptySet<Int>(), ShotMatcher.blinks(frames { it < 2 || it in 10..16 || it > 27 }, open, 30.0))
     }
 
     @Test
