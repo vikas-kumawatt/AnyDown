@@ -211,7 +211,7 @@ object RecreatorFilterBuilder {
         frames: Int? = null,
     ): List<String> {
         val fps = cfg.fps.coerceIn(12.0, 60.0)
-        if (shot.isMissing) return buildBlankArgs(shot, cfg, segOutPath, frames)
+        if (shot.isBlank) return buildBlankArgs(shot, cfg, segOutPath, frames)
         val ogStart = max(0.0, shot.ogStartSec)
         val ogEnd = max(ogStart + 0.04, shot.ogEndSec)
         val rawDur = ogEnd - ogStart
@@ -364,7 +364,7 @@ object RecreatorFilterBuilder {
      * and the caller fills the gap with silence.
      */
     fun buildShotAudioArgs(src: SourceMeta, shot: ShotPlan, durationSec: Double, outPath: String): List<String>? {
-        if (src.isImage || !src.hasAudio || shot.isMissing) return null
+        if (src.isImage || !src.hasAudio || shot.isBlank) return null
         val start = max(0.0, shot.ogStartSec)
         val speed = max(0.1, shot.speed)
         val length = if (shot.freezeSegments.isEmpty()) max(0.04, shot.ogEndSec - start) else durationSec * speed

@@ -148,6 +148,7 @@ Each shot is marked:
 | **Check** | Found, but have a look. Either it's less certain, or the original is cropped differently and doesn't show everything the reference does |
 | **Not found** | Nothing in the originals looks like it, so it stays black. The edit may be using another clip there: add that one, or set the shot by hand |
 | **Glitch** | A glitch transition, made again on your own footage |
+| **Black** | The reference is black here too |
 | **Manual** | You set it yourself |
 
 **Glitch transitions.** A few frames of black, flat colours, or a torn or
@@ -156,6 +157,10 @@ no original. The app works out what happens on each frame and does the same to t
 scene before it. The timing and colours follow the reference, but the exact
 shapes differ. **Remove glitch** in the shot's settings lets the scene play on
 instead.
+
+**Fast flashes.** When several scenes flash by, each is looked for by itself. The
+finished video has 30 frames a second, so scenes that swap faster than that can't
+all be shown.
 
 **Several at once.** Pick several references cut from the same originals and each
 becomes its own video. They're done one after another, and one that fails or

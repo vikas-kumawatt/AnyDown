@@ -509,7 +509,7 @@ object RecreatorEngine {
                 if (shot.effects.fadeIn.type != "none") add("IN:${shot.effects.fadeIn.type}")
                 if (shot.effects.fadeOut.type != "none") add("OUT:${shot.effects.fadeOut.type}")
             }.joinToString(" ").ifBlank { "clean" }
-            val ogLabel = if (shot.isMissing) "NOT FOUND" else if (ogSrc?.isImage == true) "OG IMG" else "OG ${"%.1f".format(shot.ogStartSec)}-${"%.1f".format(shot.ogEndSec)}s"
+            val ogLabel = if (shot.isMissing) "NOT FOUND" else if (shot.isBlank) "BLACK" else if (ogSrc?.isImage == true) "OG IMG" else "OG ${"%.1f".format(shot.ogStartSec)}-${"%.1f".format(shot.ogEndSec)}s"
             canvas.drawText(
                 "Shot ${i + 1} | $ogLabel | conf=${"%.2f".format(shot.confidence)} | $tags",
                 8f,
@@ -522,7 +522,7 @@ object RecreatorEngine {
             val cMid = outCursor + shot.refDurationSec / 2.0
             outCursor += shot.refDurationSec
 
-            val ogPath = ogSrc?.path?.takeUnless { shot.isMissing }
+            val ogPath = ogSrc?.path?.takeUnless { shot.isBlank }
             listOf(
                 FfmpegRunner.decodeSingleFrame(context, jobId, plan.refPath, rMid, tile, tile),
                 ogPath?.let { FfmpegRunner.decodeSingleFrame(context, jobId, it, oMid, tile, tile) },

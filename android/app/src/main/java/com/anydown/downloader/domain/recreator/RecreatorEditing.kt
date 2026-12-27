@@ -40,7 +40,8 @@ object RecreatorEditing {
         var cursor = 0.0
         var emitted = 0
         return shots.map { shot ->
-            cursor += shot.refDurationSec
+            // Its real length: refDurationSec never goes below 0.04, which is more than a frame.
+            cursor += shot.refEndSec - shot.refStartSec
             val count = max(1, (cursor * fps).roundToInt() - emitted)
             emitted += count
             count
@@ -182,7 +183,7 @@ object RecreatorEditing {
         return shot.retimed(startSec = start).copy(
             freezeSegments = moved,
             // Someone has now said where it's from.
-            matchMethod = if (shot.isMissing) "manual" else shot.matchMethod,
+            matchMethod = if (shot.isBlank) "manual" else shot.matchMethod,
         )
     }
 

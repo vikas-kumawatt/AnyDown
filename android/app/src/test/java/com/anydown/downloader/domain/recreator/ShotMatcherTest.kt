@@ -395,6 +395,88 @@ class ShotMatcherTest {
     }
 
     @Test
+    fun `black is left black, also when a scene fades into it`() {
+        val shots = match(
+            meme(5.0) { x, y, t ->
+                when {
+                    t < 1.5 -> original(x, y, 11 + t)
+                    t < 1.8 -> intArrayOf(0, 0, 0)
+                    else -> original(x, y, 21.5 + t - 1.8).map { (it * (1 - (t - 3) / 0.5).coerceIn(0.0, 1.0)).toInt() }.toIntArray()
+                }
+            },
+        ).shots
+        assertEquals("$shots", 4, shots.size)
+        shots[0].isAt(11.0, 12.5)
+        shots[2].isAt(21.5, 21.5 + shots[2].refDurationSec)
+        assertEquals("$shots", 3.4, shots[2].refEndSec, 0.15)
+        for (i in listOf(1, 3)) {
+            assertEquals("$shots", ShotPlan.BLACK, shots[i].matchMethod)
+            assertFalse("$shots", shots[i].isMissing)
+        }
+    }
+
+    @Test
+    fun `scenes flashing by a frame or two each are found one by one`() {
+        val moments = listOf(3.2, 27.1, 8.3, 36.6, 18.5, 31.2)
+        fun film(x: Double, y: Double, t: Double) = place((t / 5).toInt() + 1, x, y, t % 5)
+        val shots = match(
+            meme(4.0) { x, y, t ->
+                val flash = ((t - 2) * 15 + 1e-3).toInt()
+                when {
+                    t < 2 - 1e-3 -> film(x, y, 11 + t)
+                    flash < moments.size -> film(x, y, moments[flash])
+                    else -> film(x, y, 21.2 + t - 2)
+                }
+            },
+            Clip(640, 360, 40.0, ::film),
+        ).shots
+        assertEquals("$shots", moments.size + 2, shots.size)
+        shots.first().isAt(11.0, 13.0)
+        moments.forEachIndexed { i, at ->
+            assertEquals("$shots", 2 + i / 15.0, shots[i + 1].refStartSec, 0.01)
+            // The camera hardly moves, so one picture says little about the exact moment.
+            shots[i + 1].isAt(at, at + 1 / 15.0, within = 0.4)
+        }
+        assertEquals("$shots", 4.0, shots.last().refEndSec, 0.01)
+        assertEquals("$shots", 21.2 + 2, shots.last().ogEndSec, 0.3)
+    }
+
+    @Test
+    fun `a scene the original only cuts to halfway through is held until then`() {
+        // Sped up as well, and the camera moves in first, which the original doesn't show.
+        fun sway(seed: Int, x: Double, y: Double, t: Double) = place(seed, x + 0.1 * sin(4 * t) , y + 0.3 * t.coerceAtMost(0.0), t)
+        val late = Clip(640, 360, 20.0) { x, y, t -> sway((t / 5).toInt() + 1, x, y, t % 5) }
+        val shot = match(meme(1.6) { x, y, t -> sway(4, x, y, (t - 0.6) * 1.8) }, late).shots.single()
+        assertFalse("$shot", shot.isMissing)
+        val hold = shot.freezeSegments.single()
+        assertEquals("$shot", 0.6, hold.durationSec, 0.12)
+        assertEquals("$shot", 15.0, hold.ogSec, 0.12)
+        assertEquals("$shot", 1.8, shot.speed, 0.15)
+    }
+
+    @Test
+    fun `the end of a glitch isn't the start of the scene after it`() {
+        fun frame(light: (Int) -> Int) = RgbFrame(16, 16, ByteArray(16 * 16 * 3) { light(it / 3).toByte() })
+        val scene = List(4) { f -> frame { (it * 5 + f) % 120 } }
+        val mask = BooleanArray(256)
+        val torn = frame { if (it % 7 < 3) 120 else 0 }
+        assertTrue(ShotMatcher.isSteady(scene, mask))
+        // A last frame of the shot before isn't a glitch.
+        assertTrue(ShotMatcher.isSteady(listOf(torn) + scene, mask))
+        assertFalse(ShotMatcher.isSteady(listOf(torn, frame { 200 }) + scene, mask))
+    }
+
+    @Test
+    fun `only a run of jumps is a burst`() {
+        fun changes(vararg jumps: Int) = List(90) { if (it in jumps) 0.9 else 0.05 }
+        assertEquals(listOf(20 until 26), ShotMatcher.findBursts(changes(20, 22, 23, 26), 30.0))
+        // Three cuts, cuts further apart, and a video that never stops.
+        assertEquals(emptyList<IntRange>(), ShotMatcher.findBursts(changes(20, 22, 24), 30.0))
+        assertEquals(emptyList<IntRange>(), ShotMatcher.findBursts(changes(10, 20, 30, 40, 50), 30.0))
+        assertEquals(emptyList<IntRange>(), ShotMatcher.findBursts(changes(*IntArray(80) { it + 5 }), 30.0))
+    }
+
+    @Test
     fun `a clip fading in from black stays one shot`() {
         val result = match(
             meme(4.0) { x, y, t ->

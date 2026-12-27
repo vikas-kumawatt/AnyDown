@@ -133,7 +133,7 @@ class ShotMatcher(
     ) {
         val confidence: Float = typical(fit)
 
-        /** Too short to be sure of by itself, but it's right beside a scene that is. */
+        /** Settled already, though perhaps too short to be sure of by itself: it's right beside a scene that is. */
         var isGap = false
 
         /**
@@ -173,7 +173,7 @@ class ShotMatcher(
         val refFrames = read(ref.path, REF_W, refH, refFps, 0.0, null, box, null, budget)
         if (refFrames.isEmpty()) error("Couldn't read any frames from the reference video.")
         val always = either(RecreatorVision.buildTextIgnoreMask(refFrames), captions.within(box, ref.width, ref.height, refFrames.first()))
-        val cuts = findCuts(refFrames.map { Plane.of(it) }, always, refFps)
+        val cuts = refFrames.map { Plane.of(it) }.let { splitBlack(findCuts(it, always, refFps), it, always, refFps) }
         val masks = captionMasks(refFrames, cuts, always, captionsAcross(ref, box, cuts, refFps).map { it.within(ActiveBox.full(box.w, box.h), box.w, box.h, refFrames.first()) })
         val maskRatio = masks.maxOf { mask -> mask.count { it }.toDouble() / mask.size }
         log(
@@ -223,6 +223,7 @@ class ShotMatcher(
         }
         leadIn(matches)
         for (i in matches.indices) matches[i] = matches[i].first to matches[i].second?.onWhole(films)
+        if (films.isEmpty()) holdUntilThere(matches, pieces, autoTiming)
         if (films.isEmpty()) matchParts(matches, near, films, autoTiming)
         else {
             near = emptyList()
@@ -234,6 +235,7 @@ class ShotMatcher(
             }
             lookCloser(matches, pieces, films, films != before || films.any { it.detail == Detail.KEYFRAMES }, autoTiming)
         }
+        for (burst in bursts(ref, box)) splitBurst(burst, ref, box, matches, indexed.map { src -> films.firstOrNull { it.meta === src.meta } ?: src }, autoTiming)
 
         val shots = mutableListOf<ShotPlan>()
         for ((cut, rough) in matches) {
@@ -250,7 +252,13 @@ class ShotMatcher(
             }
         }
         val filled = Glitch.fill(shots, sources, refFrames, refFps) { f -> masks[cuts.indexOfFirst { f in it }] }
-        return Result(filled, box, maskRatio)
+        val black = matches.map { it.first }.filter { it.shot.isBlack }
+        return Result(
+            filled.map { shot ->
+                if (shot.isMissing && black.any { it.startSec == shot.refStartSec }) shot.copy(matchMethod = ShotPlan.BLACK, confidence = 1.0) else shot
+            },
+            box, maskRatio,
+        )
     }
 
     /** Finds shots that the next one is only playing on from. */
@@ -266,6 +274,48 @@ class ShotMatcher(
             if (found?.isFound == true && found.rank >= led.rank) continue
             matches[i] = cut to led
             log(68f, "Matched shot ${i + 1}", "      Shot ${i + 1}, leading into the next: ${describe(led)}")
+        }
+    }
+
+    /**
+     * Finds shots that the original only cuts to well after the reference does, by their second half.
+     *
+     * The edit may have been made from a longer version of the scene. What's there of
+     * it is right, and its first frame is the nearest there is to what came before.
+     */
+    private suspend fun holdUntilThere(matches: MutableList<Pair<Cut, Matched?>>, pieces: Set<Cut>, autoTiming: Boolean) {
+        for (i in matches.lastIndex - 1 downTo 0) {
+            val (cut, m) = matches[i]
+            val (next, there) = matches[i + 1]
+            // The part that's there was found, and the rest taken for another scene.
+            if (cut !in pieces || next !in pieces || m?.isFound == true || cut.shot.isBlack || next.part != null || cut.durationSec > MAX_WAIT) continue
+            if (there?.isFound != true || there.candidate.source.meta.isImage || there.reverse || there.freezes.isNotEmpty()) continue
+            if (!isSteady(cut.shot.frames + next.shot.frames.take(1), cut.shot.mask)) continue
+            val whole = Cut(cut.startSec, next.endSec, RefShot(cut.shot.frames + next.shot.frames, cut.shot.mask, cut.shot.fps))
+            matches[i] = whole to there.heldFor(cut.durationSec)
+            matches.removeAt(i + 1)
+            log(69f, "Matched shot ${i + 1}", "      Shot ${i + 1}, once it's there: ${describe(matches[i].second)}")
+        }
+        for ((i, match) in matches.withIndex()) {
+            val (cut, rough) = match
+            if (rough == null || rough.isFound || rough.confidence < MAYBE || rough.candidate.source.meta.isImage || rough.reverse || cut.shot.isBlack) continue
+            val middle = cut.shot.frames.size / 2
+            if (middle / cut.shot.fps < MIN_HALF) continue
+            val half = cut.from(middle)
+            val offset = half.startSec - cut.startSec
+            val near = Candidate(rough.candidate.source, rough.at(offset + half.durationSec / 2), half.durationSec / 2, rough.place, rough.confidence)
+            val there = refine(half.shot, half.durationSec, near, autoTiming, thoroughly = true)
+                ?.let { lineUp(half.shot, half.durationSec, it) }?.takeIf { it.confidence >= SURE && !it.reverse && it.freezes.isEmpty() && it.speed > 0.2 } ?: continue
+            val whole = carryOn(cut.shot, cut.durationSec, there, max(0.0, there.startSec - offset * there.speed)) ?: continue
+            // The start of what fits from there to the end, but for the odd frame.
+            val first = (whole.fit.indexOfLast { it < NEARLY } + 1).takeIf { it in 1..<whole.fit.size } ?: continue
+            val late = cut.from(cut.shot.picks[first])
+            if (late.startSec > half.startSec + 0.1 || late.startSec - cut.startSec > MAX_WAIT) continue
+            if (!isSteady(cut.shot.frames.take(cut.shot.picks[first] + 1), cut.shot.mask)) continue
+            val start = there.startSec - (half.startSec - late.startSec) * there.speed
+            val seen = carryOn(late.shot, late.durationSec, there, start) ?: continue
+            matches[i] = cut to seen.heldFor(late.startSec - cut.startSec)
+            log(69f, "Matched shot ${i + 1}", "      Shot ${i + 1}, once it's there: ${describe(matches[i].second)}")
         }
     }
 
@@ -370,13 +420,9 @@ class ShotMatcher(
         for (i in matches.indices) {
             val (cut, m) = matches[i]
             if (cut !in pieces || m?.isFound == true || cut.durationSec > MAX_GAP || cut.shot.isBlack) continue
-            fun beside(k: Int) = matches.getOrNull(k)?.second?.takeIf { it.isFound && !it.candidate.source.meta.isImage && !it.reverse && it.freezes.isEmpty() }
-            val played = listOfNotNull(
-                beside(i - 1)?.let { carryOn(cut.shot, cut.durationSec, it) },
-                beside(i + 1)?.let { carryOn(cut.shot, cut.durationSec, it, it.startSec - cut.durationSec * it.speed) },
-            ).maxByOrNull { it.confidence } ?: continue
-            matches[i] = cut to played.apply { isGap = true }
+            matches[i] = cut to (playThrough(cut, matches.getOrNull(i - 1)?.second, matches.getOrNull(i + 1)?.second) ?: continue)
         }
+        holdUntilThere(matches, pieces, autoTiming)
         // By part of the picture takes three times as long, so only next to what was found.
         val been = mutableListOf<Place>()
         repeat(MAX_LOOKS) {
@@ -390,6 +436,15 @@ class ShotMatcher(
             fun isHere(i: Int) = found(i)?.let { it.candidate.source.meta === place.film.meta && place.has(it.startSec) } == true
             matchParts(matches, listOf(read(place) ?: return@repeat), films, autoTiming) { isHere(it - 1) || isHere(it + 1) }
         }
+    }
+
+    /** A moment too short to go by, as whichever is found [before] or [after] it playing on. */
+    private suspend fun playThrough(cut: Cut, before: Matched?, after: Matched?): Matched? {
+        fun plain(m: Matched?) = m?.takeIf { it.isFound && !it.candidate.source.meta.isImage && !it.reverse && it.freezes.isEmpty() }
+        return listOfNotNull(
+            plain(before)?.let { carryOn(cut.shot, cut.durationSec, it) },
+            plain(after)?.let { carryOn(cut.shot, cut.durationSec, it, it.startSec - cut.durationSec * it.speed) },
+        ).maxByOrNull { it.confidence }?.apply { isGap = true }
     }
 
     /**
@@ -451,6 +506,14 @@ class ShotMatcher(
         return Matched(
             candidate, place, startSec, endSec, speed, reverse, listOf(FreezeSegment(0.0, startSec, sec)), fit, motion,
         ) { at(max(0.0, it - sec)) }
+    }
+
+    /** The same, with the original from [from] to [to] at hand, unless all of it already is. */
+    private suspend fun Matched.reading(from: Double, to: Double): Matched {
+        val src = candidate.source
+        val start = from.coerceAtLeast(0.0)
+        val film = (if (src.film == null) film(src.meta, src.box, start, to - start) else null) ?: return this
+        return onWhole(listOf(Indexed(src.meta, src.box, src.frames, src.times, src.detail, film)))
     }
 
     /** Lets go of the stretch of film this was found in, which is big. */
@@ -726,6 +789,179 @@ class ShotMatcher(
     }
 
     // ------------------------------------------------------------------
+    // Scenes that flash by
+    // ------------------------------------------------------------------
+
+    /** From when to when scenes flash by a frame or a few each, or two take turns. In whole frames of the output. */
+    private suspend fun bursts(ref: VideoMeta, box: ActiveBox): List<ClosedFloatingPointRange<Double>> {
+        val w = 48
+        val h = planeHeight(box, w)
+        // All of the reference's own frames, or some of the scenes wouldn't be seen.
+        val fps = ref.fps.coerceIn(10.0, 60.0)
+        val open = IntArray(w * h) { it }
+        val changes = mutableListOf<Double>()
+        var last: Plane? = null
+        reader.read(ref.path, w, h, fps, 0.0, null, box, null, Int.MAX_VALUE) { frame ->
+            val plane = Plane.of(frame)
+            // A scene fading out changes a lot for how little there's left of it.
+            changes += last?.takeIf { a -> open.sumOf { abs(a.v[it] - plane.v[it]).toDouble() } / open.size >= 5 }?.let { change(it, plane, open) } ?: 0.0
+            last = plane
+        }
+        return findBursts(changes, fps).map { (it.first / fps * OUT_FPS).roundToInt() / OUT_FPS..((it.last + 1) / fps * OUT_FPS).roundToInt() / OUT_FPS }
+    }
+
+    /**
+     * Finds each of the scenes in [burst] by itself, and puts them in [matches].
+     *
+     * Leaves it alone when they aren't in the originals. Then it's a glitch, or
+     * a clip that was never added.
+     */
+    private suspend fun splitBurst(
+        burst: ClosedFloatingPointRange<Double>, ref: VideoMeta, box: ActiveBox, matches: MutableList<Pair<Cut, Matched?>>,
+        sources: List<Indexed>, autoTiming: Boolean,
+    ) {
+        val (from, to) = burst.start to burst.endInclusive
+        val around = matches.filter { (cut, _) -> cut.endSec > from + 0.01 && cut.startSec < to - 0.01 }
+        // Halving one of these isn't as simple as the rest.
+        if (around.isEmpty() || around.any { (_, m) -> m?.isFound == true && (m.reverse || m.freezes.isNotEmpty() || m.candidate.source.meta.isImage) }) return
+        val first = around.first().first.shot
+        val mask = around.map { it.first.shot.mask }.filter { it.size == first.mask.size }.reduce(::either)
+        val w = first.frames.first().width
+        val h = first.frames.first().height
+        val open = mask.indices.filter { !mask[it] }.toIntArray()
+        if (open.isEmpty() || around.any { it.first.part != null }) return
+
+        // Two frames of the reference for each of the output when it has that many, as scenes
+        // can take turns on every one of them. Always taking the first would only show one scene.
+        val each = if (ref.fps > 1.5 * OUT_FPS) 2 else 1
+        val count = ((to - from) * OUT_FPS).roundToInt()
+        val all = read(ref.path, w, h, OUT_FPS * each, from, to - from, box, null, count * each)
+        val shown = mutableListOf<RgbFrame>()
+        for (pair in all.chunked(each)) {
+            val previous = shown.lastOrNull()?.let { Plane.of(it) }
+            shown += if (previous == null || change(previous, Plane.of(pair[0]), open) >= JUMP) pair[0] else pair.last()
+        }
+        val flashes = mutableListOf<Cut>()
+        var start = 0
+        for (i in 1..shown.size) {
+            if (i < shown.size && change(Plane.of(shown[i - 1]), Plane.of(shown[i]), open) < JUMP) continue
+            // Any scrap of less than half a frame beside them goes with the first and last.
+            val begins = if (start == 0) around.first().first.startSec.takeIf { abs(it - from) < 0.5 / OUT_FPS } else null
+            val ends = if (i == shown.size) around.last().first.endSec.takeIf { abs(it - to) < 0.5 / OUT_FPS } ?: to else null
+            flashes += Cut(begins ?: (from + start / OUT_FPS), ends ?: (from + i / OUT_FPS), RefShot(shown.subList(start, i), mask, OUT_FPS))
+            start = i
+        }
+
+        val found = HashMap<Cut, Matched>()
+        /** [flash] as [m] playing on, which started at [refSec] of the reference. */
+        suspend fun playing(flash: Cut, m: Matched, refSec: Double): Matched? =
+            carryOn(flash.shot, flash.durationSec, m, m.startSec + (flash.startSec - refSec) * m.speed)?.apply { isGap = true }
+        for ((i, near) in around.withIndex()) {
+            val (cut, m) = near
+            if (m?.isFound != true) continue
+            val here = flashes.filter { flash -> !flash.shot.isBlack && max(0, around.indexOfLast { it.first.startSec <= flash.startSec + 0.02 }) == i }
+            if (here.isEmpty()) continue
+            fun at(sec: Double) = m.startSec + (sec - cut.startSec) * m.speed
+            // Read once for all of them, as starting to read takes far longer than the few frames themselves.
+            val read = m.reading(at(here.first().startSec) - 0.3, at(here.last().endSec) + 0.3)
+            for (flash in here) playing(flash, read, cut.startSec)?.let { found[flash] = it.onWhole(listOf(m.candidate.source)).apply { isGap = true } }
+        }
+        // A fast move jumps as much from frame to frame, but is still the same scene.
+        val foreign = flashes.filter { !it.shot.isBlack && (found[it]?.confidence ?: 0f) < NEARLY }
+        // Where the scene mostly just plays on, the odd frame that doesn't is an effect.
+        if (foreign.isEmpty() || foreign.size * 4 < flashes.size) return
+        log(71f, "Looking for ${foreign.size} scenes that flash by…", "      ${foreign.size} scene(s) flash by from ${"%.2f".format(from)}s…")
+        val places = HashMap<Cut, List<Candidate>>()
+        // A closer look takes seconds each, and hardly ever finds one that nothing comes near.
+        val isRead = sources.all { it.detail == Detail.MOMENTS }
+        fun isLikely(flash: Cut) = !isRead || places[flash]?.any { it.score >= NEARLY } != false
+        // When none of just over half of them is likely, the rest needn't be looked for.
+        val many = if (foreign.size < MIN_HALVED) foreign.size else foreign.size / 2 + 1
+        for (some in foreign.indices.sortedBy { it % 2 }.map(foreign::get).chunked(many)) {
+            if (foreign.count(::isLikely) * 2 < foreign.size) return
+            val near = sources.filter { it.detail == Detail.MOMENTS }.map { flashPlaces(some, it) }
+            some.forEachIndexed { i, flash -> places[flash] = near.flatMap { it[i] } }
+        }
+        val likely = foreign.filter(::isLikely)
+        if (likely.size * 2 < foreign.size) return
+        val new = mutableMapOf<Cut, Matched>()
+        for ((i, flash) in likely.withIndex()) {
+            // Not enough of them left to make up half.
+            if ((new.size + likely.size - i) * 2 < foreign.size) return
+            // The same scene can be back a few frames later.
+            val back = new.entries.filter { flash.startSec - it.key.startSec < 0.5 }.firstNotNullOfOrNull { (other, m) ->
+                playing(flash, m, other.startSec)?.takeIf { it.confidence >= FOUND }
+            }
+            val it = back ?: tryAll(flash, sources, null, false, places[flash])?.takeIf { it.confidence >= SURE } ?: continue
+            val same = found[flash]
+            if (same != null && same.candidate.source.meta === it.candidate.source.meta && abs(same.startSec - it.startSec) < ELSEWHERE) continue
+            new[flash] = it.apply { isGap = true }
+        }
+        found += new
+        val sure = new.size
+        log(71f, "Looking for scenes that flash by…", "      Found $sure of them")
+        if (sure * 2 < foreign.size) return
+
+        val pieces = mutableListOf<Pair<Cut, Matched?>>()
+        for (flash in flashes) {
+            val m = found[flash]
+            val before = pieces.lastOrNull()
+            // Rather than a flash of black where one wasn't found, the one before it stays a little longer.
+            if (m == null && !flash.shot.isBlack && before?.second != null) {
+                val (cut, on) = before
+                val longer = Cut(cut.startSec, flash.endSec, RefShot(cut.shot.frames + flash.shot.frames, mask, OUT_FPS))
+                pieces[pieces.lastIndex] = longer to on!!.over(cut, longer).apply { isGap = true }
+            } else pieces += flash to m
+        }
+        val at = matches.indexOf(around.first())
+        val (before, after) = matches.getOrNull(at - 1)?.second to matches.getOrNull(at + around.size)?.second
+        matches.removeAll(around)
+        suspend fun rest(of: Pair<Cut, Matched?>, start: Double, end: Double, before: Matched?, after: Matched?): List<Pair<Cut, Matched?>> {
+            val (cut, m) = of
+            if (end - start < 0.5 / OUT_FPS) return emptyList()
+            val frames = cut.shot.frames
+            val i = ((start - cut.startSec) * cut.shot.fps).roundToInt().coerceIn(0, frames.lastIndex)
+            val left = Cut(start, end, RefShot(frames.subList(i, ((end - cut.startSec) * cut.shot.fps).roundToInt().coerceIn(i + 1, frames.size)), cut.shot.mask, cut.shot.fps))
+            if (m?.isFound == true) return listOf(left to m.over(cut, left))
+            return listOf(left to if (left.durationSec > MAX_GAP || left.shot.isBlack) null else playThrough(left, before, after))
+        }
+        matches.addAll(
+            at, rest(around.first(), around.first().first.startSec, from, before, pieces.first().second) + pieces +
+                rest(around.last(), to, around.last().first.endSec, pieces.last().second, after),
+        )
+    }
+
+    /** What this, found for [cut], is for [other], which overlaps it. */
+    private fun Matched.over(cut: Cut, other: Cut): Matched {
+        val from = startSec + (other.startSec - cut.startSec) * speed
+        val at = { t: Double -> from + t * speed }
+        return Matched(
+            candidate, place, from, at(other.durationSec), speed, reverse, freezes,
+            other.shot.times.map { t -> fit[cut.shot.times.indices.minBy { abs(cut.startSec + cut.shot.times[it] - other.startSec - t) }] }, motion, at,
+        )
+    }
+
+    /** Where in a [film] that's been read through each of [flashes] could be, going over it once for all of them. */
+    private suspend fun flashPlaces(flashes: List<Cut>, film: Indexed): List<List<Candidate>> = withContext(Dispatchers.Default) {
+        val templates = flashes.map { Template(it.shot.frames.first(), it.shot.mask) }
+        val quick = QUICK_ZOOMS.toList().mapNotNull { z -> templates.map { it.at(z, film.frames.w, film.frames.h, QUICK_POINTS) ?: return@mapNotNull null } }
+        val scores = film.times.indices.chunked(64).map { part -> async { part.map { glanceAll(quick, flashes.size, film.frames.plane(it), HOPELESS_FLASH) } } }.awaitAll().flatten()
+        flashes.mapIndexed { k, flash ->
+            async {
+                val zooms = ZOOMS.toList().mapNotNull { templates[k].at(it, film.frames.w, film.frames.h) }
+                val best = mutableListOf<Candidate>()
+                for (f in scores.indices.sortedByDescending { scores[it][k] }.take(LONGLIST)) {
+                    val sums = listOf(Sums(film.frames.plane(f)))
+                    val place = settle(flash.shot, listOf(0), sums, glance(zooms, film.frames.plane(f)).first)
+                    best += Candidate(film, film.times[f], 0.0, place, flash.shot.fit(0, flash.shot.grid.original(sums[0], place, flash.shot.gridMask)))
+                }
+                // Neighbours show the same moment, and are looked at along with it.
+                best.sortedByDescending { it.score }.fold(emptyList<Candidate>()) { kept, c -> if (kept.any { abs(it.atSec - c.atSec) < 1.0 }) kept else kept + c }
+            }
+        }.awaitAll()
+    }
+
+    // ------------------------------------------------------------------
     // One shot
     // ------------------------------------------------------------------
 
@@ -799,6 +1035,7 @@ class ShotMatcher(
 
     /** Finds a shot, unless [before] is better than anything in [indexed]. [previous] is where the one ahead of it was found. */
     private suspend fun matchShot(cut: Cut, indexed: List<Indexed>, previous: Matched?, autoTiming: Boolean, before: Matched? = null): Matched? {
+        if (cut.shot.isBlack) return null
         // Edits often just carry on through the original.
         val next = previous?.takeIf { !it.candidate.source.meta.isImage && !it.reverse }
             ?.let { carryOn(cut.shot, cut.durationSec, it) }
@@ -808,12 +1045,12 @@ class ShotMatcher(
         return tryAll(cut, indexed, listOfNotNull(next?.let { exactly(cut.shot, cut.durationSec, it) }, before).maxByOrNull { it.rank }, autoTiming)
     }
 
-    /** The best match for a shot anywhere in [sources], unless [before] is better. */
-    private suspend fun tryAll(cut: Cut, sources: List<Indexed>, before: Matched?, autoTiming: Boolean): Matched? {
+    /** The best match for a shot anywhere in [sources], unless [before] is better. [places] is where to look in films read through, if known. */
+    private suspend fun tryAll(cut: Cut, sources: List<Indexed>, before: Matched?, autoTiming: Boolean, places: List<Candidate>? = null): Matched? {
         val shot = cut.shot
         val (through, rest) = sources.partition { it.detail == Detail.MOMENTS }
         // Those that look best up close, and whatever the most frames agreed on.
-        val likely = through.flatMap { moments(shot, it) }.let { all -> all.sortedByDescending { it.score }.take(FILM_SHORTLIST) + all.take(1) }.distinct()
+        val likely = (places ?: through.flatMap { moments(shot, it) }).let { all -> all.sortedByDescending { it.score }.take(FILM_SHORTLIST) + all.take(1) }.distinct()
         val all = if (rest.isEmpty()) emptyList() else RecreatorVision.pickInformativeIndices(shot.frames, shot.mask, k = 3).flatMap { i ->
             val tpl = Template(shot.frames[i], shot.mask)
             rest.flatMap { src ->
@@ -841,7 +1078,7 @@ class ShotMatcher(
             // Each try means decoding part of the film again. But a whole one can have nearly the same view elsewhere.
             if (c.source.film == null && best.confidence > if (c.source.detail == Detail.MOMENTS) PERFECT else 0.93f) break
         }
-        if (best?.isFound == true) return best
+        if (best?.isFound == true || places != null) return best
         for (c in shortlist.take(FILM_SHORTLIST)) {
             currentCoroutineContext().ensureActive()
             val m = refine(shot, cut.durationSec, c, autoTiming, thoroughly = true)?.let { exactly(shot, cut.durationSec, it) } ?: continue
@@ -918,7 +1155,12 @@ class ShotMatcher(
         val src = previous.candidate.source
         val to = from + durationSec * previous.speed
         if (previous.speed <= 0.01 || from < 0 || to > src.meta.durationSec + 0.05) return null
-        val (planes, times) = window(src, from, to, src.meta.fps.coerceIn(5.0, 15.0), WINDOW_FRAMES)
+        // A moment has only a frame or two, so then every one counts.
+        val isShort = to - from < 0.3
+        val room = if (isShort) 0.15 else 0.0
+        val (planes, times) = window(
+            src, (from - room).coerceAtLeast(0.0), to + room, src.meta.fps.coerceIn(5.0, if (isShort) 60.0 else 15.0), WINDOW_FRAMES,
+        )
         if (planes.size < 2) return null
         val at = { t: Double -> from + t * previous.speed }
         val sums = planes.map { Sums(it) }
@@ -1357,11 +1599,14 @@ class ShotMatcher(
         private const val MAYBE_PART = 0.5f
         private const val MIN_HOLD = 0.06
         private const val MAX_HOLD = 0.35
+        private const val MAX_WAIT = 1.0
+        /** Half a shot of at least this long says enough to go by. */
+        private const val MIN_HALF = 0.5
         /** Below this a match in a long film could still be a lookalike. */
         private const val SURE = 0.9f
-        /** From here on it may be the right scene at the wrong moment. */
         /** Fits this well only with the right crop. */
         private const val PERFECT = 0.97f
+        /** From here on it may be the right scene at the wrong moment. */
         private const val NEARLY = 0.6f
         /** Below this, not even part of the shot is likely to be there. */
         private const val MAYBE = 0.3f
@@ -1372,6 +1617,10 @@ class ShotMatcher(
         private const val QUICK_POINTS = 140
         private const val SPREAD = 4
         private const val HOPELESS = 0.3f
+        /** A flash only counts when it fits very well, so more can be ruled out. */
+        private const val HOPELESS_FLASH = 0.5f
+        /** Going over a film takes a while however few flashes it's for, so fewer than this are looked for at once. */
+        private const val MIN_HALVED = 6
         /** How far apart, in seconds, two of a shot's frames may drift by being played a bit faster. */
         private const val NEAR_SEC = 0.6
         private const val FILM_SHORTLIST = 3
@@ -1381,6 +1630,17 @@ class ShotMatcher(
         /** Longer for an original with few frames a second, as it's their number that costs. */
         private const val LINE_UP_FRAMES = 300
         private const val MAX_BLINK = 0.11
+        /** Black for this long is a scene of its own, rather than one fading. */
+        private const val MIN_BLACK = 1.0
+        /** What's rendered. Scenes that flash by for less than a frame of it can't all be shown. */
+        private const val OUT_FPS = 30.0
+        /** A few jumps in a row, this close together, aren't cuts but an effect. */
+        private const val MIN_JUMPS = 4
+        private const val MAX_JUMP_GAP = 0.12
+        private const val MAX_BURST = 2.0
+        private const val JUMP = 0.32
+        /** Closer than this, in seconds, is only the same scene a bit earlier or later. */
+        private const val ELSEWHERE = 2.0
         private const val MAX_GAP = 0.35
         private const val MAX_DRIFT = 0.15
         private const val DRIFT_STEPS = 15
@@ -1625,18 +1885,11 @@ class ShotMatcher(
             if (n < 4) return listOf(0 until n)
             val open = mask.indices.filter { !mask[it] }.ifEmpty { mask.indices.toList() }.filterIndexed { i, _ -> i % 2 == 0 }.toIntArray()
             val spreads = FloatArray(n) { f -> spread(frames[f], open) }
-            val change = DoubleArray(n)
-            for (f in 1 until n) {
-                val a = frames[f - 1].v
-                val b = frames[f].v
-                var sum = 0f
-                for (i in open) sum += abs(a[i] - b[i])
-                change[f] = sum / open.size / ((spreads[f] + spreads[f - 1]) / 2.0 + 4.0)
-            }
+            val change = DoubleArray(n) { f -> if (f == 0) 0.0 else change(frames[f - 1], frames[f], open, spreads[f - 1], spreads[f]) }
             val least = max(2, (0.2 * fps).roundToInt())
             val cuts = mutableListOf(0)
             for (f in 1 until n) {
-                if (change[f] < 0.32) continue
+                if (change[f] < JUMP) continue
                 val near = (f - 7..f + 7).filter { it in 1 until n && it != f }.map { change[it] }.sorted()
                 // Fast motion changes a lot on every frame; a cut stands alone.
                 if (near.isNotEmpty() && change[f] < near[near.size / 2] * 3.0 + 0.12) continue
@@ -1648,6 +1901,53 @@ class ShotMatcher(
                 cuts += f
             }
             return cuts.mapIndexed { i, s -> s until (cuts.getOrNull(i + 1) ?: n) }
+        }
+
+        /** How far apart two frames are, by the contrast there is. */
+        private fun change(a: Plane, b: Plane, open: IntArray, spreadA: Float = spread(a, open), spreadB: Float = spread(b, open)): Double {
+            var sum = 0f
+            for (i in open) sum += abs(a.v[i] - b.v[i])
+            return sum / open.size / ((spreadA + spreadB) / 2.0 + 4.0)
+        }
+
+        /**
+         * Whether [frames] could all be of one scene, but for a last frame of the one before.
+         * The end of a glitch isn't, however alike they end up: that jumps on every frame.
+         */
+        internal fun isSteady(frames: List<RgbFrame>, mask: BooleanArray): Boolean {
+            val open = mask.indices.filter { !mask[it] }.toIntArray()
+            return open.isNotEmpty() && frames.map { Plane.of(it) }.zipWithNext().count { (a, b) -> change(a, b, open) >= JUMP } <= 1
+        }
+
+        /** [cuts] with any lasting black in them apart, like what's left once a scene has faded out. */
+        private fun splitBlack(cuts: List<IntRange>, frames: List<Plane>, mask: BooleanArray, fps: Double): List<IntRange> {
+            val open = mask.indices.filter { !mask[it] }.toIntArray()
+            if (open.isEmpty()) return cuts
+            val black = frames.map { isBlack(it, open) }
+            return cuts.flatMap { cut ->
+                val starts = mutableListOf(cut.first)
+                var i = cut.first
+                while (i <= cut.last) {
+                    val end = (i..cut.last).firstOrNull { black[it] != black[i] } ?: (cut.last + 1)
+                    // Without leaving scraps on either side.
+                    if (black[i] && (end - i) / fps >= MIN_BLACK) {
+                        if (i - cut.first >= 3) starts += i
+                        if (cut.last + 1 - end >= 3) starts += end
+                    }
+                    i = end
+                }
+                starts.distinct().let { s -> s.mapIndexed { k, first -> first until (s.getOrNull(k + 1) ?: (cut.last + 1)) } }
+            }
+        }
+
+        /** Where [changes] from frame to frame keep jumping: from the first jump up to the last. */
+        internal fun findBursts(changes: List<Double>, fps: Double): List<IntRange> {
+            val jumps = changes.indices.filter { changes[it] >= JUMP }
+            val runs = mutableListOf<MutableList<Int>>()
+            for (f in jumps) {
+                if (runs.isNotEmpty() && (f - runs.last().last()) / fps <= MAX_JUMP_GAP) runs.last() += f else runs += mutableListOf(f)
+            }
+            return runs.filter { it.size >= MIN_JUMPS && (it.last() - it.first()) / fps <= MAX_BURST }.map { it.first() until it.last() }
         }
 
         /** Which of [tw] x [th] pixels have any of [mask] in them. White letters spoil a dark picture even a little of them gets into. */
@@ -1693,8 +1993,10 @@ class ShotMatcher(
          * How well each of a shot's frames fits somewhere in [frame]. [templates] has them
          * all at each zoom. Going over the picture once for all of them is much quicker.
          */
-        private fun glanceAll(templates: List<List<Template.Scaled>>, count: Int, frame: Plane): FloatArray {
+        private fun glanceAll(templates: List<List<Template.Scaled>>, count: Int, frame: Plane, hopeless: Float = HOPELESS): FloatArray {
             val best = FloatArray(count) { -1f }
+            /** Those still worth comparing. */
+            val left = IntArray(count)
             val d = FloatArray(count)
             for (all in templates) {
                 val t = all.first()
@@ -1705,21 +2007,25 @@ class ShotMatcher(
                         var s = 0f
                         var ss = 0f
                         d.fill(0f)
+                        var n = count
+                        for (i in 0 until count) left[i] = i
                         fun add(points: IntRange) {
                             for (k in points) {
                                 val v = frame.v[base + offsets[k]]
                                 s += v
                                 ss += v * v
-                                for (i in 0 until count) d[i] += v * values[i][k]
+                                for (j in 0 until n) d[left[j]] += v * values[left[j]][k]
                             }
                         }
                         // Nearly everywhere is plainly wrong, which a few points are enough to tell.
                         add(0 until t.few)
                         val fewLength = sqrt(max(ss - s * s / t.few, t.few * 6f))
-                        if ((0 until count).none { d[it] - s * all[it].fewMean > HOPELESS * fewLength * all[it].fewLength }) continue
+                        n = 0
+                        for (i in 0 until count) if (d[i] - s * all[i].fewMean > hopeless * fewLength * all[i].fewLength) left[n++] = i
+                        if (n == 0) continue
                         add(t.few until offsets.size)
                         val length = sqrt(max(ss - s * s / offsets.size, offsets.size * 6f))
-                        for (i in 0 until count) best[i] = max(best[i], d[i] / length - 0.02f * (t.zoom - 1).toFloat())
+                        for (j in 0 until n) best[left[j]] = max(best[left[j]], d[left[j]] / length - 0.02f * (t.zoom - 1).toFloat())
                     }
                 }
             }
