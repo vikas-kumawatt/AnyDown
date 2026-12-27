@@ -130,6 +130,26 @@ class RecreatorVisionTest {
     }
 
     @Test
+    fun `a dark scene fading out is told from one that just gets darker`() {
+        val base = makePatternFrame(48, 48, seed = 3)
+        fun lit(share: Double) = RgbFrame(48, 48, ByteArray(base.data.size) { ((base.data[it].toInt() and 0xFF) * 0.13 * share).toInt().toByte() })
+        val fading = List(10) { lit(1.0) } + listOf(0.8, 0.6, 0.4, 0.2).map(::lit)
+        val steady = List(14) { lit(1.0) }
+        fun effects(ref: List<RgbFrame>, og: List<RgbFrame>) = RecreatorVision.detectShotEffects(ref, og, BooleanArray(48 * 48), refFps = 6.0)
+
+        val out = effects(fading, steady).fadeOut
+        assertEquals("black", out.type)
+        assertEquals(4 / 6.0, out.durationSec, 0.01)
+        assertEquals("none", effects(fading, steady).fadeIn.type)
+        assertEquals("black", effects(fading.reversed(), steady).fadeIn.type)
+
+        assertEquals("none", effects(fading, fading).fadeOut.type)
+        // The first frame of the next shot, rather than a fade.
+        assertEquals("none", effects(List(13) { lit(1.0) } + lit(0.1), steady).fadeOut.type)
+        assertEquals("none", effects(List(11) { lit(1.0) } + List(3) { lit(0.1) }, steady).fadeOut.type)
+    }
+
+    @Test
     fun `fitTimingModel rejects false freeze on moving reference frames`() {
         val nOg = 50
         val ogTimes = DoubleArray(nOg) { it * 0.1 }

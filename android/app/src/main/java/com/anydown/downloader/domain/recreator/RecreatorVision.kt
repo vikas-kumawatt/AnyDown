@@ -663,13 +663,11 @@ object RecreatorVision {
         val ogLumas = ogOrd.map(::frameMeanLuma)
         val body = refLumas.drop(refLumas.size / 3).average()
         val edgeCount = min(refLumas.size, max(4, (fps * 1.2).roundToInt()))
-        val edgeDiffs = DoubleArray(edgeCount) { i ->
-            val oi = if (ogLumas.size == 1) 0 else {
-                (i.toDouble() * (ogLumas.size - 1) / max(1, refLumas.size - 1)).roundToInt()
-                    .coerceIn(0, ogLumas.lastIndex)
-            }
-            refLumas[i] - ogLumas[oi]
-        }
+        fun ogLuma(i: Int) = ogLumas[
+            if (ogLumas.size == 1) 0
+            else (i.toDouble() * (ogLumas.size - 1) / max(1, refLumas.size - 1)).roundToInt().coerceIn(0, ogLumas.lastIndex),
+        ]
+        val edgeDiffs = DoubleArray(edgeCount) { i -> refLumas[i] - ogLuma(i) }
 
         // White flash: edge noticeably brighter than shot baseline AND matched OG
         val wThr = max(45.0, (255.0 - body) * 0.45)
@@ -691,6 +689,17 @@ object RecreatorVision {
                 edgeDiffs[k] < -16.0
             ) k++
             if (k >= 2) return FadeSpec("black", round3(min(1.5, k / fps)))
+        }
+
+        // A dark scene has too little light to lose for that, so go by how much of the original's is left.
+        val left = refLumas.indices.map { (refLumas[it] + 1) / (ogLuma(it) + 1) }
+        val usual = left.drop(left.size / 3).sorted().let { it[it.size / 2] }
+        if (left[0] < usual * 0.5 && ogLuma(0) > 5) {
+            val k = left.indexOfFirst { it >= usual * 0.9 }
+            // Bit by bit, or it's another picture.
+            if (k in 3..edgeCount && (1..k).all { (left[it] - left[it - 1]) / usual in -0.05..0.45 }) {
+                return FadeSpec("black", round3(min(1.5, k / fps)))
+            }
         }
         return FadeSpec()
     }
