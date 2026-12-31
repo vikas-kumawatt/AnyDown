@@ -376,18 +376,25 @@ object RecreatorFilterBuilder {
         )
     }
 
-    /** Joins the finished video with per-shot WAVs listed in [audioListPath]. */
-    fun buildOgAudioMuxArgs(videoOnlyPath: String, audioListPath: String, outputPath: String): List<String> = listOf(
+    /**
+     * Joins the finished video with per-shot WAVs listed in [audioListPath].
+     *
+     * Cut at [lengthSec], the video's own length, and not with -shortest: that also
+     * cuts the video when it's the sound that runs out first.
+     */
+    fun buildOgAudioMuxArgs(videoOnlyPath: String, audioListPath: String, outputPath: String, lengthSec: Double): List<String> = listOf(
         "-y", "-hide_banner", "-loglevel", "error", "-i", videoOnlyPath,
         "-f", "concat", "-safe", "0", "-i", audioListPath,
         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", outputPath,
+        "-c:a", "aac", "-b:a", "192k", "-t", f(lengthSec), "-movflags", "+faststart", outputPath,
     )
 
     /**
      * [refRanges] are the parts of the meme still in the video. Left empty, or
      * covering all of it, its audio is copied untouched; once shots have been
      * removed, their audio has to go too or everything after them is out of sync.
+     *
+     * [lengthSec] is the video's own length, see [buildOgAudioMuxArgs].
      */
     fun buildMuxArgs(
         videoOnlyPath: String,
@@ -398,6 +405,7 @@ object RecreatorFilterBuilder {
         outputPath: String,
         refRanges: List<Pair<Double, Double>> = emptyList(),
         refDurationSec: Double = 0.0,
+        lengthSec: Double,
     ): List<String> {
         val args = mutableListOf("-y", "-hide_banner", "-loglevel", "error", "-i", videoOnlyPath)
         val wholeRef = refRanges.isEmpty() ||
@@ -412,7 +420,7 @@ object RecreatorFilterBuilder {
                 "-filter_complex", "${cuts}${joined}concat=n=${refRanges.size}:v=0:a=1[aout]",
                 "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy",
                 "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
-                "-shortest", "-movflags", "+faststart", outputPath,
+                "-t", f(lengthSec), "-movflags", "+faststart", outputPath,
             )
         } else if (audioMode == AudioMode.REF && refHasAudio) {
             args += listOf("-i", refPath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy")
@@ -421,7 +429,7 @@ object RecreatorFilterBuilder {
             } else {
                 args += listOf("-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2")
             }
-            args += listOf("-shortest", "-movflags", "+faststart", outputPath)
+            args += listOf("-t", f(lengthSec), "-movflags", "+faststart", outputPath)
         } else {
             args += listOf("-c", "copy", "-movflags", "+faststart", outputPath)
         }

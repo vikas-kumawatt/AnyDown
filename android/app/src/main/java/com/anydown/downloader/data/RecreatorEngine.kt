@@ -186,8 +186,10 @@ object RecreatorEngine {
             val name = queryDisplayName(context, uri, if (mime.startsWith("image/")) "og_$idx.jpg" else "og_$idx.mp4")
             val ext = resolveSourceExtension(context, uri, name, mime)
             val local = copyUriToWork(context, uri, File(originalsDir, "og_${idx}.$ext"))
-            val meta = FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath)
-            val isImg = isImageSource(ext, mime, meta)
+            val probed = FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath)
+            val isImg = isImageSource(ext, mime, probed)
+            val shown = if (isImg) FfmpegRunner.photoSize(context, req.jobId, local.absolutePath) else null
+            val meta = if (shown != null) probed.copy(width = shown.first, height = shown.second) else probed
             val ab = if (isImg) {
                 ActiveBox.full(meta.width, meta.height)
             } else {
@@ -404,6 +406,7 @@ object RecreatorEngine {
         )
 
         val outFile = outputFile()
+        val lengthSec = frames.sum() / fps
         val useOgAudio = plan.render.audioMode == AudioMode.OG &&
             plan.shots.any { sourcesMap[it.sourceId]?.hasAudio == true }
         val muxArgs = if (useOgAudio) {
@@ -411,7 +414,7 @@ object RecreatorEngine {
             val audioList = renderOgAudio(context, jobId, plan, sourcesMap, frames.map { it / fps }, segDir) { i ->
                 onProgress(93f, "Adding original audio…", "      No usable audio for shot ${i + 1}; left silent")
             }
-            RecreatorFilterBuilder.buildOgAudioMuxArgs(videoOnly.absolutePath, audioList.absolutePath, outFile.absolutePath)
+            RecreatorFilterBuilder.buildOgAudioMuxArgs(videoOnly.absolutePath, audioList.absolutePath, outFile.absolutePath, lengthSec)
         } else {
             RecreatorFilterBuilder.buildMuxArgs(
                 videoOnlyPath = videoOnly.absolutePath,
@@ -422,6 +425,7 @@ object RecreatorEngine {
                 outputPath = outFile.absolutePath,
                 refRanges = RecreatorEditing.refRanges(plan.shots),
                 refDurationSec = plan.refDurationSec,
+                lengthSec = lengthSec,
             )
         }
         try {

@@ -7,6 +7,8 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.ActiveBox
 import com.anydown.downloader.domain.recreator.RecreatorModels.RgbFrame
 import com.anydown.downloader.domain.recreator.RecreatorModels.VideoMeta
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -15,6 +17,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 
 /**
  * Thin subprocess wrapper around the ffmpeg & ffprobe binaries already bundled
@@ -157,48 +160,108 @@ object FfmpegRunner {
                 activeProcs.remove(jobId)
             }
 
-            val root = JSONObject(stdout.toString("UTF-8"))
-            val streams = root.optJSONArray("streams")
-            var width = 0
-            var height = 0
-            var fps = 30.0
-            var videoCodec = ""
-            var hasAudio = false
-            var audioCodec = ""
-            if (streams != null) {
-                for (i in 0 until streams.length()) {
-                    val s = streams.getJSONObject(i)
-                    when (s.optString("codec_type")) {
-                        "video" -> if (width == 0) {
-                            width = s.optInt("width", 0)
-                            height = s.optInt("height", 0)
-                            videoCodec = s.optString("codec_name", "")
-                            val rRate = s.optString("avg_frame_rate", s.optString("r_frame_rate", "30/1"))
-                            fps = parseFraction(rRate).coerceIn(1.0, 120.0)
-                        }
-                        "audio" -> if (!hasAudio) {
-                            hasAudio = true
-                            audioCodec = s.optString("codec_name", "")
-                        }
+            parseProbe(stdout.toString("UTF-8"), path)
+        }
+
+    /** [json] is what ffprobe prints. The size is the one seen on screen, which is also the one ffmpeg's filters get. */
+    internal fun parseProbe(json: String, path: String): VideoMeta {
+        val root = JSONObject(json)
+        val streams = root.optJSONArray("streams")
+        var width = 0
+        var height = 0
+        var fps = 30.0
+        var videoCodec = ""
+        var hasAudio = false
+        var audioCodec = ""
+        if (streams != null) {
+            for (i in 0 until streams.length()) {
+                val s = streams.getJSONObject(i)
+                when (s.optString("codec_type")) {
+                    "video" -> if (width == 0) {
+                        width = s.optInt("width", 0)
+                        height = s.optInt("height", 0)
+                        // Phones film sideways and leave a note saying which way is up.
+                        if (isOnItsSide(s)) width = height.also { height = width }
+                        videoCodec = s.optString("codec_name", "")
+                        val rRate = s.optString("avg_frame_rate", s.optString("r_frame_rate", "30/1"))
+                        fps = parseFraction(rRate).coerceIn(1.0, 120.0)
+                    }
+                    "audio" -> if (!hasAudio) {
+                        hasAudio = true
+                        audioCodec = s.optString("codec_name", "")
                     }
                 }
             }
-            val rawDur = root.optJSONObject("format")?.optDouble("duration", 0.0) ?: 0.0
-            val duration = if (rawDur.isFinite() && rawDur > 0.0) rawDur else 0.0
-            if (width <= 0 || height <= 0) {
-                throw IllegalStateException("No valid video or image stream found in $path")
-            }
-            VideoMeta(
-                path = path,
-                width = width,
-                height = height,
-                fps = fps,
-                durationSec = duration.coerceAtLeast(0.04),
-                hasAudio = hasAudio,
-                audioCodec = audioCodec,
-                videoCodec = videoCodec,
-            )
         }
+        val rawDur = root.optJSONObject("format")?.optDouble("duration", 0.0) ?: 0.0
+        val duration = if (rawDur.isFinite() && rawDur > 0.0) rawDur else 0.0
+        if (width <= 0 || height <= 0) {
+            throw IllegalStateException("No valid video or image stream found in $path")
+        }
+        return VideoMeta(
+            path = path,
+            width = width,
+            height = height,
+            fps = fps,
+            durationSec = duration.coerceAtLeast(0.04),
+            hasAudio = hasAudio,
+            audioCodec = audioCodec,
+            videoCodec = videoCodec,
+        )
+    }
+
+    private fun isOnItsSide(stream: JSONObject): Boolean {
+        val sideData = stream.optJSONArray("side_data_list")
+        val degrees = (0 until (sideData?.length() ?: 0))
+            .firstNotNullOfOrNull { i -> sideData?.optJSONObject(i)?.optDouble("rotation")?.takeIf { it.isFinite() } }
+            ?: stream.optJSONObject("tags")?.optDouble("rotate")?.takeIf { it.isFinite() }
+            ?: return false
+        return (degrees / 90).roundToInt() % 2 != 0
+    }
+
+    /**
+     * A photo's width and height as shown, or null if it can't be read.
+     *
+     * ffprobe leaves out which way up a photo goes, so this decodes it and looks.
+     */
+    suspend fun photoSize(context: Context, jobId: String, path: String): Pair<Int, Int>? = withContext(Dispatchers.IO) {
+        YtDlpSource.ensureInitialised(context)
+        val pb = ProcessBuilder(listOf(ffmpegBinary(context).absolutePath) + photoSizeArgs(path))
+        buildEnv(context, pb)
+        pb.redirectErrorStream(false)
+        val proc = pb.start()
+        activeProcs[jobId] = proc
+        try {
+            val errors = Thread { runCatching { Output(proc.errorStream).readBytes() } }.apply { start() }
+            // The size is written before the picture, which nobody needs.
+            val size = Output(proc.inputStream).use { ppmSize(it) }
+            errors.join(3_000)
+            proc.waitFor()
+            size
+        } finally {
+            activeProcs.remove(jobId)
+        }
+    }
+
+    internal fun photoSizeArgs(path: String) =
+        listOf("-hide_banner", "-loglevel", "error", "-i", path, "-frames:v", "1", "-c:v", "ppm", "-f", "image2pipe", "pipe:1")
+
+    /** The width and height a PPM picture starts with: "P6 640 360 255". */
+    internal fun ppmSize(input: InputStream): Pair<Int, Int>? {
+        val start = StringBuilder()
+        while (start.length < 40) {
+            val c = input.read()
+            if (c < 0) break
+            start.append(c.toChar())
+            val words = start.split(Regex("\\s+"))
+            if (words.size > 3) {
+                val w = words[1].toIntOrNull()?.takeIf { it > 0 } ?: return null
+                val h = words[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
+                return if (words[0] == "P6") w to h else null
+            }
+        }
+        return null
+    }
 
     /**
      * Decodes frames straight from ffmpeg's stdout and hands them over one by one,
@@ -206,6 +269,9 @@ object FfmpegRunner {
      *
      * With an [fps], frame `i` is what's on screen at [startSec] + i / fps.
      * [skipFrame] is ffmpeg's -skip_frame: "nokey" or "noref".
+     *
+     * Throws if ffmpeg failed without a single frame. A damaged file that gives some
+     * is still worth using.
      */
     suspend fun readFrames(
         context: Context,
@@ -254,35 +320,55 @@ object FfmpegRunner {
         val proc = pb.start()
         activeProcs[jobId] = proc
 
-        val frameBytes = outW * outH * 3
-        var count = 0
-        try {
-            val stderrThread = Thread {
-                runCatching {
-                    val err = proc.errorStream.readBytes().toString(Charsets.UTF_8)
-                    if (err.isNotBlank()) Log.d(TAG, "readFrames stderr: ${err.take(300)}")
-                }
-            }
-            stderrThread.start()
-            BufferedInputStream(Output(proc.inputStream), 64 * 1024).use { input ->
-                while (count < maxFrames) {
-                    val buf = ByteArray(frameBytes)
-                    var read = 0
-                    while (read < frameBytes) {
-                        val n = input.read(buf, read, frameBytes - read)
-                        if (n <= 0) break
-                        read += n
-                    }
-                    if (read < frameBytes) break
-                    onFrame(RgbFrame(outW, outH, buf))
-                    count++
-                }
-            }
-            stderrThread.join(3_000)
-            proc.waitFor()
+        val done = try {
+            collectFrames(proc, outW, outH, maxFrames, onFrame)
         } finally {
             activeProcs.remove(jobId)
         }
+        if (done.errors.isNotBlank()) Log.d(TAG, "readFrames stderr: ${done.errors.take(300)}")
+        // Stopping kills ffmpeg, which looks like any other failure.
+        currentCoroutineContext().ensureActive()
+        done.failure(startSec)?.let { throw IOException(it) }
+    }
+
+    internal class Decoded(val frames: Int, val exitCode: Int, val errors: String) {
+        /** Why there's nothing to show for it, or null if all is well. */
+        fun failure(startSec: Double): String? {
+            if (frames > 0 || exitCode == 0) return null
+            // Some versions of ffmpeg call it an error to be asked for a moment after the end.
+            if (startSec > 0 && "before EOF" in errors && !REAL_ERROR.containsMatchIn(errors)) return null
+            val said = errors.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
+            return "Couldn't read this video. It may be damaged, or in a format this phone can't open." +
+                if (said.isEmpty()) "" else " (${said.take(200)})"
+        }
+    }
+
+    private val REAL_ERROR = Regex("filter|opening input|no such file", RegexOption.IGNORE_CASE)
+
+    internal fun collectFrames(proc: Process, outW: Int, outH: Int, maxFrames: Int, onFrame: (RgbFrame) -> Unit): Decoded {
+        val frameBytes = outW * outH * 3
+        var count = 0
+        var errors = ""
+        val stderrThread = Thread {
+            runCatching { errors = Output(proc.errorStream).readBytes().toString(Charsets.UTF_8) }
+        }
+        stderrThread.start()
+        BufferedInputStream(Output(proc.inputStream), 64 * 1024).use { input ->
+            while (count < maxFrames) {
+                val buf = ByteArray(frameBytes)
+                var read = 0
+                while (read < frameBytes) {
+                    val n = input.read(buf, read, frameBytes - read)
+                    if (n <= 0) break
+                    read += n
+                }
+                if (read < frameBytes) break
+                onFrame(RgbFrame(outW, outH, buf))
+                count++
+            }
+        }
+        stderrThread.join(3_000)
+        return Decoded(count, proc.waitFor(), errors)
     }
 
     /** Decode a single frame at [tSec] into an RGB24 buffer (used for verify_grid.png). */
@@ -295,7 +381,11 @@ object FfmpegRunner {
         outH: Int,
     ): RgbFrame? {
         var frame: RgbFrame? = null
-        readFrames(context, jobId, path, outW, outH, startSec = tSec.coerceAtLeast(0.0)) { frame = it }
+        try {
+            readFrames(context, jobId, path, outW, outH, startSec = tSec.coerceAtLeast(0.0)) { frame = it }
+        } catch (e: IOException) {
+            Log.w(TAG, "no frame at $tSec", e)
+        }
         return frame
     }
 

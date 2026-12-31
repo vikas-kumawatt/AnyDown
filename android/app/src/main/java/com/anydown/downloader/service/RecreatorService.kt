@@ -68,6 +68,8 @@ class RecreatorService : Service() {
         private const val EXTRA_NAMES = "names"
         private const val EXTRA_PROJECT_IDS = "projectIds"
 
+        private const val NO_MEMORY = "This phone ran out of memory on that one. A shorter original, cut to the part you need, usually works."
+
         /** Longer than any run Android allows; only there in case one hangs. */
         private const val MAX_AWAKE_MS = 12 * 60 * 60 * 1000L
 
@@ -322,6 +324,8 @@ class RecreatorService : Service() {
                 // Stopping kills ffmpeg, which looks like any other failure.
                 currentCoroutineContext().ensureActive()
                 RecreatorBus.updateItem(jobId, id) { it.copy(status = ItemStatus.FAILED, error = e.message ?: "Something went wrong.") }
+            } catch (_: OutOfMemoryError) {
+                RecreatorBus.updateItem(jobId, id) { it.copy(status = ItemStatus.FAILED, error = NO_MEMORY) }
             }
         }
         RecreatorBus.batchFinished(jobId)
@@ -364,6 +368,10 @@ class RecreatorService : Service() {
                 currentCoroutineContext().ensureActive()
                 RecreatorBus.fail(e.message ?: failMessage, jobId)
                 notifyResult(jobId, failMessage, e.message.orEmpty())
+            } catch (_: OutOfMemoryError) {
+                // By now whatever filled it has been let go, and the app is fine.
+                RecreatorBus.fail(NO_MEMORY, jobId)
+                notifyResult(jobId, failMessage, NO_MEMORY)
             } finally {
                 withContext(NonCancellable + Dispatchers.Main) {
                     // Only the current job may stop the service. One that was

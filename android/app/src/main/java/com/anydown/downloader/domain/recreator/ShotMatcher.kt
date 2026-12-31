@@ -173,7 +173,7 @@ class ShotMatcher(
         val refFrames = read(ref.path, REF_W, refH, refFps, 0.0, null, box, null, budget)
         if (refFrames.isEmpty()) error("Couldn't read any frames from the reference video.")
         val always = either(RecreatorVision.buildTextIgnoreMask(refFrames), captions.within(box, ref.width, ref.height, refFrames.first()))
-        val cuts = refFrames.map { Plane.of(it) }.let { splitBlack(findCuts(it, always, refFps), it, always, refFps) }
+        val cuts = Made(refFrames.size) { Plane.of(refFrames[it]) }.let { splitBlack(findCuts(it, always, refFps), it, always, refFps) }
         val masks = captionMasks(refFrames, cuts, always, captionsAcross(ref, box, cuts, refFps).map { it.within(ActiveBox.full(box.w, box.h), box.w, box.h, refFrames.first()) })
         val maskRatio = masks.maxOf { mask -> mask.count { it }.toDouble() / mask.size }
         log(
@@ -333,7 +333,7 @@ class ShotMatcher(
 
     /** As much as fits in memory, with [sec] in the middle. */
     private fun placeAround(film: Indexed, sec: Double): Place {
-        val length = min(MAX_STRETCH_SEC, STRETCH_BYTES / (filmFps(film.meta) * FINE_W * planeHeight(film.box, FINE_W)))
+        val length = min(MAX_STRETCH_SEC, budget(STRETCH_BYTES) / (filmFps(film.meta) * FINE_W * planeHeight(film.box, FINE_W)))
         return Place(film, (sec - length / 2).coerceIn(0.0, max(0.0, film.meta.durationSec - length)), length)
     }
 
@@ -491,7 +491,7 @@ class ShotMatcher(
         val at = shot.times.map(m.at)
         val (planes, times) = window(src, (at.min() - 0.1).coerceAtLeast(0.0), at.max() + 0.1, src.meta.fps.coerceIn(10.0, 60.0), 300)
         if (planes.size < 2) return m
-        val og = at.map { Sums(planes[nearest(times, it)]) }
+        val og = Made(at.size) { Sums(planes[nearest(times, at[it])]) }
         val fitting = shot.times.indices.filter { m.fit[it] >= NEARLY }.ifEmpty { return m }
         val used = List(min(6, fitting.size)) { fitting[it * fitting.size / min(6, fitting.size)] }
         val place = settle(shot, used, used.map(og::get), m.place)
@@ -547,7 +547,7 @@ class ShotMatcher(
             )
         }
         val seconds = all.filter { !it.isImage }.sumOf { it.durationSec * filmFps(it) }
-        if (seconds * FINE_W * planeHeight(box, FINE_W) <= FILM_BYTES) {
+        if (seconds * FINE_W * planeHeight(box, FINE_W) <= budget(FILM_BYTES)) {
             film(src, box, 0.0, null)?.let { return indexed(src, box, it) }
         }
         val long = src.durationSec >= LONG_SEC
@@ -564,7 +564,7 @@ class ShotMatcher(
         // but its keyframes are quick. Every one is kept: they tend to fall on cuts,
         // so leaving some out means whole scenes are never seen.
         val films = all.count { !it.isImage && it.durationSec >= LONG_SEC }
-        val budget = (INDEX_BYTES / films / (COARSE_W * h)).toInt()
+        val budget = (budget(INDEX_BYTES) / films / (COARSE_W * h)).toInt()
         val fps = RecreatorSampling.evenFps(src.durationSec, budget, maxFps = 2.0)
         val frames = ArrayList<ByteArray>()
         val times = ArrayList<Double>()
@@ -592,7 +592,7 @@ class ShotMatcher(
     private suspend fun readThrough(film: Indexed, films: Int): Indexed {
         val src = film.meta
         val h = film.frames.h
-        val budget = (MOMENTS_BYTES / films / (COARSE_W * h)).toInt()
+        val budget = (budget(MOMENTS_BYTES) / films / (COARSE_W * h)).toInt()
         val frames = ArrayList<ByteArray>()
         val times = ArrayList<Double>()
         var least = 2.0
@@ -652,10 +652,11 @@ class ShotMatcher(
         if (film != null && covers) {
             val step = max(1, (film.fps / fps).roundToInt())
             val picks = (film.index(from)..film.index(to) step step).take(maxFrames)
-            return picks.map(film.stills::plane) to DoubleArray(picks.size) { film.time(picks[it]) }
+            return Made(picks.size) { film.stills.plane(picks[it]) } to DoubleArray(picks.size) { film.time(picks[it]) }
         }
-        val frames = read(src.meta.path, FINE_W, planeHeight(src.box, FINE_W), fps, from, to - from, src.box, null, maxFrames)
-        return frames.map { Plane.of(it) } to DoubleArray(frames.size) { from + it / fps }
+        val frames = ArrayList<Plane>()
+        reader.read(src.meta.path, FINE_W, planeHeight(src.box, FINE_W), fps, from, to - from, src.box, null, maxFrames) { frames += Plane.of(it) }
+        return frames to DoubleArray(frames.size) { from + it / fps }
     }
 
     // ------------------------------------------------------------------
@@ -1015,7 +1016,7 @@ class ShotMatcher(
             if (all.size <= MAX_REF_SAMPLES) all else List(MAX_REF_SAMPLES) { it * (all.size - 1) / (MAX_REF_SAMPLES - 1) }
         }.let { even ->
             // The scene goes on behind a flicker to black, which says nothing about it.
-            val blinks = blinks(frames.map { Plane.of(it) }, mask, fps)
+            val blinks = blinks(Made(frames.size) { Plane.of(frames[it]) }, mask, fps)
             even.map { i -> (i until frames.size).first { it !in blinks } }.distinct()
         }
         val times = DoubleArray(picks.size) { picks[it] / fps }
@@ -1163,7 +1164,7 @@ class ShotMatcher(
         )
         if (planes.size < 2) return null
         val at = { t: Double -> from + t * previous.speed }
-        val sums = planes.map { Sums(it) }
+        val sums = Made(planes.size) { Sums(planes[it]) }
         val seen = shot.times.map { shot.grid.original(sums[nearest(times, at(it))], previous.place, shot.gridMask) }
         return Matched(
             previous.candidate, previous.place, from, to, previous.speed, false, emptyList(),
@@ -1195,7 +1196,7 @@ class ShotMatcher(
         val fps = RecreatorSampling.evenFps(to - from, WINDOW_FRAMES, maxFps = src.meta.fps.coerceIn(5.0, 15.0))
         val (planes, times) = window(src, from, to, fps, WINDOW_FRAMES)
         if (planes.size < 2) return null
-        val sums = planes.map { Sums(it) }
+        val sums = Made(planes.size) { Sums(planes[it]) }
 
         fun bestFrame(place: Placement): Int = sums.indices
             .filter { abs(times[it] - c.atSec) <= slack }
@@ -1584,6 +1585,13 @@ class ShotMatcher(
         private const val TEXT_W = 480
         private const val LONG_SEC = 1200.0
         private const val REF_BYTES = 32L * 1024 * 1024
+
+        /** What the budgets for originals below were set for. */
+        private const val USUAL_MEMORY = 256L * 1024 * 1024
+
+        /** [bytes], or less on a phone that allows apps less memory than most. */
+        private fun budget(bytes: Long): Long = min(bytes, (bytes.toDouble() * Runtime.getRuntime().maxMemory() / USUAL_MEMORY).toLong())
+
         private const val INDEX_BYTES = 24L * 1024 * 1024
         private const val MOMENTS_BYTES = 36L * 1024 * 1024
         private const val FILM_BYTES = 56L * 1024 * 1024
@@ -2089,6 +2097,15 @@ class ShotMatcher(
                     0.114f * (f.data[i * 3 + 2].toInt() and 0xFF)
             })
         }
+    }
+
+    /**
+     * Made afresh each time one is asked for, not kept. The running totals of every
+     * frame around a shot come to some 80 MB, and more than one shot's worth of them
+     * is more than many phones allow an app.
+     */
+    private class Made<T>(override val size: Int, private val make: (Int) -> T) : AbstractList<T>() {
+        override fun get(index: Int): T = make(index)
     }
 
     /** Running totals, which give the average of any rectangle in constant time. */
