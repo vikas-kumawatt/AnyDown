@@ -41,4 +41,15 @@ class RecreatorSamplingTest {
         assertEquals(11.5, shot.retimed(speed = 0.5).ogEndSec, 1e-9)
         assertEquals(0.0, shot.retimed(startSec = -0.5).ogStartSec, 1e-9)
     }
+
+    @Test
+    fun `frames picked for a long shot reach its end`() {
+        // 20 seconds of a film kept at 15 a second, of which 10.5 would do.
+        val picks = RecreatorSampling.picks(300..600, 15.0, 10.5, 220)
+        assertEquals(300, picks.first())
+        assertTrue("${picks.last()}", picks.last() >= 599 && picks.size <= 220)
+        // Every frame, when that's what is asked for.
+        assertEquals((300..519).toList(), RecreatorSampling.picks(300..600, 15.0, 30.0, 220))
+        assertEquals(listOf(0, 3, 6, 9), RecreatorSampling.picks(0..10, 30.0, 10.0, 220))
+    }
 }

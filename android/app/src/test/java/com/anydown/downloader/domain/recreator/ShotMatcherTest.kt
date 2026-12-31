@@ -145,7 +145,7 @@ class ShotMatcherTest {
             RgbFrame(90, 160, ByteArray(90 * 160 * 3) { i -> picture(i / 3 % 90, i / 3 / 90, f).toByte() })
         }
         fun lively(x: Int, y: Int, f: Int) = 130 + (60 * sin(x / 3.0 + f) * sin(y / 4.0 + 2 * f)).toInt()
-        fun heights(frames: List<RgbFrame>) = ShotMatcher.pictureBoxes(frames, frames.map { ShotMatcher.Plane.of(it) }).map { it.h }
+        fun heights(frames: List<RgbFrame>) = ShotMatcher.pictureBoxes(frames, frames.map { Plane.of(it) }).map { it.h }
 
         val captioned = frames { x, y, f -> if (y in 66..94) (if (x % 4 < 3) 250 else 5) else lively(x, y, f) }
         assertTrue("${heights(captioned)}", heights(captioned).all { it > 150 })
@@ -386,7 +386,7 @@ class ShotMatcherTest {
     @Test
     fun `a moment of black is a blink, a longer one isn't`() {
         fun frames(isBlack: (Int) -> Boolean) = List(30) { f ->
-            ShotMatcher.Plane(16, 16, FloatArray(256) { if (isBlack(f)) 2f else (it * 37 + f * 5) % 200f })
+            Plane(16, 16, FloatArray(256) { if (isBlack(f)) 2f else (it * 37 + f * 5) % 200f })
         }
         val open = BooleanArray(256)
         assertEquals(setOf(5, 11, 12), ShotMatcher.blinks(frames { it == 5 || it in 11..12 }, open, 30.0))

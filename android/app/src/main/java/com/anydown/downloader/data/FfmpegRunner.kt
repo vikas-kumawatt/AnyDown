@@ -56,13 +56,30 @@ object FfmpegRunner {
         env["SSL_CERT_FILE"] = File(pkgs, "python/usr/etc/tls/cert.pem").absolutePath
     }
 
+    /** Cancel the coroutine first, or it may only just be starting one. */
     fun cancel(jobId: String) {
-        activeProcs.remove(jobId)?.let { proc ->
-            // destroyForcibly is API 26+. Before that destroy() already kills outright.
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) proc.destroyForcibly()
-                else proc.destroy()
-            }
+        activeProcs.remove(jobId)?.let(::kill)
+    }
+
+    private fun kill(proc: Process) {
+        // destroyForcibly is API 26+. Before that destroy() already kills outright.
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) proc.destroyForcibly()
+            else proc.destroy()
+        }
+    }
+
+    /** Starts [pb] for [use], known to [cancel] as [jobId]. It never outlives this. */
+    internal suspend fun <T> running(jobId: String, pb: ProcessBuilder, use: (Process) -> T): T {
+        val proc = pb.start()
+        activeProcs[jobId] = proc
+        try {
+            // Cancelled before it was on record, so nothing has stopped it.
+            currentCoroutineContext().ensureActive()
+            return use(proc)
+        } finally {
+            activeProcs.remove(jobId, proc)
+            kill(proc)
         }
     }
 
@@ -103,10 +120,8 @@ object FfmpegRunner {
         val pb = ProcessBuilder(listOf(bin.absolutePath) + args)
         buildEnv(context, pb)
         pb.redirectErrorStream(true)
-        val proc = pb.start()
-        activeProcs[jobId] = proc
-        val output = StringBuilder()
-        try {
+        running(jobId, pb) { proc ->
+            val output = StringBuilder()
             Output(proc.inputStream).bufferedReader().useLines { lines ->
                 lines.forEach { line ->
                     if (output.length < 16_000) {
@@ -120,8 +135,6 @@ object FfmpegRunner {
                 throw IllegalStateException("ffmpeg exited with code $code: ${output.takeLast(500)}")
             }
             output.toString()
-        } finally {
-            activeProcs.remove(jobId)
         }
     }
 
@@ -161,11 +174,9 @@ object FfmpegRunner {
             val pb = ProcessBuilder(listOf(bin.absolutePath, "-v", "error") + args)
             buildEnv(context, pb)
             pb.redirectErrorStream(false)
-            val proc = pb.start()
-            activeProcs[jobId] = proc
-            val stdout = ByteArrayOutputStream()
-            val stderr = ByteArrayOutputStream()
-            try {
+            running(jobId, pb) { proc ->
+                val stdout = ByteArrayOutputStream()
+                val stderr = ByteArrayOutputStream()
                 val errThread = Thread {
                     Output(proc.errorStream).copyTo(stderr)
                 }
@@ -176,11 +187,8 @@ object FfmpegRunner {
                 if (code != 0) {
                     throw IllegalStateException("ffprobe failed ($code): ${stderr.toString("UTF-8")}")
                 }
-            } finally {
-                activeProcs.remove(jobId)
+                stdout.toString("UTF-8")
             }
-
-            stdout.toString("UTF-8")
         }
 
     /** [json] is what ffprobe prints. The size is the one seen on screen, which is also the one ffmpeg's filters get. */
@@ -217,7 +225,7 @@ object FfmpegRunner {
         }
         val whole = seconds(root.optJSONObject("format")?.optString("duration")) ?: pictureSec
         if (width <= 0 || height <= 0) {
-            throw IllegalStateException("No valid video or image stream found in $path")
+            throw IllegalStateException("There is no picture in it.")
         }
         return VideoMeta(
             path = path,
@@ -256,17 +264,13 @@ object FfmpegRunner {
         val pb = ProcessBuilder(listOf(ffmpegBinary(context).absolutePath) + photoSizeArgs(path))
         buildEnv(context, pb)
         pb.redirectErrorStream(false)
-        val proc = pb.start()
-        activeProcs[jobId] = proc
-        try {
+        running(jobId, pb) { proc ->
             val errors = Thread { runCatching { Output(proc.errorStream).readBytes() } }.apply { start() }
             // The size is written before the picture, which nobody needs.
             val size = Output(proc.inputStream).use { ppmSize(it) }
             errors.join(3_000)
             proc.waitFor()
             size
-        } finally {
-            activeProcs.remove(jobId)
         }
     }
 
@@ -344,14 +348,7 @@ object FfmpegRunner {
         val pb = ProcessBuilder(args)
         buildEnv(context, pb)
         pb.redirectErrorStream(false)
-        val proc = pb.start()
-        activeProcs[jobId] = proc
-
-        val done = try {
-            collectFrames(proc, outW, outH, maxFrames, onFrame)
-        } finally {
-            activeProcs.remove(jobId)
-        }
+        val done = running(jobId, pb) { proc -> collectFrames(proc, outW, outH, maxFrames, onFrame) }
         if (done.errors.isNotBlank()) Log.d(TAG, "readFrames stderr: ${done.errors.take(300)}")
         // Stopping kills ffmpeg, which looks like any other failure.
         currentCoroutineContext().ensureActive()

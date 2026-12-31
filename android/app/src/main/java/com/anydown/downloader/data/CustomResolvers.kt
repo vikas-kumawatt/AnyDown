@@ -43,7 +43,7 @@ object CustomResolvers {
             else -> null
         }
     } catch (e: Exception) {
-        Log.w(TAG, "custom resolve failed for $url", e)
+        Log.w(TAG, "custom resolve failed: ${e.forLog()}")
         trace += "${e.javaClass.simpleName}: ${e.message}"
         null
     }
@@ -85,7 +85,7 @@ object CustomResolvers {
 
     private fun resolveTerabox(url: String, proxy: Proxy?): DirectResult? {
         val surl = TeraboxParser.extractSurl(url) ?: run {
-            Log.w(TAG, "terabox: no share id in $url")
+            Log.w(TAG, "terabox: no share id in the link")
             return null
         }
 

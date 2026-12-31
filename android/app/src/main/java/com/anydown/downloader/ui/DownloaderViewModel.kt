@@ -307,7 +307,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
             it.copy(
                 driveBusy = busy,
                 driveError = if (busy) null else it.driveError,
-                driveStatus = if (busy) "Connecting Google Drive…" else it.driveStatus,
+                driveStatus = if (busy) "Connecting Google Drive…" else null,
             )
         }
     }

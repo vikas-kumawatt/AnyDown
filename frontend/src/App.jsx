@@ -4,10 +4,14 @@ import { Acknowledgement, hasAcknowledged } from './components/Acknowledgement.j
 import { MediaCard } from './components/MediaCard.jsx'
 import { Notice, StatusChip } from './components/Primitives.jsx'
 import { UrlForm } from './components/UrlForm.jsx'
+import { findLink } from './links.js'
 
 // Render's free tier sleeps after ~15 minutes, so the first request can take
 // most of a minute. Say so rather than looking broken.
 const COLD_START_HINT_MS = 6000
+
+// How long until the status is asked for again, doubling up to a minute.
+const FIRST_RETRY_MS = 3000
 
 export default function App() {
   const [acknowledged, setAcknowledged] = useState(hasAcknowledged)
@@ -32,10 +36,20 @@ export default function App() {
     // Mirrors the app's READY / LIMITED chip: without ffmpeg the server can't
     // combine separate video and audio, which caps quality.
     const controller = new AbortController()
-    checkHealth(controller.signal)
-      .then(setHealth)
-      .catch(() => setHealth(null))
-    return () => controller.abort()
+    let timer
+    const ask = async (wait) => {
+      try {
+        setHealth(await checkHealth(controller.signal))
+      } catch {
+        if (controller.signal.aborted) return
+        timer = setTimeout(() => ask(Math.min(wait * 2, 60_000)), wait)
+      }
+    }
+    ask(FIRST_RETRY_MS)
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+    }
   }, [])
 
   useEffect(
@@ -64,7 +78,7 @@ export default function App() {
 
     // Kept with the result: by the time a quality is picked, the text box may
     // hold another link.
-    const source = url.trim()
+    const source = findLink(url)
     try {
       const result = await resolveMedia(source, controller.signal)
       setMedia({ ...result, source })

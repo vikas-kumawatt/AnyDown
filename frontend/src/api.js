@@ -5,9 +5,6 @@ const APP_KEY = import.meta.env.VITE_APP_KEY || ''
 // falls back to the server's own message.
 const FRIENDLY = {
   UNSUPPORTED_URL: "That link can't be used — check it's a public http(s) address.",
-  NEEDS_FFMPEG:
-    'This link only offers separate video and audio tracks, which the server ' +
-    "needs ffmpeg to combine — and ffmpeg isn't available.",
   PRIVATE_CONTENT:
     'That content is private or login-walled. Only public content works.',
   RATE_LIMITED: 'Too many requests. Wait a minute and try again.',

@@ -39,7 +39,8 @@ class JobJsonTest {
             request = Request("https://a", "t", option = null, quality = QualityPref.P720),
         )
         val read = JobJson.read(JobJson.write(listOf(failed, done, halfUploaded, byQuality))) { true }
-        assertEquals(listOf(failed, done, halfUploaded, byQuality), read)
+        // One that's done has no more need of its link.
+        assertEquals(listOf(failed, done.copy(request = null), halfUploaded.copy(request = null), byQuality), read)
         assertTrue(read[0].canRetry)
     }
 

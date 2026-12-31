@@ -10,8 +10,8 @@ import android.graphics.Typeface
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.OpenableColumns
+import android.util.Log
 import android.webkit.MimeTypeMap
 import com.anydown.downloader.domain.Filenames
 import com.anydown.downloader.domain.recreator.RecreatorEditing
@@ -41,6 +41,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -52,6 +53,8 @@ import kotlin.math.roundToInt
  * [ShotMatcher] + [RecreatorFilterBuilder] + AnyDown's bundled [FfmpegRunner].
  */
 object RecreatorEngine {
+
+    private const val TAG = "RecreatorEngine"
 
     private const val LONG_MOVIE_THRESHOLD_SEC = 1200.0
     private const val BOX_W = 480
@@ -99,13 +102,28 @@ object RecreatorEngine {
         val refDurationSec: Double,
     )
 
-    private fun outputFile(): File {
-        val dir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            "AnyDown",
-        ).apply { mkdirs() }
-        val stamp = System.currentTimeMillis() / 1000
-        return File(dir, "AnyDown_Recreate_$stamp.mp4")
+    /** On the same storage as the finished video, so it only has to be renamed. */
+    private fun unfinishedDir() = File(YtDlpSource.outputDirectory(), "Unfinished/recreate")
+
+    /** What a run that Android killed left there. Not while one is going. */
+    fun dropUnfinished() {
+        val dir = unfinishedDir()
+        dir.deleteRecursively()
+        // Fails, as it should, while downloads have something in it.
+        dir.parentFile?.delete()
+    }
+
+    /** A file that was picked and is no good, said by the name the person knows it by. */
+    private class BadFile(message: String, cause: Exception? = null) : IllegalStateException(message, cause)
+
+    /** [read]s the picked file [name], which is what's at fault if that fails. */
+    private suspend fun <T> reading(name: String, read: suspend () -> T): T = try {
+        read()
+    } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
+        if (e is BadFile) throw e
+        Log.w(TAG, "can't read a picked file", e)
+        throw BadFile("\"$name\" can't be read. It may be damaged, or in a format this phone can't open.", e)
     }
 
     private fun queryDisplayName(context: Context, uri: Uri, fallback: String): String {
@@ -128,8 +146,18 @@ object RecreatorEngine {
             if (f.isFile) return@withContext f
         }
         context.contentResolver.openInputStream(uri)?.use { input -> copy(input, dest, onCopied) }
-            ?: throw IllegalStateException("Could not open selected video: $uri")
+            ?: throw IOException("Nothing there to open")
         dest
+    }
+
+    private suspend fun copyPicked(
+        context: Context, uri: Uri, name: String, dest: File, onCopied: (bytes: Int) -> Unit,
+    ): File = try {
+        copyUriToWork(context, uri, dest, onCopied)
+    } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
+        Log.w(TAG, "can't copy a picked file", e)
+        throw BadFile("\"$name\" couldn't be copied (${e.message ?: "no reason given"}). It may have been moved or deleted.", e)
     }
 
     /**
@@ -239,7 +267,7 @@ object RecreatorEngine {
         val refs = req.refs.associate { ref ->
             ref.projectId to try {
                 val dest = File(RecreatorProjects.inputs(context, ref.projectId), "ref_input.mp4")
-                Result.success(copyUriToWork(context, ref.uri, dest, onCopied))
+                Result.success(copyPicked(context, ref.uri, ref.name, dest, onCopied))
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 Result.failure(e)
@@ -251,13 +279,13 @@ object RecreatorEngine {
             val mime = runCatching { context.contentResolver.getType(uri).orEmpty() }.getOrDefault("")
             val name = queryDisplayName(context, uri, if (mime.startsWith("image/")) "og_$idx.jpg" else "og_$idx.mp4")
             val ext = resolveSourceExtension(context, uri, name, mime)
-            var local = copyUriToWork(context, uri, File(originalsDir, "og_${idx}.$ext"), onCopied)
-            var probed = FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath)
+            var local = copyPicked(context, uri, name, File(originalsDir, "og_${idx}.$ext"), onCopied)
+            var probed = reading(name) { FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath) }
             val isImg = isImageSource(ext, mime, probed)
             // Whatever it's called. Other photos aren't in either.
             if (isImg && probed.videoCodec in setOf("av1", "hevc")) {
                 local = asPng(context, req.jobId, local, name)
-                probed = FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath)
+                probed = reading(name) { FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath) }
             }
             val shown = if (isImg) FfmpegRunner.photoSize(context, req.jobId, local.absolutePath) else null
             val meta = if (shown != null) probed.copy(width = shown.first, height = shown.second) else probed
@@ -267,12 +295,14 @@ object RecreatorEngine {
                 // Enough to tell black bars from a dark scene.
                 val sampleH = even((meta.height * BOX_W / meta.width.toDouble()).roundToInt()).coerceAtLeast(32)
                 val samples = mutableListOf<RgbFrame>()
-                FfmpegRunner.readFrames(
-                    context, req.jobId, local.absolutePath, BOX_W, sampleH,
-                    fps = RecreatorSampling.evenFps(meta.pictureSec, 24, maxFps = 2.0),
-                    skipFrame = if (meta.pictureSec >= LONG_MOVIE_THRESHOLD_SEC) "nokey" else null,
-                    maxFrames = 24,
-                ) { samples += it }
+                reading(name) {
+                    FfmpegRunner.readFrames(
+                        context, req.jobId, local.absolutePath, BOX_W, sampleH,
+                        fps = RecreatorSampling.evenFps(meta.pictureSec, 24, maxFps = 2.0),
+                        skipFrame = if (meta.pictureSec >= LONG_MOVIE_THRESHOLD_SEC) "nokey" else null,
+                        maxFrames = 24,
+                    ) { samples += it }
+                }
                 ShotMatcher.sourceBox(samples, meta.width, meta.height)
             }
             sources += SourceMeta(
@@ -318,7 +348,7 @@ object RecreatorEngine {
         onProgress: (percent: Float, stage: String, log: String) -> Unit,
     ): EditPlan {
         val refLocal = prepared.refs.getValue(ref.projectId).getOrThrow()
-        val refMeta = FfmpegRunner.probeVideo(context, req.jobId, refLocal.absolutePath)
+        val refMeta = reading(ref.name) { FfmpegRunner.probeVideo(context, req.jobId, refLocal.absolutePath) }
         onProgress(18f, "Probed reference", "      Reference: ${refMeta.width}x${refMeta.height}, ${"%.2f".format(refMeta.durationSec)}s, audio=${refMeta.audioCodec.ifBlank { "none" }}")
         // A still has no frame rate of its own.
         val sources = prepared.sources.map { if (it.isImage) it.copy(fps = refMeta.fps) else it }
@@ -376,7 +406,7 @@ object RecreatorEngine {
                 )
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
-                throw IllegalStateException("This phone can't read the photo $name. Save it as a JPG and add that instead.", e)
+                throw BadFile("This phone can't read the photo $name. Save it as a JPG and add that instead.", e)
             }
         }
         photo.delete()
@@ -524,7 +554,9 @@ object RecreatorEngine {
             listOf("-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concatFile.absolutePath, "-c", "copy", videoOnly.absolutePath),
         )
 
-        val outFile = outputFile()
+        // Under another name until it's whole. Killed partway, Android would leave
+        // half a video among the finished ones.
+        val made = File(unfinishedDir().apply { mkdirs() }, "video.mp4.part")
         val lengthSec = frames.sum() / fps
         val useOgAudio = plan.render.audioMode == AudioMode.OG &&
             plan.shots.any { sourcesMap[it.sourceId]?.hasAudio == true }
@@ -533,7 +565,7 @@ object RecreatorEngine {
             val audioList = renderOgAudio(context, jobId, plan, sourcesMap, frames.map { it / fps }, segDir) { i ->
                 onProgress(93f, "Adding original audio…", "      No usable audio for shot ${i + 1}; left silent")
             }
-            RecreatorFilterBuilder.buildOgAudioMuxArgs(videoOnly.absolutePath, audioList.absolutePath, outFile.absolutePath, lengthSec)
+            RecreatorFilterBuilder.buildOgAudioMuxArgs(videoOnly.absolutePath, audioList.absolutePath, made.absolutePath, lengthSec)
         } else {
             RecreatorFilterBuilder.buildMuxArgs(
                 videoOnlyPath = videoOnly.absolutePath,
@@ -541,19 +573,18 @@ object RecreatorEngine {
                 refHasAudio = plan.refHasAudio,
                 refAudioCodec = plan.refAudioCodec,
                 audioMode = plan.render.audioMode,
-                outputPath = outFile.absolutePath,
+                outputPath = made.absolutePath,
                 refRanges = RecreatorEditing.refRanges(plan.shots),
                 refDurationSec = plan.refDurationSec,
                 lengthSec = lengthSec,
             )
         }
-        try {
+        val outFile = try {
             FfmpegRunner.runFfmpeg(context, jobId, muxArgs)
-        } catch (e: Exception) {
-            // Cancelled or failed partway: don't leave a broken video in Downloads.
-            outFile.delete()
-            throw e
+            val name = Filenames.sanitizeBase(RecreatorProjects.name(context, projectId))
+            OutputFiles.save(made, YtDlpSource.outputDirectory(), "$name recreated", extension = "mp4")
         } finally {
+            dropUnfinished()
             segDir.listFiles().orEmpty().filter { it.name.startsWith("tmp_") }.forEach { it.delete() }
         }
         RecreatorProjects.save(context, projectId, plan, outputPath = outFile.absolutePath)
@@ -574,13 +605,20 @@ object RecreatorEngine {
             }
         }
 
-        val outMeta = FfmpegRunner.probeVideo(context, jobId, outFile.absolutePath)
-        onProgress(100f, "Done", "Saved $aspectLabel (${outMeta.width}x${outMeta.height}, ${"%.2f".format(outMeta.durationSec)}s) → ${outFile.name}")
+        // It's saved by now, whatever comes of looking at it.
+        val outSec = try {
+            FfmpegRunner.probeVideo(context, jobId, outFile.absolutePath).durationSec
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "can't read the finished video", e)
+            lengthSec
+        }
+        onProgress(100f, "Done", "Saved $aspectLabel (${plan.render.outWidth}x${plan.render.outHeight}, ${"%.2f".format(outSec)}s) → ${outFile.name}")
         return RecreateResult(
             plan = plan,
             outputPath = outFile.absolutePath,
             verifyGridPath = gridFile.absolutePath,
-            durationSec = outMeta.durationSec,
+            durationSec = outSec,
             refDurationSec = plan.refDurationSec,
         )
     }

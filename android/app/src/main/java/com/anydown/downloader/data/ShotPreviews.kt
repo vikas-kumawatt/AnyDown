@@ -8,9 +8,12 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.EditPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.io.File
 
 /**
@@ -24,6 +27,10 @@ object ShotPreviews {
     /** One ffmpeg at a time. A long list would otherwise start one per row. */
     private val lock = Mutex()
     private const val MAX_FILES = 200
+    private const val JOB = "preview"
+
+    /** A frame takes a second or two. */
+    private const val MAX_WAIT_MS = 30_000L
 
     suspend fun reference(context: Context, plan: EditPlan, shot: ShotPlan, offsetSec: Double): Bitmap? {
         val at = (shot.refStartSec + offsetSec).coerceIn(0.0, (plan.refDurationSec - 0.1).coerceAtLeast(0.0))
@@ -47,8 +54,14 @@ object ShotPreviews {
                 if (file.isFile) return@withLock
                 val part = File(dir, "$key.part.png")
                 try {
-                    FfmpegRunner.runFfmpeg(context, "preview", args(part.absolutePath))
+                    withTimeout(MAX_WAIT_MS) {
+                        stoppable({ FfmpegRunner.cancel(JOB) }) {
+                            runBlocking { FfmpegRunner.runFfmpeg(context, JOB, args(part.absolutePath)) }
+                        }
+                    }
                     part.renameTo(file)
+                } catch (_: TimeoutCancellationException) {
+                    // The rest are waiting for this one.
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {

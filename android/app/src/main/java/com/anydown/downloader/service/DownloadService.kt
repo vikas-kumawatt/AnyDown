@@ -19,15 +19,20 @@ import com.anydown.downloader.data.DrivePrefs
 import com.anydown.downloader.data.DriveTarget
 import com.anydown.downloader.data.GoogleDriveClient
 import com.anydown.downloader.data.YtDlpSource
+import com.anydown.downloader.data.forLog
 import com.anydown.downloader.domain.Errors
 import com.anydown.downloader.domain.FormatPlanner
 import com.anydown.downloader.domain.GoogleDrive
+import com.anydown.downloader.domain.Links
 import com.anydown.downloader.domain.QualityPref
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -270,6 +275,7 @@ class DownloadService : Service() {
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "foreground time limit reached")
+        synchronized(progressLock) { isOver = true }
         // Last first, so ending the running one doesn't start the next.
         DownloadBus.jobs.value.filter { it.isActive }.asReversed().forEach { job ->
             endJob(
@@ -370,8 +376,7 @@ class DownloadService : Service() {
                         message = if (progress.percent > 0f) "Downloading…" else "Starting…",
                     )
                 }
-                notifications.notify(
-                    FOREGROUND_ID,
+                showProgress(
                     buildProgressNotification(
                         jobId = task.jobId,
                         title = title,
@@ -392,7 +397,7 @@ class DownloadService : Service() {
 
             val message = (e as? YtDlpSource.SourceException)?.classified?.message
                 ?: e.message ?: "Download failed."
-            Log.w(TAG, "job ${task.jobId} failed", e)
+            Log.w(TAG, "job ${task.jobId} failed: ${e.forLog()}")
             val detail = (e as? YtDlpSource.SourceException)?.classified?.detail
             DownloadBus.updateIfActive(task.jobId) {
                 it.copy(status = DownloadBus.Status.FAILED, message = message, detail = detail)
@@ -439,11 +444,12 @@ class DownloadService : Service() {
         if (chosen != null && !(request.refresh && chosen.directUrl != null)) return chosen
 
         DownloadBus.updateIfActive(jobId) { it.copy(message = "Reading link…") }
-        notifications.notify(
-            FOREGROUND_ID,
+        showProgress(
             buildProgressNotification(jobId, request.title, "Reading link", indeterminate = true, percent = 0f),
         )
-        val media = YtDlpSource.resolve(applicationContext, request.url, request.item, request.itemId, processId = jobId)
+        val media = whileActive(jobId) {
+            YtDlpSource.resolve(applicationContext, request.url, request.item, request.itemId, processId = jobId)
+        }
         if (media.playlist.isNotEmpty()) {
             throw YtDlpSource.SourceException(
                 Errors.Classified(
@@ -462,6 +468,20 @@ class DownloadService : Service() {
         return option
     }
 
+    /** Stop ends the job, not the coroutine doing it, so this passes it on. */
+    private suspend fun <T> whileActive(jobId: String, work: suspend () -> T): T = coroutineScope {
+        val doing = async { work() }
+        val watching = launch {
+            DownloadBus.jobs.first { jobs -> jobs.none { it.id == jobId && it.isActive } }
+            doing.cancel()
+        }
+        try {
+            doing.await()
+        } finally {
+            watching.cancel()
+        }
+    }
+
     private suspend fun runDriveUpload(jobId: String, title: String, file: File, target: DriveTarget) {
         val started = DownloadBus.updateIfActive(jobId) {
             it.copy(
@@ -474,8 +494,7 @@ class DownloadService : Service() {
             )
         }
         if (!started) return
-        notifications.notify(
-            FOREGROUND_ID,
+        showProgress(
             buildProgressNotification(
                 jobId = jobId,
                 title = title,
@@ -505,8 +524,7 @@ class DownloadService : Service() {
                 }
                 // Stop can land before the upload has registered for cancelling.
                 if (!wanted) GoogleDriveClient.cancel(jobId)
-                notifications.notify(
-                    FOREGROUND_ID,
+                showProgress(
                     buildProgressNotification(
                         jobId = jobId,
                         title = title,
@@ -539,7 +557,7 @@ class DownloadService : Service() {
                 return
             }
 
-            Log.w(TAG, "drive upload failed for $jobId: ${e.error.detail ?: e.message}", e)
+            Log.w(TAG, "drive upload failed for $jobId: ${Links.shortened(e.error.detail ?: e.forLog())}")
             val message = "Saved locally · ${e.error.message}"
             DownloadBus.updateIfActive(jobId) {
                 it.copy(
@@ -552,7 +570,7 @@ class DownloadService : Service() {
             }
             notifyFinished(jobId, title, message)
         } catch (e: Exception) {
-            Log.w(TAG, "unexpected drive upload failure for $jobId", e)
+            Log.w(TAG, "unexpected drive upload failure for $jobId: ${e.forLog()}")
             val message = "Saved locally · Drive upload failed."
             DownloadBus.updateIfActive(jobId) {
                 it.copy(
@@ -593,6 +611,14 @@ class DownloadService : Service() {
     // ----------------------------------------------------------------------
     // Notifications
     // ----------------------------------------------------------------------
+
+    private val progressLock = Any()
+    private var isOver = false
+
+    /** Not once Android has called time: the notification would come back, and stay. */
+    private fun showProgress(notification: Notification) = synchronized(progressLock) {
+        if (!isOver) notifications.notify(FOREGROUND_ID, notification)
+    }
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return

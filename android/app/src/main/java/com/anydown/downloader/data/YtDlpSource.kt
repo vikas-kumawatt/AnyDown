@@ -3,6 +3,7 @@ package com.anydown.downloader.data
 import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Environment
+import android.os.Process
 import android.util.Log
 import com.anydown.downloader.domain.Errors
 import com.anydown.downloader.domain.Filenames
@@ -29,6 +30,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.Proxy
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * The only file that talks to youtubedl-android.
@@ -277,7 +279,7 @@ object YtDlpSource {
         val age = System.currentTimeMillis() - last
         if (last != 0L && age < UPDATE_INTERVAL_MS) return@withContext
         runCatching { updateEngine(context) }
-            .onFailure { Log.i(TAG, "background yt-dlp update skipped: ${it.message}") }
+            .onFailure { Log.i(TAG, "background yt-dlp update skipped: ${it.forLog()}") }
         Unit
     }
 
@@ -297,7 +299,7 @@ object YtDlpSource {
         // Some share endpoints only redirect for a real browser, which Http claims to be.
         Http.finalUrl(url, proxy = proxy, method = "HEAD", timeoutMs = REDIRECT_TIMEOUT_MS)
     } catch (e: Exception) {
-        Log.i(TAG, "redirect resolve failed for $url: ${e.message}")
+        Log.i(TAG, "redirect resolve failed: ${e.forLog()}")
         url
     }
 
@@ -328,14 +330,16 @@ object YtDlpSource {
         withContext(Dispatchers.IO) {
             ensureInitialised(context)
             val proxy = usableProxy(context)
-            val url = prepareUrl(rawUrl, proxy)
-            if (url != rawUrl.trim()) Log.i(TAG, "normalised to $url")
+            val requests = Http.Requests()
+            val url = stoppable(requests::stop) { requests.during { prepareUrl(rawUrl, proxy) } }
 
             // Sites yt-dlp has no extractor for get resolved by hand first.
             // Returning null falls through, so this can only ever help.
             val resolverTrace = mutableListOf<String>()
             if (CustomResolvers.handles(url)) {
-                CustomResolvers.resolve(url, proxy, resolverTrace)?.let { direct ->
+                stoppable(requests::stop) {
+                    requests.during { CustomResolvers.resolve(url, proxy, resolverTrace) }
+                }?.let { direct ->
                     return@withContext Resolved(
                         title = direct.title,
                         thumbnail = direct.thumbnail,
@@ -587,13 +591,14 @@ object YtDlpSource {
         }
 
         var note: String? = null
+        folders[processId] = work.name
         try {
             try {
                 run(withExtras = true)
             } catch (e: YoutubeDLException) {
                 val droppable = (wantSubtitles || wantCover) && Errors.isAboutExtras(e.message)
                 if (!droppable || isCancelled()) throw e
-                Log.i(TAG, "retrying without subtitles or cover: ${e.message}")
+                Log.i(TAG, "retrying without subtitles or cover: ${e.forLog()}")
                 run(withExtras = false)
                 note = if (wantSubtitles) "without subtitles" else "without cover art"
             }
@@ -605,7 +610,7 @@ object YtDlpSource {
                         "The download finished but the file couldn't be found.",
                     )
                 )
-            val saved = moveToDownloads(made, title)
+            val saved = OutputFiles.save(made, outputDirectory(), Filenames.sanitizeBase(title))
             work.deleteRecursively()
             work.parentFile?.delete()
 
@@ -620,6 +625,7 @@ object YtDlpSource {
             if (e is CancellationException || e is SourceException) throw e
             throw SourceException(Errors.classify(e.message), e)
         } finally {
+            folders.remove(processId)
             pathFile.delete()
         }
     }
@@ -697,16 +703,6 @@ object YtDlpSource {
                 ?.maxByOrNull { it.length() }
     }
 
-    private fun moveToDownloads(made: File, title: String?): File {
-        val dir = outputDirectory()
-        val target = File(dir, "${uniqueBase(dir, Filenames.sanitizeBase(title))}.${made.extension}")
-        if (!made.renameTo(target)) {
-            made.copyTo(target)
-            made.delete()
-        }
-        return target
-    }
-
     // ----------------------------------------------------------------------
     // Saved info, so a download doesn't extract the page a second time
     // ----------------------------------------------------------------------
@@ -729,7 +725,7 @@ object YtDlpSource {
             file.writeText(json)
         } catch (e: Exception) {
             // Only costs speed: download() falls back to extracting the page.
-            Log.w(TAG, "couldn't save info for $url", e)
+            Log.w(TAG, "couldn't save info: ${e.forLog()}")
         }
     }
 
@@ -738,26 +734,18 @@ object YtDlpSource {
             it.isFile && System.currentTimeMillis() - it.lastModified() < INFO_MAX_AGE_MS
         }
 
+    /** By process, the name of the folder its download is in. */
+    private val folders = ConcurrentHashMap<String, String>()
+
     fun cancel(processId: String) {
         try {
             YoutubeDL.getInstance().destroyProcessById(processId)
         } catch (e: Exception) {
             Log.w(TAG, "failed to cancel $processId", e)
         }
-    }
-
-    /** Avoids silently overwriting a file downloaded earlier. */
-    private fun uniqueBase(dir: File, base: String): String {
-        if (dir.listFiles { f -> f.name.startsWith("$base.") }?.isEmpty() != false) return base
-        var suffix = 2
-        while (suffix < 1000) {
-            val candidate = "$base ($suffix)"
-            if (dir.listFiles { f -> f.name.startsWith("$candidate.") }?.isEmpty() != false) {
-                return candidate
-            }
-            suffix++
-        }
-        return "$base ${System.currentTimeMillis()}"
+        // The library means to stop what yt-dlp started as well, but looks for it by
+        // the wrong id. An ffmpeg joining the parts would carry on, and the job with it.
+        folders[processId]?.let { folder -> Processes.naming(folder).forEach(Process::killProcess) }
     }
 
     private fun indexForGallery(context: Context, file: File) {

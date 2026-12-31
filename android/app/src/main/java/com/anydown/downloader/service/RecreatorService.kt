@@ -65,6 +65,7 @@ class RecreatorService : Service() {
         private const val EXTRA_AUDIO_MODE = "audioMode"
         private const val EXTRA_AUTO_TIMING = "autoTiming"
         private const val EXTRA_REVIEW = "review"
+        private const val EXTRA_BATCH = "batch"
         private const val EXTRA_NAMES = "names"
         private const val EXTRA_PROJECT_IDS = "projectIds"
 
@@ -90,15 +91,18 @@ class RecreatorService : Service() {
             audioMode: AudioMode,
             autoTiming: Boolean = true,
             reviewFirst: Boolean = false,
+            /** Videos of the current batch that [refs] are another try at, in the same order. */
+            insteadOf: List<String> = emptyList(),
         ): String {
             val jobId = "rec-${System.currentTimeMillis()}"
-            if (refs.size == 1) {
+            val isBatch = refs.size > 1 || insteadOf.isNotEmpty()
+            if (!isBatch) {
                 RecreatorBus.reset(jobId, "Preparing…")
             } else {
                 val items = refs.mapIndexed { i, (uri, name) ->
                     RecreatorBus.BatchItem(projectId(jobId, i), name, uri.toString())
                 }
-                RecreatorBus.startBatch(jobId, items, "Preparing…")
+                RecreatorBus.startBatch(jobId, items, "Preparing…", insteadOf)
             }
             val intent = Intent(context, RecreatorService::class.java).apply {
                 action = ACTION_RUN
@@ -112,6 +116,7 @@ class RecreatorService : Service() {
                 putExtra(EXTRA_AUDIO_MODE, audioMode.name)
                 putExtra(EXTRA_AUTO_TIMING, autoTiming)
                 putExtra(EXTRA_REVIEW, reviewFirst)
+                putExtra(EXTRA_BATCH, isBatch)
             }
             startForegroundCompat(context, intent)
             return jobId
@@ -122,6 +127,7 @@ class RecreatorService : Service() {
             if (workLock.tryLock()) {
                 try {
                     RecreatorProjects.dropLeftovers(context)
+                    RecreatorEngine.dropUnfinished()
                 } finally {
                     workLock.unlock()
                 }
@@ -172,6 +178,9 @@ class RecreatorService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var currentJob: Job? = null
     @Volatile private var activeJobId: String? = null
+
+    /** Held to show progress, and to end a job. Or its notification could come back after it was taken away. */
+    private val progressLock = Any()
     private var lastStartId = 0
 
     /** Such as "2 of 5 · ", for in front of what's being done. Only the job holding [workLock] sets it. */
@@ -221,6 +230,7 @@ class RecreatorService : Service() {
                 }.getOrDefault(AudioMode.REF)
                 val autoTiming = intent.getBooleanExtra(EXTRA_AUTO_TIMING, true)
                 val reviewFirst = intent.getBooleanExtra(EXTRA_REVIEW, false)
+                val isBatch = intent.getBooleanExtra(EXTRA_BATCH, false)
                 val req = RecreatorEngine.RecreateRequest(
                     jobId = jobId,
                     refs = refStrs.mapIndexed { i, uri ->
@@ -235,8 +245,8 @@ class RecreatorService : Service() {
                 )
                 launchJob(jobId, "Recreate failed.") { onProgress ->
                     try {
-                        if (req.refs.size == 1) recreateOne(req, reviewFirst, onProgress)
-                        else recreateBatch(req, reviewFirst, onProgress)
+                        if (isBatch) recreateBatch(req, reviewFirst, onProgress)
+                        else recreateOne(req, reviewFirst, onProgress)
                     } finally {
                         RecreatorProjects.dropLeftovers(this@RecreatorService)
                     }
@@ -368,8 +378,10 @@ class RecreatorService : Service() {
                         block { pct, step, log ->
                             val stage = batchCount + step
                             RecreatorBus.progress(pct, stage, log, jobId)
-                            if (activeJobId == jobId) {
-                                notifications.notify(FOREGROUND_ID, buildNotification(stage, pct.toInt()))
+                            synchronized(progressLock) {
+                                if (activeJobId == jobId) {
+                                    notifications.notify(FOREGROUND_ID, buildNotification(stage, pct.toInt()))
+                                }
                             }
                         }
                     } finally {
@@ -420,13 +432,13 @@ class RecreatorService : Service() {
         currentJob?.cancel()
         activeJobId?.let { FfmpegRunner.cancel(it) }
         currentJob = null
-        activeJobId = null
+        synchronized(progressLock) { activeJobId = null }
     }
 
     /** [lastStartId] makes Android ignore this if a new job was just requested. */
     private fun stopWork() {
         currentJob = null
-        activeJobId = null
+        synchronized(progressLock) { activeJobId = null }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(lastStartId)
     }
@@ -437,11 +449,10 @@ class RecreatorService : Service() {
      */
     override fun onTimeout(startId: Int, fgsType: Int) {
         val jobId = activeJobId
+        val why = "Android's daily limit for background work was reached. Open the app and start again."
+        jobId?.let { notifyResult(it, "Stopped before it finished", why) }
         stopCurrentJob()
-        RecreatorBus.fail(
-            "Android's daily limit for background work was reached. Open the app and start again.",
-            jobId,
-        )
+        RecreatorBus.fail(why, jobId)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

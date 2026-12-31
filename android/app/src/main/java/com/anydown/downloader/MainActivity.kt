@@ -64,6 +64,7 @@ import com.anydown.downloader.ui.RecreatorScreen
 import com.anydown.downloader.ui.RecreatorViewModel
 import com.anydown.downloader.ui.ShotEdits
 import com.anydown.downloader.ui.Type
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -139,12 +140,6 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
-
-        // Android 13+ needs this before the foreground service notification can
-        // be shown, and a foreground service is what keeps downloads alive.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            requestNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
 
         // Only on a real launch. A recreated activity still carries the intent
         // that first opened it, and would act on it again.
@@ -326,6 +321,7 @@ class MainActivity : ComponentActivity() {
      * about to be saved, so the reason for the prompt is obvious.
      */
     private fun withStorageAccess(action: () -> Unit) {
+        askForNotifications()
         val permission = Manifest.permission.WRITE_EXTERNAL_STORAGE
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.Q ||
             ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
@@ -335,6 +331,19 @@ class MainActivity : ComponentActivity() {
         }
         afterStorageGranted = action
         requestStorage.launch(permission)
+    }
+
+    /**
+     * Android 13+ shows no progress without this. Asked for with the first thing
+     * that has any, and not over an app nobody has seen yet. The work doesn't wait
+     * for the answer. After two refusals Android stops showing the question.
+     */
+    private fun askForNotifications() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
+            requestNotifications.launch(permission)
+        }
     }
 
     private fun startDriveConnect() {
@@ -354,6 +363,10 @@ class MainActivity : ComponentActivity() {
                 }
             } catch (e: GoogleDriveClient.DriveException) {
                 viewModel.onDriveAuthFailed(e.error)
+            } catch (e: CancellationException) {
+                // This screen went before Google answered, and the next one would wait forever.
+                viewModel.onDriveAuthBusy(false)
+                throw e
             }
         }
     }
@@ -362,14 +375,15 @@ class MainActivity : ComponentActivity() {
      * Handles Share → AnyDown from another app, so you don't have to copy and
      * paste the link. Shared text often has a title and other noise around the
      * URL, so pull the links out rather than taking it wholesale. With a default
-     * quality chosen, the download starts without another tap.
+     * quality chosen, the download starts without another tap, unless it's a lot
+     * of links: those are listed first.
      */
     private fun handleShareIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_SEND) return
         val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
         val links = Links.extract(text).ifEmpty { return }
         requestedTab = TAB_DOWNLOAD
-        if (viewModel.downloadsSharedLinks) {
+        if (viewModel.downloadsSharedLinks && links.size <= Links.MAX_UNASKED) {
             withStorageAccess { viewModel.downloadShared(links) }
         } else {
             viewModel.onUrlChange(links.joinToString(" "))

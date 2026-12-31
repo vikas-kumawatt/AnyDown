@@ -63,8 +63,9 @@ object JobJson {
         .putOpt("detail", job.detail?.takeLast(MAX_DETAIL))
         .putOpt("file", job.filePath)
         .put("drive", job.driveState.name)
-        .putOpt("request", job.request?.let(::toJson))
-        .putOpt("drive_session", job.driveSession?.let(::toJson))
+        // Links are kept for as long as there's something left to do with them.
+        .putOpt("request", job.request?.takeIf { job.status != Status.DONE }?.let(::toJson))
+        .putOpt("drive_session", job.driveSession?.takeIf { job.driveState != DriveState.UPLOADED }?.let(::toJson))
 
     private fun toJson(request: Request) = JSONObject()
         .put("url", request.url)

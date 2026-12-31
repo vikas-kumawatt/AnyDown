@@ -150,4 +150,19 @@ class RecreatorBusTest {
         RecreatorBus.reset("single")
         assertEquals(emptyList<RecreatorBus.BatchItem>(), RecreatorBus.batch.value)
     }
+
+    @Test
+    fun `trying the failed ones of a batch again keeps the rest in the list`() {
+        fun item(id: String) = RecreatorBus.BatchItem(id, "Video $id", "content://$id")
+        RecreatorBus.startBatch("run", listOf(item("1"), item("2"), item("3")), "…")
+        RecreatorBus.updateItem("run", "1") { it.copy(status = RecreatorBus.ItemStatus.DONE, outputPath = "/1.mp4") }
+        RecreatorBus.updateItem("run", "2") { it.copy(status = RecreatorBus.ItemStatus.FAILED) }
+        RecreatorBus.updateItem("run", "3") { it.copy(status = RecreatorBus.ItemStatus.REVIEW, isMatched = true) }
+        RecreatorBus.startBatch("again", listOf(item("4")), "…", insteadOf = listOf("2"))
+        assertEquals(listOf("1", "4", "3"), RecreatorBus.batch.value.map { it.id })
+        assertEquals(
+            listOf(RecreatorBus.ItemStatus.DONE, RecreatorBus.ItemStatus.WAITING, RecreatorBus.ItemStatus.REVIEW),
+            RecreatorBus.batch.value.map { it.status },
+        )
+    }
 }

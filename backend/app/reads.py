@@ -27,8 +27,18 @@ async def read(func: Callable[[str], Any], url: str) -> Any:
         task = asyncio.create_task(_run(func, url))
         _running[key] = task
         task.add_done_callback(lambda done: _finished(key, done))
-    # One caller leaving mustn't stop it for the others.
-    return await asyncio.shield(task)
+    try:
+        # One caller leaving mustn't stop it for the others.
+        return await asyncio.wait_for(asyncio.shield(task), get_settings().read_limit)
+    except asyncio.TimeoutError as exc:
+        if task.done():
+            raise  # its own, not ours
+        # A thread can't be stopped, so it keeps its place until it's done.
+        raise AppError(
+            ErrorCode.UPSTREAM_ERROR,
+            "That site is taking too long to answer. Try again in a minute.",
+            status_code=504,
+        ) from exc
 
 
 def _finished(key: tuple[str, str], task: asyncio.Task) -> None:

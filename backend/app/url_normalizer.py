@@ -38,45 +38,11 @@ TRACKING_PARAMS = frozenset(
     }
 )
 
-# Short/share hosts worth resolving before extraction.
-SHORTENERS = frozenset(
-    {
-        "pin.it", "vm.tiktok.com", "vt.tiktok.com", "redd.it", "fb.watch",
-        "lnkd.in", "dai.ly", "youtu.be", "t.co", "snd.sc", "ig.me",
-        "instagr.am",
-    }
-)
-
 _SPLIT = re.compile(
     r"^(https?)://([^/?#\s]+)([^?#\s]*)(?:\?([^#\s]*))?(?:#(\S*))?$",
     re.IGNORECASE,
 )
-_HOST = re.compile(r"^(https?)://([^/?#\s]+)", re.IGNORECASE)
 _VIMEO_PATH = re.compile(r"^/(\d{6,})(?:/([0-9a-zA-Z]+))?/?$")
-
-
-def _host_of(url: str) -> str | None:
-    match = _HOST.match((url or "").strip())
-    if not match:
-        return None
-    host = match.group(2).rsplit("@", 1)[-1].split(":")[0]
-    return host.lower().rstrip(".") or None
-
-
-def is_short_link(url: str) -> bool:
-    """True when the URL is a redirect stub whose target we should resolve."""
-    host = _host_of(url)
-    if host is None:
-        return False
-    bare = host[4:] if host.startswith("www.") else host
-    if bare in SHORTENERS:
-        return True
-    # Threads share links redirect to the real post. Exact match or a real
-    # subdomain — a bare endswith would accept "notthreads.net".
-    return any(
-        bare == domain or bare.endswith(f".{domain}")
-        for domain in ("threads.net", "threads.com")
-    )
 
 
 def _rewrite_vimeo(host: str, path: str) -> str | None:

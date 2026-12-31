@@ -136,8 +136,8 @@ def content_disposition(filename: str) -> str:
 
 def _assert_public(source: MediaSource) -> None:
     """Reject media URLs pointing at private address space (SSRF defence)."""
-    if not get_settings().block_private_media_hosts:
-        return
+    if get_settings().proxy or not get_settings().block_private_media_hosts:
+        return  # the operator's proxy looks names up itself
     host = urlsplit(source.url).hostname or ""
     if is_private_host(host):
         logger.error("blocked non-public media host host=%s", host)
@@ -167,7 +167,7 @@ def _client() -> httpx.AsyncClient:
         timeout=httpx.Timeout(settings.upstream_timeout, read=settings.stall_timeout),
         follow_redirects=True,
         limits=httpx.Limits(max_connections=4),
-        proxy=settings.media_proxy,
+        proxy=settings.way_out,
         # Not whatever proxy the environment names: that would go around the gate.
         trust_env=False,
     )
@@ -358,7 +358,7 @@ def build_ffmpeg_args(
 def _ffmpeg_env() -> dict[str, str]:
     """ffmpeg sends http and https alike through ``http_proxy``."""
     env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "no_proxy")}
-    proxy = get_settings().media_proxy
+    proxy = get_settings().way_out
     if proxy:
         env["http_proxy"] = proxy
     return env

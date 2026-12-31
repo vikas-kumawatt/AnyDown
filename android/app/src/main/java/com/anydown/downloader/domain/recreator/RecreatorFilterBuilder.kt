@@ -389,7 +389,7 @@ object RecreatorFilterBuilder {
         "-y", "-hide_banner", "-loglevel", "error", "-i", videoOnlyPath,
         "-f", "concat", "-safe", "0", "-i", audioListPath,
         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "192k", "-t", f(lengthSec), "-movflags", "+faststart", outputPath,
+        "-c:a", "aac", "-b:a", "192k", "-t", f(lengthSec), "-movflags", "+faststart", "-f", "mp4", outputPath,
     )
 
     /**
@@ -423,7 +423,7 @@ object RecreatorFilterBuilder {
                 "-filter_complex", "${cuts}${joined}concat=n=${refRanges.size}:v=0:a=1[aout]",
                 "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy",
                 "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
-                "-t", f(lengthSec), "-movflags", "+faststart", outputPath,
+                "-t", f(lengthSec), "-movflags", "+faststart", "-f", "mp4", outputPath,
             )
         } else if (audioMode == AudioMode.REF && refHasAudio) {
             args += listOf("-i", refPath, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy")
@@ -432,9 +432,9 @@ object RecreatorFilterBuilder {
             } else {
                 args += listOf("-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2")
             }
-            args += listOf("-t", f(lengthSec), "-movflags", "+faststart", outputPath)
+            args += listOf("-t", f(lengthSec), "-movflags", "+faststart", "-f", "mp4", outputPath)
         } else {
-            args += listOf("-c", "copy", "-movflags", "+faststart", outputPath)
+            args += listOf("-c", "copy", "-movflags", "+faststart", "-f", "mp4", outputPath)
         }
         return args
     }

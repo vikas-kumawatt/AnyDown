@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -62,6 +63,9 @@ class Settings(BaseSettings):
     # before the answer is "busy".
     max_concurrent_reads: int = 4
     read_wait: float = 8
+    # Seconds until whoever asked for a link is told it's taking too long. Less
+    # than the 90 the website waits, so that it gets to say why.
+    read_limit: float = 75
     # Refuse links and media addresses that lead to private/loopback addresses, by
     # sending everything through gate.py.
     block_private_media_hosts: bool = True
@@ -70,25 +74,29 @@ class Settings(BaseSettings):
     # fail with a connection reset before extraction even starts — TikTok is
     # ISP-blocked in several countries, ok.ru in others. No extractor fix helps
     # with that; routing the request elsewhere does.
-    # Accepts anything httpx/yt-dlp does, e.g. socks5://host:1080.
+    # Links, media and ffmpeg all go through it. Only http://host:port (with
+    # user:password@ if need be), as ffmpeg quietly ignores any other kind.
     proxy: str = ""
 
     # --- Ops ----------------------------------------------------------------
     log_level: str = "INFO"
 
+    @field_validator("proxy")
+    @classmethod
+    def _http_only(cls, proxy: str) -> str:
+        proxy = proxy.strip()
+        if proxy and not proxy.startswith("http://"):
+            raise ValueError("APP_PROXY has to start with http://")
+        return proxy
+
     @property
-    def media_proxy(self) -> str | None:
-        """What media is fetched through."""
-        if not self.block_private_media_hosts:
-            return None
+    def way_out(self) -> str | None:
+        """The proxy everything is fetched through: the operator's own, or gate.py."""
+        if self.proxy or not self.block_private_media_hosts:
+            return self.proxy or None
         from . import gate
 
         return gate.url()
-
-    @property
-    def read_proxy(self) -> str | None:
-        """What links are read through: the operator's own proxy, if there is one."""
-        return self.proxy or self.media_proxy
 
     @property
     def cors_origin_list(self) -> list[str]:

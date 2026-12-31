@@ -1,6 +1,7 @@
 package com.anydown.downloader.data
 
 import android.util.Log
+import com.anydown.downloader.domain.Links
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -23,6 +24,29 @@ object Http {
     const val BROWSER_UA =
         "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36"
+
+    /** The requests made in [during], so that they can be broken off from elsewhere. */
+    class Requests {
+        @Volatile internal var connection: HttpURLConnection? = null
+
+        /** Makes the one that's going fail. Later ones aren't affected. */
+        fun stop() {
+            connection?.disconnect()
+        }
+
+        fun <T> during(work: () -> T): T {
+            current.set(this)
+            try {
+                return work()
+            } finally {
+                current.remove()
+            }
+        }
+
+        internal companion object {
+            val current = ThreadLocal<Requests>()
+        }
+    }
 
     class HttpException(message: String) : IOException(message)
 
@@ -57,7 +81,7 @@ object Http {
                     return@repeat
                 }
                 if (code !in 200..299) {
-                    throw HttpException("HTTP $code for $current")
+                    throw HttpException("HTTP $code from ${Links.shortened(current)}")
                 }
 
                 val stream = if (connection.contentEncoding?.contains("gzip", true) == true) {
@@ -71,7 +95,7 @@ object Http {
                 connection.disconnect()
             }
         }
-        throw HttpException("too many redirects for $url")
+        throw HttpException("too many redirects from ${Links.shortened(url)}")
     }
 
     data class Response(val body: String, val finalUrl: String, val cookies: String?)
@@ -82,7 +106,7 @@ object Http {
         val connection = open(finalUrl(url, method = "HEAD"), mapOf("Accept-Encoding" to "identity"), null, null)
         try {
             val code = connection.responseCode
-            if (code !in 200..299) throw HttpException("HTTP $code for $url")
+            if (code !in 200..299) throw HttpException("HTTP $code from ${Links.shortened(url)}")
             var total = 0L
             connection.inputStream.use { input ->
                 dest.outputStream().use { output ->
@@ -160,7 +184,8 @@ object Http {
         cookies?.takeIf { it.isNotBlank() }?.let {
             connection.setRequestProperty("Cookie", it)
         }
-        Log.d(TAG, "$method $url")
+        Log.d(TAG, "$method ${Links.shortened(url)}")
+        Requests.current.get()?.connection = connection
         return connection
     }
 

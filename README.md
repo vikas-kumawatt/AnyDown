@@ -224,6 +224,8 @@ All backend settings are `APP_`-prefixed environment variables (see
 | `APP_MAX_MERGE_BYTES` | `209715200` | Downloads that need ffmpeg and are bigger get the best quality that fits, and the page says so |
 | `APP_MAX_CONCURRENT_DOWNLOADS` | `2` | Extra requests get `503 BUSY` |
 | `APP_MAX_CONCURRENT_READS` | `4` | Links read at once. More wait a few seconds, then get `503 BUSY` |
+| `APP_READ_LIMIT` | `75` | Seconds a link may take to read before the page is told to try again |
+| `APP_PROXY` | unset | `http://host:port` to send all links and media through, for sites that block the server's network |
 | `APP_STALL_TIMEOUT` | `60` | Seconds a source may send nothing before its download is dropped |
 | `APP_APP_KEY` | unset | Optional shared secret, see below |
 
@@ -256,8 +258,8 @@ chunk size whether a video is 5 MB or 5 GB.
 **Everything goes out through one door.** Links come from strangers, and can lead or
 redirect to addresses inside the server's own network. `app/gate.py` is a small
 local proxy that the app, yt-dlp and ffmpeg all connect through, and it only
-connects to public addresses. The exception is reading links through
-`APP_PROXY`, when that's set: then that proxy decides.
+connects to public addresses. With `APP_PROXY` set, everything goes through that
+proxy instead, and it decides.
 
 Smaller notes: merged output is *fragmented* MP4 (`frag_keyframe+empty_moov`),
 since a normal MP4 writes its index at the end and can't be streamed; VP9/Opus

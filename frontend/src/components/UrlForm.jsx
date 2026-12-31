@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { findLink } from '../links.js'
 import { detectPlatform } from '../platforms.js'
 import { CloseButton, GhostButton, PrimaryButton } from './Primitives.jsx'
 
@@ -10,10 +11,12 @@ import { CloseButton, GhostButton, PrimaryButton } from './Primitives.jsx'
  */
 export function UrlForm({ url, onUrlChange, onSubmit, onCancel, busy }) {
   const [focused, setFocused] = useState(false)
-  const platform = url.trim() ? detectPlatform(url) : null
+  const platform = url.trim() ? detectPlatform(findLink(url)) : null
 
   return (
+    // The browser's own check would turn away text with a link in it.
     <form
+      noValidate
       onSubmit={(event) => {
         event.preventDefault()
         if (!busy && url.trim()) onSubmit()

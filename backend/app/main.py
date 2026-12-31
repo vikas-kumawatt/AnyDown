@@ -290,7 +290,7 @@ async def _plans_for(url: str, *, use_cache: bool = True):
     await _assert_public_link(normalized)
 
     if resolvers.handles(normalized):
-        direct = await resolvers.resolve(normalized)
+        direct = await resolvers.resolve(normalized, use_cache=use_cache)
         if direct is not None:
             return (
                 {
@@ -405,7 +405,7 @@ async def api_download(
 
     return StreamingResponse(
         guarded(),
-        media_type=MEDIA_TYPES.get(plan.ext, "application/octet-stream"),
+        media_type=_media_type(plan),
         headers=headers,
     )
 
@@ -424,6 +424,12 @@ async def api_health() -> HealthResponse:
 # --------------------------------------------------------------------------
 # Helpers
 # --------------------------------------------------------------------------
+
+
+def _media_type(plan: DownloadPlan) -> str:
+    kind = MEDIA_TYPES.get(plan.ext, "application/octet-stream")
+    # MP4 and WebM hold either.
+    return kind.replace("video/", "audio/") if plan.kind == "audio" else kind
 
 
 def _apply_size_guard(

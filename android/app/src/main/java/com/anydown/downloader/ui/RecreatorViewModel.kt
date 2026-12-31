@@ -178,11 +178,12 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
     fun startRecreate() = start(_state.value.refVideos)
 
     /** Goes again with those of the batch that never got as far as being matched. */
-    fun retryBatch() = start(
-        RecreatorBus.batch.value.filter { it.needsRetry }.map { PickedVideo(Uri.parse(it.refUri), it.name) },
-    )
+    fun retryBatch() {
+        val again = RecreatorBus.batch.value.filter { it.needsRetry }
+        start(again.map { PickedVideo(Uri.parse(it.refUri), it.name) }, insteadOf = again.map { it.id })
+    }
 
-    private fun start(refs: List<PickedVideo>) {
+    private fun start(refs: List<PickedVideo>, insteadOf: List<String> = emptyList()) {
         val s = _state.value
         if (refs.isEmpty() || s.ogVideos.isEmpty()) return
         _state.update { it.copy(message = null) }
@@ -196,6 +197,7 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
             audioMode = s.audioMode,
             autoTiming = s.autoTiming,
             reviewFirst = s.reviewFirst,
+            insteadOf = insteadOf,
         )
     }
 
