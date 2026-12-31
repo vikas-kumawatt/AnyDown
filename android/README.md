@@ -93,7 +93,8 @@ build uses, and a file that doesn't match stops the build. After changing a vers
 or on a Dependabot pull request that does, add the new ones and commit the file:
 
 ```bash
-gradle --write-verification-metadata sha256 \
+# The empty folder matters: files Gradle already has aren't written down.
+GRADLE_USER_HOME="$(mktemp -d)" gradle --write-verification-metadata sha256 \
   :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease
 ```
 
