@@ -52,7 +52,8 @@ export function CloseButton({ onClick, label = 'Clear' }) {
       type="button"
       onClick={onClick}
       aria-label={label}
-      className="flex h-[26px] w-[26px] shrink-0 items-center justify-center
+      className="relative flex h-[26px] w-[26px] shrink-0 items-center justify-center
+                 before:absolute before:-inset-[9px] before:content-['']
                  rounded-full bg-raised text-ink-2 transition hover:bg-pressed"
     >
       <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
@@ -85,7 +86,7 @@ export function StatusChip({ label, tone = 'neutral' }) {
  */
 export function Notice({ tone = 'neutral', children, detail, onDismiss }) {
   return (
-    <div className="rounded-card bg-surface p-4">
+    <div role={tone === 'error' ? 'alert' : 'status'} className="rounded-card bg-surface p-4">
       <div className="flex items-start gap-3">
         <span
           className={`mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full ${TONE[tone]}`}

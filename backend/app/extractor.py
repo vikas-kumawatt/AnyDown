@@ -12,6 +12,7 @@ Two responsibilities, kept separate so the planning half is testable offline:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import queue
@@ -20,7 +21,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import yt_dlp
 from yt_dlp.utils import DownloadError, ExtractorError, UnsupportedError
@@ -525,7 +526,7 @@ def build_plans_from_direct(result: "DirectResult") -> dict[str, DownloadPlan]:
     no new streaming code — `open_direct_stream` handles it unchanged.
     """
     plans: dict[str, DownloadPlan] = {}
-    for index, media in enumerate(result.media):
+    for media in result.media:
         source = MediaSource(
             url=media.url,
             ext=media.ext,
@@ -533,7 +534,7 @@ def build_plans_from_direct(result: "DirectResult") -> dict[str, DownloadPlan]:
             headers=dict(media.headers),
         )
         plan = DownloadPlan(
-            id=f"d-{index}",
+            id=_direct_id(media.url, plans),
             kind="image" if media.kind == "image" else "progressive",
             label=media.label,
             ext=media.ext,
@@ -546,6 +547,24 @@ def build_plans_from_direct(result: "DirectResult") -> dict[str, DownloadPlan]:
         )
         plans[plan.id] = plan
     return plans
+
+
+def _direct_id(url: str, taken: "dict[str, DownloadPlan]") -> str:
+    """Names what's at an address, so it's the same however often it is asked for.
+
+    A position isn't: posts get edited, and "the second one" could then be another
+    video. The path is what stays; servers and signatures change every time.
+    """
+    path = urlsplit(url).path.lstrip("/")
+    # One video can have several of these.
+    if path.endswith((".m3u8", ".mpd")):
+        path = path.rpartition("/")[0]
+    base = "d-" + hashlib.sha256(path.encode()).hexdigest()[:12]
+    name, count = base, 1
+    while name in taken:
+        count += 1
+        name = f"{base}-{count}"
+    return name
 
 
 def _label_for(height: int, ext: str) -> str:

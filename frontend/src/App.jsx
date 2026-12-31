@@ -80,6 +80,14 @@ export default function App() {
     }
   }, [url, clearTimers])
 
+  const cancel = useCallback(() => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    clearTimers()
+    setBusy(false)
+    setSlow(false)
+  }, [clearTimers])
+
   const startDownload = useCallback(
     async (format) => {
       // Shares the fetch's controller: a new link, or another quality, ends this.
@@ -136,7 +144,13 @@ export default function App() {
       </header>
 
       <div className="mt-5">
-        <UrlForm url={url} onUrlChange={setUrl} onSubmit={fetchMedia} busy={busy} />
+        <UrlForm
+          url={url}
+          onUrlChange={setUrl}
+          onSubmit={fetchMedia}
+          onCancel={cancel}
+          busy={busy}
+        />
       </div>
 
       <div className="mt-4 space-y-4">
@@ -166,6 +180,12 @@ export default function App() {
             {lowered} instead.
           </Notice>
         )}
+
+        {/* Said out loud by screen readers; what's found appears without a sound. */}
+        <p role="status" className="sr-only">
+          {busy ? 'Reading link' : media ? `Found ${media.title || 'a video'}` : ''}
+          {startedId ? ' Starting download' : ''}
+        </p>
 
         {media && (
           <div className="pt-6">

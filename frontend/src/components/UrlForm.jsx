@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { detectPlatform } from '../platforms.js'
-import { CloseButton, PrimaryButton } from './Primitives.jsx'
+import { CloseButton, GhostButton, PrimaryButton } from './Primitives.jsx'
 
 /**
  * The paste field, on its own raised surface with a clear button.
@@ -8,7 +8,7 @@ import { CloseButton, PrimaryButton } from './Primitives.jsx'
  * A boxed input with a floating label is the most recognisable stock-form tell
  * there is, so this is borderless text on a surface instead.
  */
-export function UrlForm({ url, onUrlChange, onSubmit, busy }) {
+export function UrlForm({ url, onUrlChange, onSubmit, onCancel, busy }) {
   const [focused, setFocused] = useState(false)
   const platform = url.trim() ? detectPlatform(url) : null
 
@@ -22,7 +22,7 @@ export function UrlForm({ url, onUrlChange, onSubmit, busy }) {
       <div
         className={`flex items-center gap-2.5 rounded-card bg-surface px-4 py-3.5
                     transition ${
-                      focused ? 'ring-1 ring-edge-strong' : 'ring-1 ring-edge'
+                      focused ? 'ring-2 ring-edge-strong' : 'ring-1 ring-edge'
                     }`}
       >
         <input
@@ -71,6 +71,11 @@ export function UrlForm({ url, onUrlChange, onSubmit, busy }) {
           onClick={onSubmit}
         />
       </div>
+      {busy && (
+        <div className="mt-3 flex justify-end">
+          <GhostButton label="Cancel" onClick={onCancel} />
+        </div>
+      )}
     </form>
   )
 }

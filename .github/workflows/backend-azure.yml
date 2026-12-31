@@ -75,6 +75,7 @@ jobs:
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: backend
+          build-args: APP_COMMIT=${{ github.sha }}
           push: true
           tags: |
             ${{ env.IMAGE }}:${{ github.sha }}
@@ -118,17 +119,29 @@ jobs:
             --query properties.configuration.ingress.fqdn -o tsv)"
           echo "URL=https://${fqdn}" >> "$GITHUB_ENV"
 
-      # The app scales to zero, so allow for a cold start.
+      # The app scales to zero, so allow for a cold start. The old version goes on
+      # answering until the new one is up, and for good if it never comes up, so
+      # an answer only counts if it's from what was just built.
       - name: Health check
         run: |
           for attempt in $(seq 1 12); do
             if body="$(curl -fsS --max-time 20 "${URL}/api/health")"; then
               echo "$body"
+              commit="$(jq -r '.commit // "unknown"' <<< "$body" || true)"
+              if [ "$commit" != "$GITHUB_SHA" ]; then
+                echo "still the version from ${commit} (attempt ${attempt}); waiting"
+                sleep 10
+                continue
+              fi
+              if [ "$(jq -r '.ffmpeg // empty' <<< "$body")" = "" ]; then
+                echo "::error::The new version is up, but without ffmpeg, so most downloads won't work."
+                exit 1
+              fi
               echo "### Backend deployed: ${URL}" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             echo "not answering yet (attempt ${attempt}); waiting"
             sleep 10
           done
-          echo "::error::${URL}/api/health never answered. Logs: az containerapp logs show -n ${APP_NAME} -g ${RESOURCE_GROUP} --follow"
+          echo "::error::${URL}/api/health never answered as ${GITHUB_SHA}. Logs: az containerapp logs show -n ${APP_NAME} -g ${RESOURCE_GROUP} --follow"
           exit 1

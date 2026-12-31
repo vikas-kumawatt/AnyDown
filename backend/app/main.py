@@ -9,6 +9,7 @@ pydantic body model being silently misread as a query parameter.
 import asyncio
 import html
 import logging
+import os
 import secrets
 import shutil
 import subprocess
@@ -36,6 +37,7 @@ from .extractor import (
     resolve,
     warm_up,
 )
+from .logs import set_up_logging
 from .platforms import MAX_URL_LENGTH, host_of, is_private_host, validate_source_url
 from .url_normalizer import normalize
 from .schemas import (
@@ -57,10 +59,7 @@ from .streaming import (
 
 settings = get_settings()
 
-logging.basicConfig(
-    level=settings.log_level.upper(),
-    format="%(asctime)s %(levelname)s %(name)s %(message)s",
-)
+set_up_logging(settings.log_level)
 logger = logging.getLogger("app")
 
 # slowapi needs a limit string at decoration time. An empty APP_RATE_LIMITS
@@ -418,6 +417,7 @@ async def api_health() -> HealthResponse:
         version=__version__,
         ytdlp_version=yt_dlp.version.__version__,
         ffmpeg=ffmpeg_version(),
+        commit=os.environ.get("APP_COMMIT") or None,
     )
 
 

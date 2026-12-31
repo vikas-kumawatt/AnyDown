@@ -20,6 +20,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
+# Which version this is, for the health check after a rollout. Last, as it's new every time.
+ARG APP_COMMIT=""
+ENV APP_COMMIT=${APP_COMMIT}
+
 # No media is ever written to disk at runtime (only yt-dlp's player-code cache
 # in /tmp), so run unprivileged.
 RUN useradd --create-home --uid 10001 appuser

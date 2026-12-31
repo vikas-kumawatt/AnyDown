@@ -29,6 +29,13 @@ def stub_resolve(monkeypatch, youtube_info: dict):
     return calls
 
 
+def test_health_says_which_commit_is_running(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("APP_COMMIT", raising=False)
+    assert client.get("/api/health").json()["commit"] is None
+    monkeypatch.setenv("APP_COMMIT", "5177f12")
+    assert client.get("/api/health").json()["commit"] == "5177f12"
+
+
 def test_health_reports_engine_versions(client: TestClient) -> None:
     body = client.get("/api/health").json()
     assert body["status"] == "ok"
