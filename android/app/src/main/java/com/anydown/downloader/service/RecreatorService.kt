@@ -117,6 +117,17 @@ class RecreatorService : Service() {
             return jobId
         }
 
+        /** For when the app opens: a run that was killed had no chance to tidy up. */
+        suspend fun dropLeftovers(context: Context) = withContext(Dispatchers.IO) {
+            if (workLock.tryLock()) {
+                try {
+                    RecreatorProjects.dropLeftovers(context)
+                } finally {
+                    workLock.unlock()
+                }
+            }
+        }
+
         private fun projectId(jobId: String, index: Int) = "$jobId-${index + 1}"
 
         /** Renders projects of the current batch, one after another. */
@@ -223,8 +234,12 @@ class RecreatorService : Service() {
                     autoTiming = autoTiming,
                 )
                 launchJob(jobId, "Recreate failed.") { onProgress ->
-                    if (req.refs.size == 1) recreateOne(req, reviewFirst, onProgress)
-                    else recreateBatch(req, reviewFirst, onProgress)
+                    try {
+                        if (req.refs.size == 1) recreateOne(req, reviewFirst, onProgress)
+                        else recreateBatch(req, reviewFirst, onProgress)
+                    } finally {
+                        RecreatorProjects.dropLeftovers(this@RecreatorService)
+                    }
                 }
             }
 

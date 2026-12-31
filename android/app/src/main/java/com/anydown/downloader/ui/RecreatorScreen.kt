@@ -583,7 +583,7 @@ private fun SavedProjects(
                 )
                 Text(
                     listOfNotNull(
-                        "${project.shots} shots",
+                        if (project.isDamaged) "Can't be opened" else "${project.shots} shots",
                         Filenames.formatBytes(project.bytes),
                         project.sharedBytes.takeIf { it > 0 }?.let { "+ ${Filenames.formatBytes(it)} shared" },
                         DateUtils.getRelativeTimeSpanString(project.updatedAt).toString(),
@@ -598,7 +598,7 @@ private fun SavedProjects(
                 TextAction("Open now", {}, color = Palette.success)
                 if (!running) TextAction("Delete", { confirming = project.id })
             } else if (!running) {
-                TextAction("Open", { onOpen(project.id) }, color = Palette.text)
+                if (!project.isDamaged) TextAction("Open", { onOpen(project.id) }, color = Palette.text)
                 TextAction("Delete", { confirming = project.id })
             }
         }

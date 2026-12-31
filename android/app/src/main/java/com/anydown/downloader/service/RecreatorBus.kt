@@ -141,7 +141,7 @@ object RecreatorBus {
     fun progress(percent: Float, stage: String, log: String, jobId: String? = null) {
         _state.update { cur ->
             if (cur.isStale(jobId)) return@update cur
-            val nextLogs = (cur.logs + log).takeLast(120)
+            val nextLogs = if (log.isEmpty()) cur.logs else (cur.logs + log).takeLast(120)
             cur.copy(
                 percent = percent.coerceIn(0f, 100f),
                 stage = stage,

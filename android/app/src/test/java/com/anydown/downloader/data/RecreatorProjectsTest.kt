@@ -10,12 +10,14 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.SourceMeta
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 
 class RecreatorProjectsTest {
 
@@ -90,5 +92,51 @@ class RecreatorProjectsTest {
         project("a", File(RecreatorProjects.originals(context, "run"), "og_0.mp4").filled(10))
         RecreatorProjects.delete(context, "old")
         assertEquals(listOf("a"), RecreatorProjects.list(context).map { it.id })
+    }
+
+    @Test
+    fun `a damaged project is listed, and nothing it may need is removed until it's deleted`() {
+        val original = File(RecreatorProjects.originals(context, "run"), "og_0.mp4").filled(10)
+        project("a", original)
+        val unused = File(RecreatorProjects.originals(context, "stopped"), "og_0.mp4").filled(10)
+        File(RecreatorProjects.dir(context, "a"), "project.json").writeText("{ half a pro")
+
+        assertEquals(listOf("a" to true), RecreatorProjects.list(context).map { it.id to it.isDamaged })
+        RecreatorProjects.cleanUp(context)
+        assertTrue(original.isFile)
+        assertTrue(RecreatorProjects.list(context).isNotEmpty())
+
+        RecreatorProjects.delete(context, "a")
+        assertEquals(listOf(false, false), listOf(original, unused).map { it.exists() })
+    }
+
+    @Test
+    fun `a project missing one of its videos can still be deleted`() {
+        val original = File(RecreatorProjects.originals(context, "run"), "og_0.mp4").filled(10)
+        project("a", original)
+        original.delete()
+        assertTrue(RecreatorProjects.list(context).single().isDamaged)
+        RecreatorProjects.delete(context, "a")
+        assertEquals(emptyList<Any>(), RecreatorProjects.list(context))
+    }
+
+    @Test
+    fun `leftovers go without touching the shots rendered for a project`() {
+        project("a", File(RecreatorProjects.originals(context, "run"), "og_0.mp4").filled(10))
+        val segment = File(RecreatorProjects.segments(context, "a"), "s.mp4").filled(10)
+        val unused = File(RecreatorProjects.originals(context, "stopped"), "og_0.mp4").filled(10)
+        val unmatched = File(RecreatorProjects.inputs(context, "stopped-1"), "ref_input.mp4").filled(10)
+        RecreatorProjects.dropLeftovers(context)
+        assertEquals(listOf(true, false, false), listOf(segment, unused, unmatched).map { it.exists() })
+    }
+
+    @Test
+    fun `a save that fails says so and leaves the good copy`() {
+        project("a", File(RecreatorProjects.originals(context, "run"), "og_0.mp4").filled(10))
+        val plan = RecreatorProjects.load(context, "a")!!.plan
+        // Something that can't be written to, as the tests may run as root.
+        File(RecreatorProjects.dir(context, "a"), "project.json.part").mkdirs()
+        assertThrows(IOException::class.java) { RecreatorProjects.save(context, "a", plan.copy(refWidth = 7)) }
+        assertEquals(1, RecreatorProjects.load(context, "a")!!.plan.refWidth)
     }
 }

@@ -31,11 +31,15 @@ import com.anydown.downloader.domain.recreator.RecreatorSampling
 import com.anydown.downloader.domain.recreator.ShotMatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -106,19 +110,57 @@ object RecreatorEngine {
         context: Context,
         uri: Uri,
         dest: File,
+        onCopied: (bytes: Int) -> Unit,
     ): File = withContext(Dispatchers.IO) {
         if (uri.scheme == "file" && uri.path != null) {
             val f = File(uri.path!!)
             if (f.isFile) return@withContext f
         }
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(dest).use { output -> input.copyTo(output, bufferSize = 256 * 1024) }
-        } ?: throw IllegalStateException("Could not open selected video: $uri")
+        context.contentResolver.openInputStream(uri)?.use { input -> copy(input, dest, onCopied) }
+            ?: throw IllegalStateException("Could not open selected video: $uri")
         dest
     }
 
-    /** Says so up front, rather than failing most of the way through a copy. */
-    private fun checkSpace(context: Context, uris: List<Uri>, dir: File) {
+    /**
+     * Stops as soon as the job is cancelled. A film takes minutes to copy, and one
+     * kept in the cloud can leave a read waiting for just as long, so [input] is
+     * closed under it. What was copied goes too.
+     */
+    internal suspend fun copy(input: InputStream, dest: File, onCopied: (bytes: Int) -> Unit) = coroutineScope {
+        val closer = launch(Dispatchers.IO) {
+            try {
+                awaitCancellation()
+            } finally {
+                runCatching { input.close() }
+            }
+        }
+        try {
+            FileOutputStream(dest).use { output ->
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    ensureActive()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    onCopied(read)
+                }
+            }
+            ensureActive()
+        } catch (e: Exception) {
+            dest.delete()
+            // Being closed looks like a read error.
+            ensureActive()
+            throw e
+        } finally {
+            closer.cancel()
+        }
+    }
+
+    /**
+     * Says so up front, rather than failing most of the way through a copy.
+     * Returns how much there is to copy, as far as is known.
+     */
+    private fun checkSpace(context: Context, uris: List<Uri>, dir: File): Long {
         val needed = uris.filter { it.scheme != "file" }.sumOf { uri ->
             runCatching {
                 context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
@@ -135,6 +177,7 @@ object RecreatorEngine {
                     "Deleting saved projects below may help.",
             )
         }
+        return needed
     }
 
     private fun resolveSourceExtension(context: Context, uri: Uri, displayName: String, mime: String): String {
@@ -167,13 +210,25 @@ object RecreatorEngine {
     ): Prepared {
         RecreatorProjects.cleanUp(context)
         val originalsDir = RecreatorProjects.originals(context, req.jobId)
-        checkSpace(context, req.ogUris + req.refs.map { it.uri }, originalsDir)
+        val toCopy = checkSpace(context, req.ogUris + req.refs.map { it.uri }, originalsDir)
 
         onProgress(2f, "Preparing media…", "[1/5] Preparing reference and OG source(s)…")
+        var copied = 0L
+        var shownPercent = 0
+        fun progress() = 2f + shownPercent * 0.08f
+        val onCopied = { bytes: Int ->
+            copied += bytes
+            val percent = if (toCopy > 0) (copied * 100 / toCopy).toInt().coerceAtMost(100) else 0
+            // The log is short, and every line of it is kept for a reason.
+            if (percent > shownPercent) {
+                shownPercent = percent
+                onProgress(progress(), "Copying videos… $percent%", "")
+            }
+        }
         val refs = req.refs.associate { ref ->
             ref.projectId to try {
                 val dest = File(RecreatorProjects.inputs(context, ref.projectId), "ref_input.mp4")
-                Result.success(copyUriToWork(context, ref.uri, dest))
+                Result.success(copyUriToWork(context, ref.uri, dest, onCopied))
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 Result.failure(e)
@@ -185,7 +240,7 @@ object RecreatorEngine {
             val mime = runCatching { context.contentResolver.getType(uri).orEmpty() }.getOrDefault("")
             val name = queryDisplayName(context, uri, if (mime.startsWith("image/")) "og_$idx.jpg" else "og_$idx.mp4")
             val ext = resolveSourceExtension(context, uri, name, mime)
-            val local = copyUriToWork(context, uri, File(originalsDir, "og_${idx}.$ext"))
+            val local = copyUriToWork(context, uri, File(originalsDir, "og_${idx}.$ext"), onCopied)
             val probed = FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath)
             val isImg = isImageSource(ext, mime, probed)
             val shown = if (isImg) FfmpegRunner.photoSize(context, req.jobId, local.absolutePath) else null
@@ -217,7 +272,7 @@ object RecreatorEngine {
                 isImage = isImg,
             )
             onProgress(
-                10f + idx * 4f,
+                progress(),
                 "Probed ${name.take(24)}",
                 if (isImg) {
                     "      Source og_$idx ($name): ${meta.width}x${meta.height}, still image"
