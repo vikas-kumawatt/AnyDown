@@ -96,12 +96,14 @@ object TeraboxParser {
             val name = JsonLite.string(entry, "server_filename")
                 ?: JsonLite.string(entry, "filename")
             val size = JsonLite.long(entry, "size")?.takeIf { it > 0 }
-            if (title == null) title = name
             if (thumbnail == null) thumbnail = thumbnailFrom(entry)
 
-            val ext = name?.substringAfterLast('.', "")?.lowercase()?.takeIf {
+            val known = name?.substringAfterLast('.', "")?.takeIf {
                 it.length in 2..5 && it.all(Char::isLetterOrDigit)
-            } ?: "mp4"
+            }
+            val ext = known?.lowercase() ?: "mp4"
+            // Saving adds the extension back.
+            if (title == null) title = if (known != null) name.removeSuffix(".$known").ifBlank { null } else name
 
             media += DirectMedia(
                 url = dlink,

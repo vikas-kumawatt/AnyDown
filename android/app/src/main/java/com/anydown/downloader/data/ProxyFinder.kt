@@ -2,6 +2,7 @@ package com.anydown.downloader.data
 
 import android.util.Log
 import com.anydown.downloader.domain.ProxyList
+import com.anydown.downloader.domain.Links
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -62,7 +63,7 @@ object ProxyFinder {
         if (candidates.isEmpty()) {
             throw IOException("Couldn't download a proxy list. Check your connection.")
         }
-        Log.i(TAG, "testing ${candidates.size} proxies against $testUrl")
+        Log.i(TAG, "testing ${candidates.size} proxies against ${Links.shortened(testUrl)}")
 
         val hits = Channel<Found>(Channel.UNLIMITED)
         val found = mutableListOf<Found>()

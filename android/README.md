@@ -110,7 +110,8 @@ test checks.
 - **Paste a link**, tap Fetch, tap a quality.
 - Or **Share → AnyDown** from YouTube/TikTok/etc. The app pulls the URL out of
   the shared text and reads it straight away. Choose a **default quality** under
-  **DOWNLOAD SETTINGS** and shared links download without another tap.
+  **DOWNLOAD SETTINGS** and shared links download without another tap, up to five at a
+  time. More than that are listed first.
 - **Playlists**, posts with several videos, and several links pasted together
   open as a list to pick from (the first 200 of a playlist, 50 pasted links).
 - **MP3** is converted on the phone and gets the title and cover art. **Audio only** is

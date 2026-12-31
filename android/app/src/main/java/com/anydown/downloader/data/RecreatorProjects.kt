@@ -94,6 +94,10 @@ object RecreatorProjects {
         }
     }
 
+    fun name(context: Context, id: String): String = runCatching {
+        JSONObject(File(File(root(context), id), FILE).readText()).getString("name")
+    }.getOrNull().orEmpty().ifBlank { "Untitled" }
+
     private fun digest(plan: JSONObject) = RecreatorFilterBuilder.fingerprint(listOf(listOf(plan.toString())))
 
     /** Null if it's gone, damaged, or missing one of its videos. */

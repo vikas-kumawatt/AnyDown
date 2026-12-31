@@ -6,6 +6,9 @@ object Links {
     /** More than this at once is a mis-paste, not a wish list. */
     const val MAX_LINKS = 50
 
+    /** More than this start only after a look: another app can share without a tap in this one. */
+    const val MAX_UNASKED = 5
+
     private val URL = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
 
     /** What a sentence puts after a link: `(see https://x.y/z).` */
@@ -29,6 +32,13 @@ object Links {
             end--
         }
         return url.substring(0, end)
+    }
+
+    /** [text] with only the site left of each link, for the phone's log. */
+    fun shortened(text: String): String = URL.replace(text) { link ->
+        val end = link.value.indexOfAny(charArrayOf('/', '?', '#'), startIndex = link.value.indexOf("//") + 2)
+        val site = (if (end < 0) link.value else link.value.substring(0, end)).substringAfterLast('@').substringAfter("//")
+        if (end < 0) site else "$site/…"
     }
 
     /**

@@ -62,7 +62,7 @@ class TeraboxParserTest {
         """.trimIndent()
 
         val result = TeraboxParser.parseShareInfo(json)!!
-        assertEquals("Holiday clip.mp4", result.title)
+        assertEquals("Holiday clip", result.title)
         // Largest thumbnail wins.
         assertEquals("https://thumb/l.jpg", result.thumbnail)
         assertEquals(1, result.media.size)
@@ -111,7 +111,7 @@ class TeraboxParserTest {
         """.trimIndent()
         val result = TeraboxParser.parseShareInfo(json)!!
         assertEquals(2, result.media.size)
-        assertEquals("one.mp4", result.title)
+        assertEquals("one", result.title)
         assertEquals(listOf("one.mp4", "two.mkv"), result.media.map { it.label })
     }
 
@@ -134,5 +134,15 @@ class TeraboxParserTest {
         assertTrue(info.contains("shorturl=abc"))
         assertTrue(info.contains("jsToken=TOKEN"))
         assertTrue(info.contains("root=1"))
+    }
+
+    @Test
+    fun `the title has no extension, as saving adds it`() {
+        fun title(name: String) =
+            TeraboxParser.parseShareInfo("""{"list":[{"isdir":0,"server_filename":"$name","dlink":"https://d/1"}]}""")!!.title
+        assertEquals("Holiday", title("Holiday.MP4"))
+        assertEquals("Part 1.5", title("Part 1.5.mkv"))
+        assertEquals("Vol. 2 of many", title("Vol. 2 of many"))
+        assertEquals("TeraBox file", title(".mp4"))
     }
 }

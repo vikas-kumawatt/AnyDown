@@ -65,9 +65,17 @@ object RecreatorBus {
     private val _batch = MutableStateFlow(emptyList<BatchItem>())
     val batch: StateFlow<List<BatchItem>> = _batch
 
-    fun startBatch(jobId: String, items: List<BatchItem>, initialStage: String) {
+    /**
+     * With [insteadOf], ids from the batch there is, [items] take the places of those
+     * and the rest of it stays.
+     */
+    fun startBatch(jobId: String, items: List<BatchItem>, initialStage: String, insteadOf: List<String> = emptyList()) {
+        val all = if (insteadOf.isEmpty()) items else {
+            val again = insteadOf.zip(items).toMap()
+            _batch.value.map { again[it.id] ?: it }
+        }
         reset(jobId, initialStage)
-        _batch.value = items
+        _batch.value = all
     }
 
     /** Renders those of the batch in [ids], which are matched already. */

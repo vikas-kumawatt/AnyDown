@@ -190,7 +190,7 @@ object GoogleDriveClient {
             )
             if (response.code in 200..299) GoogleDrive.parseUserEmail(response.body) else null
         } catch (e: Exception) {
-            Log.w(TAG, "couldn't fetch Drive user email: ${e.message}")
+            Log.w(TAG, "couldn't fetch Drive user email: ${e.forLog()}")
             null
         }
     }
@@ -316,7 +316,7 @@ object GoogleDriveClient {
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Log.w(TAG, "couldn't check the upload: ${e.message}")
+        Log.w(TAG, "couldn't check the upload: ${e.forLog()}")
         false
     }
 
