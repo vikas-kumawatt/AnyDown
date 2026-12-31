@@ -84,8 +84,8 @@ android {
         // git tag minus its "v". versionCode must only ever increase — Android
         // refuses to install an APK whose versionCode is lower than the one
         // already on the device.
-        versionCode = 24
-        versionName = "1.14.3"
+        versionCode = 25
+        versionName = "1.14.4"
 
         // youtubedl-android ships a Python runtime and yt-dlp/ffmpeg binaries per
         // ABI. Every ABI you keep is roughly another 25-35 MB of APK. arm64-v8a
