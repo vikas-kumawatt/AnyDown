@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +42,14 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,6 +84,7 @@ fun PrimaryButton(
             .background(if (enabled) Palette.accent else Palette.surfaceRaised)
             .clickable(
                 enabled = enabled && !loading,
+                role = Role.Button,
                 interactionSource = interaction,
                 indication = null,
                 onClick = onClick,
@@ -92,6 +102,7 @@ fun PrimaryButton(
             }
             Text(
                 if (loading) loadingLabel else label,
+                modifier = if (loading) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier,
                 style = Type.button,
                 color = if (enabled) Palette.onAccent else Palette.textTertiary,
             )
@@ -106,6 +117,8 @@ fun GhostButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     color: Color = Palette.textSecondary,
+    /** Read out instead of [label], where that's a symbol. */
+    description: String? = null,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -115,10 +128,14 @@ fun GhostButton(
             .clip(RoundedCornerShape(10.dp))
             .background(if (pressed) Palette.surfacePressed else Color.Transparent)
             .border(1.dp, Palette.border, RoundedCornerShape(10.dp))
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 9.dp),
     ) {
-        Text(label, style = Type.label.copy(color = color, letterSpacing = 0.8.sp))
+        Text(
+            label,
+            modifier = if (description == null) Modifier else Modifier.semantics { contentDescription = description },
+            style = Type.label.copy(color = color, letterSpacing = 0.8.sp),
+        )
     }
 }
 
@@ -135,14 +152,14 @@ fun TextAction(
         style = Type.label.copy(color = color),
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 8.dp),
     )
 }
 
-/** A circular icon button. Used for clearing the input. */
+/** A circular icon button. [label] is what a screen reader says it does. */
 @Composable
-fun CloseButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+fun CloseButton(onClick: () -> Unit, modifier: Modifier = Modifier, label: String = "Clear") {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
 
@@ -151,7 +168,8 @@ fun CloseButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
             .size(26.dp)
             .clip(CircleShape)
             .background(if (pressed) Palette.surfacePressed else Palette.surfaceRaised)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
         androidx.compose.foundation.Canvas(Modifier.size(10.dp)) {
@@ -193,10 +211,12 @@ fun Notice(
 ) {
     var showDetail by rememberSaveable { mutableStateOf(false) }
     val accent = tone.color()
+    val context = LocalContext.current
 
     Column(
         modifier
             .fillMaxWidth()
+            .semantics { liveRegion = if (tone == NoticeTone.ERROR) LiveRegionMode.Assertive else LiveRegionMode.Polite }
             .clip(RoundedCornerShape(CardRadius))
             .background(Palette.surface)
             .padding(16.dp)
@@ -217,20 +237,30 @@ fun Notice(
             )
             if (onDismiss != null) {
                 Spacer(Modifier.width(8.dp))
-                CloseButton(onDismiss)
+                CloseButton(onDismiss, label = "Dismiss")
             }
         }
 
         if (detail != null) {
             Spacer(Modifier.height(10.dp))
-            Text(
-                if (showDetail) "Hide details" else "Show details",
-                style = Type.label.copy(color = accent),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { showDetail = !showDetail }
-                    .padding(vertical = 4.dp),
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                Text(
+                    if (showDetail) "Hide details" else "Show details",
+                    style = Type.label.copy(color = accent),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(role = Role.Button) { showDetail = !showDetail }
+                        .padding(vertical = 4.dp),
+                )
+                if (tone == NoticeTone.ERROR) Text(
+                    "Copy details",
+                    style = Type.label.copy(color = Palette.textSecondary),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(role = Role.Button) { FileActions.copyDetails(context, message, detail) }
+                        .padding(vertical = 4.dp),
+                )
+            }
             AnimatedVisibility(showDetail) {
                 Column {
                     Spacer(Modifier.height(10.dp))
@@ -289,7 +319,7 @@ fun QualityCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(CardRadius))
             .background(if (pressed) Palette.surfacePressed else Palette.surface)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -346,6 +376,11 @@ fun ProgressBar(fraction: Float?, modifier: Modifier = Modifier) {
             .height(4.dp)
             .clip(RoundedCornerShape(2.dp))
             .background(Palette.surfaceRaised)
+            .semantics {
+                progressBarRangeInfo =
+                    if (fraction == null) ProgressBarRangeInfo.Indeterminate
+                    else ProgressBarRangeInfo(fraction.coerceIn(0f, 1f), 0f..1f)
+            }
     ) {
         val target = fraction?.coerceIn(0f, 1f)
         if (target == null) {
@@ -432,7 +467,7 @@ fun ToggleRow(
         modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -463,7 +498,7 @@ fun ToggleRow(
                 )
                 .border(
                     width = 1.dp,
-                    color = if (checked && enabled) Palette.success else Palette.border,
+                    color = if (checked && enabled) Palette.success else Palette.borderStrong,
                     shape = RoundedCornerShape(11.dp),
                 ),
             contentAlignment = Alignment.CenterStart,

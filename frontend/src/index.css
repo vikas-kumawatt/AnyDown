@@ -15,14 +15,14 @@
 
   --color-ink: #f4f4f6;
   --color-ink-2: #9e9ea8;
-  --color-ink-3: #6b6b76;
+  --color-ink-3: #8a8a95;
   --color-on-accent: #0d0d0f;
 
   /* The one bright surface: primary buttons are near-white on dark. */
   --color-accent: #f4f4f6;
 
   --color-edge: #26262c;
-  --color-edge-strong: #3a3a43;
+  --color-edge-strong: #6e6e7a;
 
   --color-danger: #ff6b6b;
   --color-success: #4ade80;

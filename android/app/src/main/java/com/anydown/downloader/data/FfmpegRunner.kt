@@ -25,6 +25,9 @@ import kotlin.math.roundToInt
  */
 object FfmpegRunner {
 
+    /** What a file whose length isn't known is said to last, at least. */
+    private const val MIN_SEC = 0.04
+
     private const val TAG = "FfmpegRunner"
     private val activeProcs = ConcurrentHashMap<String, Process>()
 
@@ -124,21 +127,38 @@ object FfmpegRunner {
 
     suspend fun probeVideo(context: Context, jobId: String, path: String): VideoMeta =
         withContext(Dispatchers.IO) {
+            val probed = parseProbe(probe(context, jobId, listOf("-print_format", "json", "-show_format", "-show_streams", path)), path)
+            if (probed.durationSec > MIN_SEC) return@withContext probed
+            // Screen recorders and browsers save as they go, and never come back to fill in the length.
+            val length = parseLength(probe(context, jobId, lengthArgs(path))).coerceAtLeast(MIN_SEC)
+            probed.copy(durationSec = length, pictureSec = length)
+        }
+
+    /** When every frame is, without decoding any. */
+    internal fun lengthArgs(path: String) =
+        listOf("-select_streams", "v:0", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path)
+
+    /** From lines of a frame's time and how long it lasts, which some leave as N/A. */
+    internal fun parseLength(csv: String): Double {
+        var first = Double.MAX_VALUE
+        var end = 0.0
+        for (line in csv.lineSequence()) {
+            val parts = line.split(',')
+            val at = parts[0].trim().toDoubleOrNull() ?: continue
+            first = minOf(first, at)
+            end = maxOf(end, at + (parts.getOrNull(1)?.trim()?.toDoubleOrNull() ?: 0.0))
+        }
+        return if (end > first) end - first else 0.0
+    }
+
+    private suspend fun probe(context: Context, jobId: String, args: List<String>): String =
+        withContext(Dispatchers.IO) {
             YtDlpSource.ensureInitialised(context)
             val bin = ffprobeBinary(context)
             if (!bin.exists()) {
                 throw IllegalStateException("Bundled ffprobe binary not found at ${bin.absolutePath}")
             }
-            val pb = ProcessBuilder(
-                listOf(
-                    bin.absolutePath,
-                    "-v", "error",
-                    "-print_format", "json",
-                    "-show_format",
-                    "-show_streams",
-                    path,
-                )
-            )
+            val pb = ProcessBuilder(listOf(bin.absolutePath, "-v", "error") + args)
             buildEnv(context, pb)
             pb.redirectErrorStream(false)
             val proc = pb.start()
@@ -160,7 +180,7 @@ object FfmpegRunner {
                 activeProcs.remove(jobId)
             }
 
-            parseProbe(stdout.toString("UTF-8"), path)
+            stdout.toString("UTF-8")
         }
 
     /** [json] is what ffprobe prints. The size is the one seen on screen, which is also the one ffmpeg's filters get. */
@@ -173,6 +193,7 @@ object FfmpegRunner {
         var videoCodec = ""
         var hasAudio = false
         var audioCodec = ""
+        var pictureSec = 0.0
         if (streams != null) {
             for (i in 0 until streams.length()) {
                 val s = streams.getJSONObject(i)
@@ -183,6 +204,7 @@ object FfmpegRunner {
                         // Phones film sideways and leave a note saying which way is up.
                         if (isOnItsSide(s)) width = height.also { height = width }
                         videoCodec = s.optString("codec_name", "")
+                        pictureSec = seconds(s.optString("duration")) ?: seconds(s.optJSONObject("tags")?.optString("DURATION")) ?: 0.0
                         val rRate = s.optString("avg_frame_rate", s.optString("r_frame_rate", "30/1"))
                         fps = parseFraction(rRate).coerceIn(1.0, 120.0)
                     }
@@ -193,8 +215,7 @@ object FfmpegRunner {
                 }
             }
         }
-        val rawDur = root.optJSONObject("format")?.optDouble("duration", 0.0) ?: 0.0
-        val duration = if (rawDur.isFinite() && rawDur > 0.0) rawDur else 0.0
+        val whole = seconds(root.optJSONObject("format")?.optString("duration")) ?: pictureSec
         if (width <= 0 || height <= 0) {
             throw IllegalStateException("No valid video or image stream found in $path")
         }
@@ -203,12 +224,18 @@ object FfmpegRunner {
             width = width,
             height = height,
             fps = fps,
-            durationSec = duration.coerceAtLeast(0.04),
+            durationSec = whole.coerceAtLeast(MIN_SEC),
             hasAudio = hasAudio,
             audioCodec = audioCodec,
             videoCodec = videoCodec,
+            pictureSec = (if (pictureSec > 0) minOf(pictureSec, whole) else whole).coerceAtLeast(MIN_SEC),
         )
     }
+
+    /** "12.5" or "00:00:12.500000000", as MKV and WebM have it. Null if it's neither, or nothing. */
+    private fun seconds(text: String?): Double? = text?.trim()?.split(':')
+        ?.fold(0.0 as Double?) { sum, part -> part.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { (sum ?: return null) * 60 + it } }
+        ?.takeIf { it > 0 }
 
     private fun isOnItsSide(stream: JSONObject): Boolean {
         val sideData = stream.optJSONArray("side_data_list")

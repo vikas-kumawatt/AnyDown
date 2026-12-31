@@ -1,5 +1,7 @@
 package com.anydown.downloader.domain
 
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -69,5 +71,12 @@ class ErrorsTest {
             Errors.Code.PRIVATE_CONTENT,
             Errors.classify("[0;31mERROR:[0m This video is private").code,
         )
+    }
+
+    @Test
+    fun `a full phone is said to be full, not offline`() {
+        val full = "ERROR: unable to download video data: [Errno 28] No space left on device"
+        assertTrue(Errors.classify(full).message, "out of space" in Errors.classify(full).message)
+        assertFalse(Errors.isAboutExtras("ERROR: unable to download video subtitles: [Errno 28] No space left on device"))
     }
 }

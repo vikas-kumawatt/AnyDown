@@ -47,12 +47,15 @@ object Errors {
         "failed to resolve",
     )
 
+    /** Before the rest: yt-dlp wraps it in "unable to download video data". */
+    private val FULL_PATTERNS = listOf("no space left on device", "errno 28", "enospc", "disk quota exceeded")
+
     /**
      * True when only the trimmings failed: subtitles or cover art. yt-dlp drops the
      * whole download over those, and the video is worth having without them.
      */
     fun isAboutExtras(raw: String?): Boolean =
-        raw != null && EXTRAS.containsMatchIn(raw)
+        raw != null && EXTRAS.containsMatchIn(raw) && FULL_PATTERNS.none { it in raw.lowercase() }
 
     private val EXTRAS = Regex("subtitle|thumbnail|embed", RegexOption.IGNORE_CASE)
 
@@ -62,6 +65,13 @@ object Errors {
         val clean = ANSI.replace(raw ?: "", "").trim().ifEmpty { null }
         val text = (clean ?: "").lowercase()
 
+        FULL_PATTERNS.firstOrNull { text.contains(it) }?.let {
+            return Classified(
+                Code.FAILED,
+                "This phone is out of space. Free some up, then tap Retry to carry on.",
+                clean,
+            )
+        }
         UNSUPPORTED_PATTERNS.firstOrNull { text.contains(it) }?.let {
             return Classified(
                 Code.UNSUPPORTED_URL,

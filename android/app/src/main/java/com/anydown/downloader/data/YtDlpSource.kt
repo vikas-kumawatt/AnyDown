@@ -59,6 +59,8 @@ object YtDlpSource {
     private const val KEY_PROXY = "proxy_url"
     private const val UPDATE_INTERVAL_MS = 24L * 60 * 60 * 1000
     private const val REDIRECT_TIMEOUT_MS = 12_000
+    /** When a post no longer has the video that was chosen from it. */
+    const val VIDEOS_CHANGED = "The videos in this post have changed. Paste the link again to choose from what's there now."
     private const val CACHE_SUBDIR = "yt-dlp"
     private const val INFO_SUBDIR = "info"
 
@@ -200,18 +202,23 @@ object YtDlpSource {
     suspend fun updateEngine(context: Context): String = withContext(Dispatchers.IO) {
         ensureInitialised(context)
         try {
-            val status = gate.replace {
-                YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.NIGHTLY)
-            }
+            val isNew = installNewest(context)
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
-            when (status?.name) {
-                "ALREADY_UP_TO_DATE" -> "yt-dlp is already up to date."
-                else -> "yt-dlp updated. Retry your link."
-            }
+            if (isNew) "yt-dlp updated. Retry your link." else "yt-dlp is already up to date."
         } catch (e: EngineGate.InUse) {
             throw SourceException(
                 Errors.Classified(Errors.Code.FAILED, "yt-dlp is busy with a link. Update it when that's done."), e,
+            )
+        } catch (e: EngineUpdate.NotGenuine) {
+            throw SourceException(
+                Errors.Classified(
+                    Errors.Code.FAILED,
+                    "The yt-dlp that was downloaded isn't the one its makers published, so it wasn't used. " +
+                        "Try again later, or on another network.",
+                    e.message,
+                ),
+                e,
             )
         } catch (e: Exception) {
             throw SourceException(
@@ -223,6 +230,36 @@ object YtDlpSource {
                 e,
             )
         }
+    }
+
+    /** Where the library keeps yt-dlp and starts it from. */
+    private fun engineFile(context: Context) =
+        File(File(File(context.noBackupFilesDir, YoutubeDL.baseName), YoutubeDL.ytdlpDirName), YoutubeDL.ytdlpBin)
+
+    /** False if the newest is already there. */
+    private fun installNewest(context: Context): Boolean {
+        val engine = engineFile(context)
+        // Which release that is. It goes with the file, so it's kept with it.
+        val installed = File(engine.parentFile, "release.txt")
+        val update = EngineUpdate()
+        val release = update.latest()
+        if (engine.isFile && installed.isFile && installed.readText() == release) return false
+
+        val fetched = File(context.cacheDir, "yt-dlp-$release")
+        try {
+            update.fetch(release, fetched)
+            gate.replace {
+                installed.delete()
+                EngineUpdate.install(fetched, engine) {
+                    val request = YoutubeDLRequest(emptyList()).addOption("--version")
+                    YoutubeDL.getInstance().execute(request, null, null).out.isNotBlank()
+                }
+                installed.writeText(release)
+            }
+        } finally {
+            fetched.delete()
+        }
+        return true
     }
 
     /**
@@ -274,11 +311,17 @@ object YtDlpSource {
     /**
      * Reads a link. [item] picks one video of a page with several, and
      * [wholePlaylist] asks for the list that a single video was opened from.
+     *
+     * With an [itemId], [item] has to be that very video. Pages change, and the
+     * second video of one may be another by the time it's downloaded.
+     *
+     * Cancelling the coroutine stops yt-dlp too, if there's a [processId] to know it by.
      */
     suspend fun resolve(
         context: Context,
         rawUrl: String,
         item: Int? = null,
+        itemId: String? = null,
         wholePlaylist: Boolean = false,
         processId: String? = null,
     ): Resolved =
@@ -317,14 +360,19 @@ object YtDlpSource {
             val job = currentCoroutineContext()
 
             val output = try {
-                gate.use(onWait = { job.ensureActive() }) {
-                    YoutubeDL.getInstance().execute(request, processId, null).out
+                stoppable(stop = { processId?.let(::cancel) }) {
+                    gate.use(onWait = { job.ensureActive() }) {
+                        job.ensureActive()
+                        YoutubeDL.getInstance().execute(request, processId, null).out
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: EngineGate.InUse) {
                 throw stillUpdating(e)
             } catch (e: Exception) {
+                // Stopping it looks like any other failure.
+                job.ensureActive()
                 val classified = Errors.classify(e.message)
                 // When the built-in resolver tried first, its reasons matter more
                 // than yt-dlp's: yt-dlp is only the fallback for these sites.
@@ -366,6 +414,9 @@ object YtDlpSource {
                 YoutubeDL.objectMapper.readValue(json, VideoInfo::class.java)
             } catch (e: Exception) {
                 throw SourceException(Errors.classify("Unable to parse video information"), e)
+            }
+            if (itemId != null && info.id != null && info.id != itemId) {
+                throw SourceException(Errors.Classified(Errors.Code.GONE, VIDEOS_CHANGED))
             }
             saveInfo(context, url, item, json)
 
@@ -452,6 +503,10 @@ object YtDlpSource {
     }
 
     private fun unfinishedDir(key: String) = File(File(outputDirectory(), UNFINISHED_SUBDIR), key)
+
+    /** Whether there's anything of [resumeKey] to carry on from. */
+    fun hasUnfinished(resumeKey: String): Boolean =
+        unfinishedDir(resumeKey).walkTopDown().any { it.isFile && it.length() > 0 }
 
     /** Deletes half-finished downloads that nothing in the list can resume. */
     fun pruneUnfinished(isNeeded: (key: String) -> Boolean) {

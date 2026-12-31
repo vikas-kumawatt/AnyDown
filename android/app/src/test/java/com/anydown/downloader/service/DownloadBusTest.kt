@@ -91,4 +91,49 @@ class DownloadBusTest {
         DownloadBus.clearFinished()
         assertFalse(DownloadBus.canResume(request.resumeKey))
     }
+
+    @Test
+    fun `clearing the list keeps what can be carried on with`() {
+        val request = DownloadBus.Request("https://example.com/v", "t", option)
+        put(Status.FAILED, request)
+        for ((id, status) in listOf("done" to Status.DONE, "busy" to Status.RUNNING)) {
+            DownloadBus.put(DownloadBus.Job(id, "t", "l", status, request = request))
+        }
+        assertEquals(1, DownloadBus.clearFinished { it.canRetry })
+        assertEquals(setOf("j", "busy"), DownloadBus.jobs.value.map { it.id }.toSet())
+        DownloadBus.remove("busy")
+        assertEquals(0, DownloadBus.clearFinished())
+        assertNull(DownloadBus.get("j"))
+    }
+
+    @Test
+    fun `the phone's copy goes only once the upload can't be stopped any more`() {
+        put(Status.RUNNING)
+        DownloadBus.update("j") { it.copy(filePath = "/f") }
+        var statusWhenRemoved: Status? = null
+        val said = DownloadBus.finishUpload("j", "Uploaded", "Uploaded, kept") {
+            statusWhenRemoved = DownloadBus.get("j")?.status
+            // A Stop that comes just now.
+            assertFalse(DownloadBus.updateIfActive("j") { it.copy(status = Status.CANCELLED, message = "Your copy was kept") })
+            true
+        }
+        assertEquals(Status.DONE, statusWhenRemoved)
+        assertEquals("Uploaded (local copy removed)", said)
+        assertEquals(said, DownloadBus.get("j")?.message)
+        assertNull(DownloadBus.get("j")?.filePath)
+    }
+
+    @Test
+    fun `an upload stopped as it finished leaves the phone's copy`() {
+        put(Status.RUNNING)
+        DownloadBus.updateIfActive("j") { it.copy(status = Status.CANCELLED, filePath = "/f") }
+        assertNull(DownloadBus.finishUpload("j", "Uploaded", "kept") { error("must not be removed") })
+        assertEquals("/f", DownloadBus.get("j")?.filePath)
+
+        // Or when it can't be removed.
+        put(Status.RUNNING)
+        DownloadBus.update("j") { it.copy(filePath = "/f") }
+        assertEquals("kept", DownloadBus.finishUpload("j", "Uploaded", "kept") { false })
+        assertEquals("/f", DownloadBus.get("j")?.filePath)
+    }
 }

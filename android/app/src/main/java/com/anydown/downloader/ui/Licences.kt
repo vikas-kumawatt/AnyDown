@@ -36,7 +36,7 @@ fun LicencesDialog(onClose: () -> Unit) {
             ) {
                 Text("Licences", style = Type.title)
                 Spacer(Modifier.weight(1f))
-                CloseButton(onClick = onClose)
+                CloseButton(onClick = onClose, label = "Close")
             }
             LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 40.dp)) {
                 items(paragraphs) { Text(it, Modifier.padding(bottom = 14.dp), style = Type.body) }

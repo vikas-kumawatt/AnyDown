@@ -13,6 +13,7 @@ import pytest
 
 from app.extractor import build_plans_from_direct
 from app.resolvers import terabox, threads
+from app.resolvers import DirectMedia, DirectResult
 
 
 def page(body: str) -> str:
@@ -297,9 +298,9 @@ def test_direct_media_becomes_streamable_plans() -> None:
     assert result is not None
 
     plans = build_plans_from_direct(result)
-    assert list(plans) == ["d-0", "d-1"]
+    assert len(plans) == 2
 
-    first = plans["d-0"]
+    first, second = plans.values()
     assert first.kind == "progressive"
     assert first.needs_ffmpeg is False
     assert first.video is not None
@@ -307,7 +308,22 @@ def test_direct_media_becomes_streamable_plans() -> None:
     assert first.video.headers["Referer"] == "https://www.terabox.com/"
     assert first.filesize == 10
 
-    assert plans["d-1"].kind == "image"
+    assert second.kind == "image"
+
+
+def test_a_choice_still_means_the_same_video_after_a_post_is_edited() -> None:
+    def ids(*urls: str) -> list[str]:
+        media = tuple(
+            DirectMedia(url=url, label="v", ext="mp4", height=None, size_bytes=None, kind="video")
+            for url in urls
+        )
+        return list(build_plans_from_direct(DirectResult(title="t", thumbnail=None, media=media)))
+
+    one, two = ids("https://a.example/v/one.mp4?sig=1", "https://a.example/v/two.mp4?sig=1")
+    assert ids("https://b.example/v/two.mp4?sig=2", "https://b.example/v/new.mp4")[0] == two
+    # The same address twice is two choices still, and nothing else takes a gone one's id.
+    assert len(set(ids("https://a.example/v/one.mp4", "https://a.example/v/one.mp4"))) == 2
+    assert one not in ids("https://b.example/v/two.mp4", "https://b.example/v/new.mp4")
 
 
 # --- caching ------------------------------------------------------------

@@ -20,6 +20,9 @@ object RedditParser {
     private val HLS = Regex("""https://v\.redd\.it/[A-Za-z0-9]+/HLSPlaylist\.m3u8[^"'\s<>\\]*""")
     private val DASH = Regex("""https://v\.redd\.it/[A-Za-z0-9]+/DASHPlaylist\.mpd[^"'\s<>\\]*""")
     private val VIDEO_ID = Regex("""https://v\.redd\.it/([A-Za-z0-9]+)""")
+    /** Where a post starts, by its id, and the first comment. In that order on both old and new Reddit. */
+    private val POST = Regex("""\bt3_([A-Za-z0-9]+)""")
+    private val COMMENT = Regex("""<shreddit-comment[\s>]|\bid-t1_|data-fullname=["']t1_|thingid=["']t1_""", RegexOption.IGNORE_CASE)
     private val DASH_HEIGHT = Regex("""DASH_(\d{3,4})""")
     private val IMAGE = Regex("""^https://i\.redd\.it/[^"'\s<>]+\.(?:jpe?g|png|gif|webp)$""", RegexOption.IGNORE_CASE)
     private val META = Regex(
@@ -88,12 +91,21 @@ object RedditParser {
     /**
      * Fallback when the JSON is blocked too: the player embeds the same
      * manifests — as `src` on new Reddit, `data-hls-url` on old Reddit.
+     *
+     * Comments can hold videos too, and the page lists other posts, so only what
+     * belongs to [postId] counts.
      */
-    fun parseHtml(html: String): DirectResult? {
+    fun parseHtml(html: String, postId: String): DirectResult? {
         val text = decodeEntities(JsonLite.unescape(html))
-        val manifest = HLS.find(text)?.value
-            ?: DASH.find(text)?.value
-            ?: VIDEO_ID.find(text)?.let { "https://v.redd.it/${it.groupValues[1]}/DASHPlaylist.mpd" }
+        val comments = COMMENT.find(text)?.range?.first ?: text.length
+        val posts = POST.findAll(text).toList()
+        fun Regex.inPost(): MatchResult? = findAll(text).takeWhile { it.range.first < comments }.firstOrNull { video ->
+            val owner = posts.lastOrNull { it.range.first < video.range.first }?.groupValues?.get(1)
+            owner == null || owner.equals(postId, ignoreCase = true)
+        }
+        val manifest = HLS.inPost()?.value
+            ?: DASH.inPost()?.value
+            ?: VIDEO_ID.inPost()?.let { "https://v.redd.it/${it.groupValues[1]}/DASHPlaylist.mpd" }
             ?: return null
 
         val meta = LinkedHashMap<String, String>()

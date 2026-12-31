@@ -222,18 +222,21 @@ object RecreatorFilterBuilder {
         val trimEnd = trimStart + rawDur
 
         val isImage = src.isImage
+        // Reversing holds the whole shot in memory, so it's done on whichever is smaller:
+        // 3 seconds of 4K are 1.1 GB, and the same as a 1080p square 280 MB.
+        val reverseLast = shot.reverse && !isImage && cfg.outWidth * cfg.outHeight < src.width * src.height
         val vFilters = if (isImage) {
             if (shot.flip) mutableListOf("hflip") else mutableListOf()
         } else {
             val list = mutableListOf("trim=start=${f(trimStart)}:end=${f(trimEnd)}", "setpts=PTS-STARTPTS")
-            if (shot.reverse) list += "reverse"
+            if (shot.reverse && !reverseLast) list += "reverse"
             if (abs(speed - 1.0) > 0.02) list += "setpts=PTS/${f(speed, 5)}"
             if (shot.flip) list += "hflip"
             list
         }
 
         val effFilters = buildEffectFilters(shot.effects, shotDur)
-        val tailFilters = effFilters + buildList {
+        val tailFilters = listOfNotNull("reverse".takeIf { reverseLast }) + effFilters + buildList {
             add("fps=${f(fps)}")
             if (!isImage) add("tpad=stop_mode=clone:stop_duration=${f(shotDur + 1.0)}")
             add(if (frames != null) "trim=end_frame=$frames" else "trim=duration=${f(shotDur)}")
@@ -259,8 +262,8 @@ object RecreatorFilterBuilder {
         return args
     }
 
-    /** Black, to keep everything after a shot nobody has found in time with the sound. */
-    private fun buildBlankArgs(shot: ShotPlan, cfg: RenderConfig, segOutPath: String, frames: Int?): List<String> {
+    /** Black, to keep everything after a shot without a picture in time with the sound. */
+    fun buildBlankArgs(shot: ShotPlan, cfg: RenderConfig, segOutPath: String, frames: Int?): List<String> {
         val length = if (frames != null) listOf("-frames:v", frames.toString()) else listOf("-t", f(max(0.04, shot.refDurationSec)))
         return listOf(
             "-y", "-hide_banner", "-loglevel", "error",

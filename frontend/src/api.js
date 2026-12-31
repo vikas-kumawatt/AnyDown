@@ -26,8 +26,12 @@ export class ApiError extends Error {
   }
 }
 
-export function resolveMedia(url, signal) {
-  return post('/api/resolve', { url }, signal)
+export async function resolveMedia(url, signal) {
+  const media = await post('/api/resolve', { url }, signal)
+  if (!Array.isArray(media.formats)) throw new ApiError('BAD_REPLY', BAD_REPLY)
+  const formats = media.formats.filter((format) => format?.id && format.label)
+  if (!formats.length) throw new ApiError('NO_FORMATS', FRIENDLY.NO_FORMATS)
+  return { ...media, formats }
 }
 
 // How a download would go, asked before starting it: once the browser has it, its
@@ -35,7 +39,9 @@ export function resolveMedia(url, signal) {
 // is another one if this is over the server's size limit.
 export async function prepareDownload(url, formatId, signal) {
   try {
-    return await post('/api/prepare', { url, formatId }, signal)
+    const ready = await post('/api/prepare', { url, formatId }, signal)
+    if (!ready.formatId) throw new ApiError('BAD_REPLY', BAD_REPLY)
+    return ready
   } catch (error) {
     // A server from before this call existed: download without asking.
     if (error.code === 'NO_SUCH_CALL') return { formatId, lowered: false }
@@ -43,7 +49,32 @@ export async function prepareDownload(url, formatId, signal) {
   }
 }
 
+// Longer than the slowest answer there is: a minute to wake up, and then the work.
+const PATIENCE_MS = 90_000
+
+const BAD_REPLY =
+  "The server's answer made no sense. It may be restarting, so try again in a minute."
+
+// `signal` is the person's own Cancel. Running out of patience is an error instead,
+// or the page would go quiet without saying why.
 async function post(path, payload, signal) {
+  const gaveUp = new AbortController()
+  const timer = setTimeout(() => gaveUp.abort(), PATIENCE_MS)
+  const cancel = () => gaveUp.abort()
+  signal?.addEventListener('abort', cancel)
+  if (signal?.aborted) cancel()
+  try {
+    return await send(path, payload, gaveUp.signal)
+  } catch (error) {
+    if (error.name !== 'AbortError' || signal?.aborted) throw error
+    throw new ApiError('TIMEOUT', "The server didn't answer. Try again in a minute.")
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', cancel)
+  }
+}
+
+async function send(path, payload, signal) {
   let response
   try {
     response = await fetch(`${API_BASE}${path}`, {
@@ -66,8 +97,9 @@ async function post(path, payload, signal) {
   let body = null
   try {
     body = await response.json()
-  } catch {
-    /* fall through to the generic error below */
+  } catch (error) {
+    if (error.name === 'AbortError') throw error
+    /* not JSON: said below */
   }
 
   if (!response.ok) {
@@ -82,6 +114,8 @@ async function post(path, payload, signal) {
       body?.detail || (FRIENDLY[code] ? body?.message : undefined),
     )
   }
+  // A web page where an answer should be: a proxy's own, or this site's.
+  if (!body || typeof body !== 'object') throw new ApiError('BAD_REPLY', BAD_REPLY)
   return body
 }
 

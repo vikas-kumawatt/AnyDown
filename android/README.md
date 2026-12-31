@@ -123,14 +123,18 @@ test checks.
 - Finished downloads and recreated videos have **Open** and **Share**. Failed or
   stopped downloads have **Retry**, which carries on from what was already
   fetched. Those pieces wait in `Downloads/AnyDown/Unfinished/` and are deleted
-  when the download finishes or its entry is cleared.
-- The list survives closing the app. **Clear list** never deletes your files.
+  when the download finishes or its entry is removed.
+- The list survives closing the app. **Clear list** never deletes your files, and
+  keeps downloads you can still carry on with. **Remove** drops one of those.
 - On Android 10 and older the app asks for storage permission the first time it
   saves something. Newer versions don't need it.
 - **Update** in the top right updates the bundled yt-dlp in place. This is how
   you fix a platform that stopped working — no new APK needed. It's the one real
   advantage this build has over the hosted version, where fixing extractor rot
-  means a redeploy.
+  means a redeploy. The download is checked against the SHA-256 that yt-dlp
+  publishes with it, and the old version comes back if the new one doesn't start.
+  Both come from yt-dlp's GitHub releases, so this catches a damaged or swapped
+  file, not a takeover of yt-dlp itself.
 
 - If your network blocks a site, **ADVANCED** takes a proxy, or finds a free public
   one that works right now.
@@ -215,6 +219,8 @@ upload finished downloads straight to a Drive folder (default: `AnyDown`).
   expires, the local file is kept safely in `Downloads/AnyDown/` and you can
   tap **Retry Drive** / **Upload to Drive** on that job later. Disconnecting
   switches it off.
+- **Disconnect** also asks Google to end AnyDown's access. If Google can't be told,
+  the app says so and links to the page where you can do it yourself.
 
 <details>
 <summary>One-time Google Cloud setup (required before connecting)</summary>

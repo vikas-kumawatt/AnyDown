@@ -9,6 +9,15 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -114,9 +123,23 @@ fun RecreatorScreen(
     }
 
     val running = job.status == RecreatorBus.Status.RUNNING
+    val typed = remember { TypedStart() }
+    // Pressing a button doesn't take the focus from a text box, so what was typed is still only there.
+    val afterTyping = { action: () -> Unit -> { typed.save(); action() } }
+    val edits = remember(edit) {
+        ShotEdits(
+            update = { id, change -> typed.save(); edit.update(id, change) },
+            setStart = edit.setStart,
+            setSource = { id, source -> typed.save(); edit.setSource(id, source) },
+            nudge = { id, dx, dy -> typed.save(); edit.nudge(id, dx, dy) },
+            split = { id, at -> typed.save(); edit.split(id, at) },
+            merge = { typed.save(); edit.merge(it) },
+            delete = { typed.save(); edit.delete(it) },
+        )
+    }
     val canStart = engineReady && canMerge && !running && state.refVideos.isNotEmpty() && state.ogVideos.isNotEmpty()
     val (outW, outH) = state.aspect.dimensions(state.preset.size)
-    val activeAspectLabel = job.plan?.render?.aspect?.label ?: state.aspect.label
+    val activeAspectLabel = job.renderedPlan?.render?.aspect?.label ?: "YOURS"
 
     // Lazy because each shot shows two frames that ffmpeg has to fetch, and a
     // meme can have dozens. Only the ones on screen are worth the work.
@@ -270,7 +293,7 @@ fun RecreatorScreen(
                 state.reviewFirst -> "Match Shots"
                 else -> "Recreate ${state.aspect.label} Video"
             },
-            onClick = onStart,
+            onClick = afterTyping(onStart),
             enabled = canStart,
             loading = running,
             loadingLabel = job.stage.ifBlank { "Processing…" },
@@ -331,8 +354,8 @@ fun RecreatorScreen(
                 openId = job.projectId,
                 running = running,
                 canRetry = canStart,
-                onOpen = onOpenProject,
-                onRender = onRenderBatch,
+                onOpen = { id -> typed.save(); onOpenProject(id) },
+                onRender = afterTyping(onRenderBatch),
                 onRetry = onRetryBatch,
                 onOpenFile = onOpenFile,
                 onShareFile = onShareFile,
@@ -359,7 +382,7 @@ fun RecreatorScreen(
         }
 
         if (job.status == RecreatorBus.Status.DONE && job.outputPath != null) {
-            val savedRender = job.plan?.render
+            val savedRender = job.renderedPlan?.render
             Spacer(Modifier.height(16.dp))
             Notice(
                 "Saved to Downloads/AnyDown/${File(job.outputPath).name}",
@@ -377,17 +400,26 @@ fun RecreatorScreen(
         }
 
         // Verify grid preview
-        val gridBmp = remember(job.verifyGridPath, job.status) {
-            job.verifyGridPath?.takeIf { File(it).isFile }?.let { path ->
-                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
-            }
+        var page by remember(job.verifyGridPath, job.outputPath) { mutableIntStateOf(0) }
+        val grid by produceState<GridPage?>(null, job.verifyGridPath, job.outputPath, job.status, page) {
+            value = withContext(Dispatchers.IO) { job.verifyGridPath?.let { loadGrid(File(it), page) } }
         }
-        if (gridBmp != null) {
+        grid?.let { shown ->
             Spacer(Modifier.height(22.dp))
-            Text("VERIFY GRID (REF | OG | $activeAspectLabel)", style = Type.label)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("VERIFY GRID (REF | OG | $activeAspectLabel)", style = Type.label, modifier = Modifier.weight(1f))
+                if (shown.pages > 1) {
+                    TextAction("Back", { if (page > 0) page-- }, color = if (page > 0) Palette.text else Palette.textTertiary)
+                    Text("${page + 1} of ${shown.pages}", style = Type.small)
+                    TextAction(
+                        "Next", { if (page < shown.pages - 1) page++ },
+                        color = if (page < shown.pages - 1) Palette.text else Palette.textTertiary,
+                    )
+                }
+            }
             Spacer(Modifier.height(8.dp))
             Image(
-                bitmap = gridBmp,
+                bitmap = shown.picture,
                 contentDescription = "Side-by-side verification grid",
                 contentScale = ContentScale.FillWidth,
                 modifier = Modifier
@@ -403,7 +435,7 @@ fun RecreatorScreen(
                 projects = state.projects,
                 openId = job.projectId,
                 running = running,
-                onOpen = onOpenProject,
+                onOpen = { id -> typed.save(); onOpenProject(id) },
                 onDelete = onDeleteProject,
             )
         }
@@ -424,7 +456,7 @@ fun RecreatorScreen(
                         job.outputPath == null -> "Render"
                         else -> "Re-render"
                     },
-                    onClick = { if (!running) onRerender() },
+                    onClick = { if (!running) afterTyping(onRerender)() },
                     color = if (running) Palette.textTertiary else Palette.text,
                 )
             }
@@ -445,14 +477,15 @@ fun RecreatorScreen(
                 shot = shot,
                 plan = plan,
                 enabled = !running,
-                edit = edit,
+                edit = edits,
+                typed = typed,
             )
             Spacer(Modifier.height(10.dp))
         }
         if (plan.shots.size > 3) item(key = "render") {
             PrimaryButton(
                 label = if (job.outputPath == null) "Render Video" else "Re-render",
-                onClick = onRerender,
+                onClick = afterTyping(onRerender),
                 enabled = !running,
                 loading = running,
                 loadingLabel = job.stage.ifBlank { "Processing…" },
@@ -461,6 +494,31 @@ fun RecreatorScreen(
     }
     item(key = "end") { Spacer(Modifier.height(36.dp)) }
     }
+}
+
+private class GridPage(val picture: ImageBitmap, val pages: Int)
+
+/** Without the transparency nothing on it uses, which halves the memory it takes. */
+private fun loadGrid(first: File, page: Int): GridPage? {
+    val files = RecreatorProjects.gridPages(first)
+    val options = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+    val picture = files.getOrNull(page)?.let { BitmapFactory.decodeFile(it.path, options) } ?: return null
+    return GridPage(picture.asImageBitmap(), files.size)
+}
+
+/** A start time that has been typed, but not yet confirmed. */
+private class TypedStart {
+    /** Set while there's one: the shot, the time, and what stores it. */
+    var pending: Triple<Int, Double, (Double) -> Unit>? = null
+
+    fun save() {
+        val (_, seconds, store) = pending ?: return
+        pending = null
+        store(seconds)
+    }
+
+    /** For changing it further instead of storing it. */
+    fun takeFor(shotId: Int): Double? = pending?.takeIf { it.first == shotId }?.second?.also { pending = null }
 }
 
 /** What can be done to a shot. Every one of these can be undone. */
@@ -617,7 +675,7 @@ private fun PickerCard(title: String, subtitle: String, onClick: () -> Unit) {
             .clip(RoundedCornerShape(CardRadius))
             .background(Palette.surface)
             .border(1.dp, Palette.border, RoundedCornerShape(CardRadius))
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .padding(16.dp),
     ) {
         Text(title, style = Type.bodyBright)
@@ -648,7 +706,7 @@ private fun FileRow(label: String, name: String, onRemove: (() -> Unit)?) {
         )
         if (onRemove != null) {
             Spacer(Modifier.width(8.dp))
-            CloseButton(onClick = onRemove)
+            CloseButton(onClick = onRemove, label = "Remove $name")
         }
     }
 }
@@ -664,6 +722,7 @@ internal fun <T> ChipRow(
     Row(
         Modifier
             .fillMaxWidth()
+            .selectableGroup()
             .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -678,7 +737,7 @@ internal fun <T> ChipRow(
                         if (active) Palette.accent else Palette.border,
                         RoundedCornerShape(10.dp),
                     )
-                    .clickable(enabled = enabled) { onSelect(item) }
+                    .selectable(active, enabled = enabled, role = Role.RadioButton) { onSelect(item) }
                     .padding(horizontal = 12.dp, vertical = 9.dp),
             ) {
                 Text(
@@ -731,17 +790,21 @@ private fun FramePair(plan: EditPlan, shot: ShotPlan, offsetSec: Double, modifie
 
 /** An exact start time, for when nudging by half a second would take all day. */
 @Composable
-private fun StartTimeField(startSec: Double, enabled: Boolean, onCommit: (Double) -> Unit) {
+private fun StartTimeField(shotId: Int, startSec: Double, enabled: Boolean, typed: TypedStart, onCommit: (Double) -> Unit) {
     var text by remember(startSec) { mutableStateOf(Timecode.format(startSec)) }
     val parsed = Timecode.parse(text)
     val focus = LocalFocusManager.current
     // Unchanged text is a rounded copy of the real value, so it isn't sent back.
     fun commit() {
-        if (parsed != null && text != Timecode.format(startSec)) onCommit(parsed)
+        if (typed.pending?.first == shotId) typed.save()
     }
     BasicTextField(
         value = text,
-        onValueChange = { text = it },
+        onValueChange = {
+            text = it
+            val seconds = Timecode.parse(it)
+            typed.pending = if (seconds == null || it == Timecode.format(startSec)) null else Triple(shotId, seconds, onCommit)
+        },
         enabled = enabled,
         singleLine = true,
         textStyle = Type.inputText.copy(
@@ -753,6 +816,7 @@ private fun StartTimeField(startSec: Double, enabled: Boolean, onCommit: (Double
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done, autoCorrectEnabled = false),
         keyboardActions = KeyboardActions(onDone = { commit(); focus.clearFocus() }),
         modifier = Modifier
+            .semantics { contentDescription = "Start time in the original" }
             .width(110.dp)
             .onFocusChanged { if (!it.isFocused) commit() }
             .clip(RoundedCornerShape(10.dp))
@@ -768,6 +832,7 @@ private fun ShotEditorCard(
     plan: EditPlan,
     enabled: Boolean,
     edit: ShotEdits,
+    typed: TypedStart,
 ) {
     val isImageSource = plan.sources.any { it.id == shot.sourceId && it.isImage }
     val onUpdate = { fn: (ShotPlan) -> ShotPlan -> edit.update(shot.id, fn) }
@@ -800,7 +865,7 @@ private fun ShotEditorCard(
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded },
+                .clickable(role = Role.Button) { typed.save(); expanded = !expanded },
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (!expanded) {
@@ -856,6 +921,7 @@ private fun ShotEditorCard(
                 Modifier.weight(1f).aspectRatio(1f),
             )
             Slider(
+                modifier = Modifier.semantics { contentDescription = "Which moment of the shot to look at" },
                 value = dragged,
                 onValueChange = { dragged = it },
                 // Only on release: every stop along the way would cost a decode.
@@ -888,27 +954,30 @@ private fun ShotEditorCard(
                 Spacer(Modifier.height(12.dp))
                 Text("STARTS AT (IN THE ORIGINAL)", style = Type.label)
                 Spacer(Modifier.height(6.dp))
-                StartTimeField(shot.ogStartSec, enabled) { edit.setStart(shot.id, it) }
+                StartTimeField(shot.id, shot.ogStartSec, enabled, typed) { edit.setStart(shot.id, it) }
                 Spacer(Modifier.height(8.dp))
+                val nudgeStart = { by: Double ->
+                    if (enabled) edit.setStart(shot.id, (typed.takeFor(shot.id) ?: shot.ogStartSec) + by)
+                }
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     GhostButton(
                         label = "−0.5s",
-                        onClick = { if (enabled) edit.setStart(shot.id, shot.ogStartSec - 0.5) },
+                        onClick = { nudgeStart(-0.5) },
                     )
                     GhostButton(
                         label = "+0.5s",
-                        onClick = { if (enabled) edit.setStart(shot.id, shot.ogStartSec + 0.5) },
+                        onClick = { nudgeStart(0.5) },
                     )
                     GhostButton(
                         label = "−0.1s",
-                        onClick = { if (enabled) edit.setStart(shot.id, shot.ogStartSec - 0.1) },
+                        onClick = { nudgeStart(-0.1) },
                     )
                     GhostButton(
                         label = "+0.1s",
-                        onClick = { if (enabled) edit.setStart(shot.id, shot.ogStartSec + 0.1) },
+                        onClick = { nudgeStart(0.1) },
                     )
                     if (shot.freezeSegments.isNotEmpty()) {
                         GhostButton(
@@ -948,10 +1017,13 @@ private fun ShotEditorCard(
                 Spacer(Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     listOf(
-                        Triple("←", -NUDGE, 0.0), Triple("→", NUDGE, 0.0),
-                        Triple("↑", 0.0, -NUDGE), Triple("↓", 0.0, NUDGE),
-                    ).forEach { (arrow, dx, dy) ->
-                        GhostButton(arrow, { if (enabled) edit.nudge(shot.id, dx, dy) }, color = Palette.text)
+                        Triple("← left", -NUDGE, 0.0), Triple("→ right", NUDGE, 0.0),
+                        Triple("↑ up", 0.0, -NUDGE), Triple("↓ down", 0.0, NUDGE),
+                    ).forEach { (name, dx, dy) ->
+                        GhostButton(
+                            name.take(1), { if (enabled) edit.nudge(shot.id, dx, dy) }, color = Palette.text,
+                            description = "Move ${name.drop(2)}",
+                        )
                     }
                     GhostButton(
                         "Centre",

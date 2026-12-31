@@ -166,7 +166,7 @@ object CustomResolvers {
                     cookies = cookies,
                     proxy = proxy,
                 ).body
-                RedditParser.parseHtml(html) ?: error("no video player in the page")
+                RedditParser.parseHtml(html, id) ?: error("no video player in the page")
             }?.let {
                 Log.i(TAG, "reddit: media found via $host page")
                 return it

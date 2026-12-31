@@ -242,4 +242,36 @@ class FormatPlannerTest {
         assertEquals(first, second)
         assertNotNull(first.firstOrNull())
     }
+
+    private fun post(vararg urls: String) =
+        FormatPlanner.fromDirect(
+            DirectResult("t", media = urls.map { DirectMedia(it, it, "mp4", height = 720, sizeBytes = null, FormatPlanner.Kind.PROGRESSIVE) }),
+        )
+
+    @Test
+    fun `a video taken from a post is found again by what it is, not where it was`() {
+        val chosen = post("https://a.example/v/one.mp4?sig=1", "https://a.example/v/two.mp4?sig=1").first { "two" in it.directUrl!! }
+        // Edited since, from another server, and signed anew.
+        val now = post("https://b.example/v/two.mp4?sig=2", "https://b.example/v/one.mp4?sig=2", "https://b.example/v/new.mp4")
+        assertEquals("https://b.example/v/two.mp4?sig=2", FormatPlanner.renewed(chosen, now)?.directUrl)
+        assertEquals(chosen.id, FormatPlanner.renewed(chosen, now)?.id)
+        // As saved by an older version of the app, by position.
+        assertEquals("https://b.example/v/two.mp4?sig=2", FormatPlanner.renewed(chosen.copy(id = "d-0"), now)?.directUrl)
+        // Gone, so not the next best.
+        assertNull(FormatPlanner.renewed(chosen, post("https://b.example/v/one.mp4")))
+    }
+
+    @Test
+    fun `ids of direct downloads stay the same, and apart`() {
+        val ids = post("https://a.example/v/one.mp4?x=1", "https://a.example/v/one.mp4?x=2", "https://a.example/v/two.mp4").map { it.id }
+        assertEquals("$ids", 3, ids.toSet().size)
+        assertEquals(ids.last(), post("https://z.example/v/two.mp4?new").single().id)
+        // One video, listed in two ways.
+        assertEquals(post("https://v.redd.it/x/HLSPlaylist.m3u8?a").single().id, post("https://v.redd.it/x/DASHPlaylist.mpd").single().id)
+    }
+
+    @Test
+    fun `the quality of a direct video is known`() {
+        assertEquals(720, post("https://a.example/one.mp4").single().quality)
+    }
 }

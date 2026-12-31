@@ -48,6 +48,8 @@ class HealthResponse(BaseModel):
     version: str
     ytdlp_version: str
     ffmpeg: str | None
+    # Which commit it was built from, if the build said.
+    commit: str | None = None
 
 
 class ErrorResponse(BaseModel):

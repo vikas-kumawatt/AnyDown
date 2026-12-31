@@ -38,6 +38,8 @@ object DrivePrefs {
     private const val KEY_CONNECTED = "drive_connected"
     private const val KEY_ACCOUNT_EMAIL = "drive_account_email"
     private const val KEY_ENABLED = "drive_auto_upload"
+    /** Whether uploads were on when Drive was disconnected, so that connecting doesn't change it. */
+    private const val KEY_WANTED = "drive_auto_upload_wanted"
     private const val KEY_DELETE_LOCAL = "drive_delete_local"
     private const val KEY_FOLDER_NAME = "drive_folder_name"
     private const val KEY_CACHED_FOLDER_ID = "drive_cached_folder_id"
@@ -72,13 +74,14 @@ object DrivePrefs {
         return p.getBoolean(KEY_CONNECTED, false) && p.getBoolean(KEY_ENABLED, false)
     }
 
-    fun setConnected(context: Context, email: String?, enableAutoUpload: Boolean = true) {
+    /** Turns uploading on, unless it was off when Drive was last disconnected. */
+    fun setConnected(context: Context, email: String?) {
         val p = prefs(context)
         val previousEmail = p.getString(KEY_ACCOUNT_EMAIL, null)
         val editor = p.edit()
             .putBoolean(KEY_CONNECTED, true)
             .putString(KEY_ACCOUNT_EMAIL, email?.takeIf { it.isNotBlank() })
-            .putBoolean(KEY_ENABLED, enableAutoUpload)
+            .putBoolean(KEY_ENABLED, p.getBoolean(KEY_WANTED, true))
         // Switching accounts invalidates any cached Drive folder ID.
         if (previousEmail != email) {
             editor.remove(KEY_CACHED_FOLDER_ID).remove(KEY_CACHED_FOLDER_NAME)
@@ -91,7 +94,8 @@ object DrivePrefs {
             .putBoolean(KEY_CONNECTED, false)
             .remove(KEY_ACCOUNT_EMAIL)
             .putBoolean(KEY_ENABLED, false)
-            // Connecting turns uploads on again. Losing the phone's copy has to be
+            .putBoolean(KEY_WANTED, prefs(context).getBoolean(KEY_ENABLED, true))
+            // Connecting can turn uploads on again. Losing the phone's copy has to be
             // chosen again.
             .putBoolean(KEY_DELETE_LOCAL, false)
             .remove(KEY_CACHED_FOLDER_ID)

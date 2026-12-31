@@ -393,8 +393,9 @@ class DownloadService : Service() {
             val message = (e as? YtDlpSource.SourceException)?.classified?.message
                 ?: e.message ?: "Download failed."
             Log.w(TAG, "job ${task.jobId} failed", e)
+            val detail = (e as? YtDlpSource.SourceException)?.classified?.detail
             DownloadBus.updateIfActive(task.jobId) {
-                it.copy(status = DownloadBus.Status.FAILED, message = message)
+                it.copy(status = DownloadBus.Status.FAILED, message = message, detail = detail)
             }
             notifyFinished(task.jobId, title, message)
             return
@@ -442,7 +443,7 @@ class DownloadService : Service() {
             FOREGROUND_ID,
             buildProgressNotification(jobId, request.title, "Reading link", indeterminate = true, percent = 0f),
         )
-        val media = YtDlpSource.resolve(applicationContext, request.url, request.item, processId = jobId)
+        val media = YtDlpSource.resolve(applicationContext, request.url, request.item, request.itemId, processId = jobId)
         if (media.playlist.isNotEmpty()) {
             throw YtDlpSource.SourceException(
                 Errors.Classified(
@@ -451,7 +452,8 @@ class DownloadService : Service() {
                 )
             )
         }
-        if (chosen != null) return media.options.firstOrNull { it.id == chosen.id } ?: chosen
+        if (chosen != null) return FormatPlanner.renewed(chosen, media.options)
+            ?: throw YtDlpSource.SourceException(Errors.Classified(Errors.Code.GONE, YtDlpSource.VIDEOS_CHANGED))
 
         val option = (request.quality ?: QualityPref.BEST).pick(media.options)
             ?: throw YtDlpSource.SourceException(Errors.classify("No video formats found"))
@@ -515,32 +517,19 @@ class DownloadService : Service() {
                 )
             }
 
-            // Stopped as it finished: the job already says the file was kept, so
-            // it must not be deleted now.
-            if (!DownloadBus.isActive(jobId)) return
-
             // Switching it off counts right away. Switching it on is for the next ones.
             val deleteLocal = target.deleteLocal && DrivePrefs.load(applicationContext).deleteLocalAfterUpload
-            val deleted = deleteLocal && result.isSafelyStored && removeLocalFile(file)
-            val message = if (deleted) {
-                "Uploaded to Drive/${result.folderName} (local copy removed)"
-            } else if (deleteLocal && !result.isSafelyStored) {
-                "Uploaded to Drive/${result.folderName} · kept on this phone too, as Drive didn't confirm it"
-            } else {
-                "Uploaded to Drive/${result.folderName} · kept locally"
-            }
-
-            DownloadBus.updateIfActive(jobId) {
-                it.copy(
-                    status = DownloadBus.Status.DONE,
-                    percent = 100f,
-                    etaSeconds = -1,
-                    message = message,
-                    filePath = if (deleted) null else file.absolutePath,
-                    driveState = DownloadBus.DriveState.UPLOADED,
-                    driveSession = null,
-                )
-            }
+            val uploaded = "Uploaded to Drive/${result.folderName}"
+            val message = DownloadBus.finishUpload(
+                jobId,
+                uploaded = uploaded,
+                kept = if (deleteLocal && !result.isSafelyStored) {
+                    "$uploaded · kept on this phone too, as Drive didn't confirm it"
+                } else {
+                    "$uploaded · kept locally"
+                },
+                removeCopy = if (deleteLocal && result.isSafelyStored) ({ removeLocalFile(file) }) else null,
+            ) ?: return
             notifyFinished(jobId, title, message)
         } catch (e: GoogleDriveClient.DriveException) {
             // endJob already wrote the outcome, and the job may since have been

@@ -17,6 +17,8 @@ object Playlists {
          * have no links of their own: a post with two clips, for example.
          */
         val item: Int? = null,
+        /** The site's own name for that video, to notice if another has taken its place. */
+        val itemId: String? = null,
     )
 
     private val UNAVAILABLE = setOf("[private video]", "[deleted video]", "[unavailable video]")
@@ -35,7 +37,7 @@ object Playlists {
                 isLink(entry) -> listOfNotNull(entry.text("url"), entry.text("webpage_url"))
                     .firstOrNull { it.startsWith("http", ignoreCase = true) }
                     ?.let { Entry(it, title, duration) }
-                else -> Entry(pageUrl, title, duration, item = entry.optInt("playlist_index", index + 1))
+                else -> Entry(pageUrl, title, duration, item = entry.optInt("playlist_index", index + 1), itemId = entry.text("id"))
             }
         }
 

@@ -34,7 +34,7 @@ export function MediaCard({ media, onDownload, startedId }) {
       </div>
 
       <h2 className="mt-[18px] text-[19px] font-bold leading-[26px] tracking-[-0.3px]">
-        {media.title}
+        {media.title || 'Untitled'}
       </h2>
 
       <div className="mt-3 rounded-card bg-surface px-4 py-1.5">

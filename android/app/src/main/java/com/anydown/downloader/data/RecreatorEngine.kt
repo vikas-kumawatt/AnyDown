@@ -4,10 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -54,8 +56,17 @@ object RecreatorEngine {
     private const val LONG_MOVIE_THRESHOLD_SEC = 1200.0
     private const val BOX_W = 480
 
+    /** On each page of the check image: 100 shots on one took 63 MB to show. */
+    private const val GRID_SHOTS = 12
+
     /** A WAV no bigger than this holds no sound. */
     private const val WAV_HEADER_BYTES = 100L
+
+    /** ffmpeg makes a file of 262 bytes out of no frames, and calls it a success. One black frame takes 1,600. */
+    private const val NO_FRAMES_BYTES = 800L
+
+    /** The longest side of a photo that has to be converted. More than any video made of it shows. */
+    private const val MAX_PHOTO = 4096
 
     /** An edit to recreate, and the project it becomes. */
     data class Reference(val projectId: String, val name: String, val uri: Uri)
@@ -240,9 +251,14 @@ object RecreatorEngine {
             val mime = runCatching { context.contentResolver.getType(uri).orEmpty() }.getOrDefault("")
             val name = queryDisplayName(context, uri, if (mime.startsWith("image/")) "og_$idx.jpg" else "og_$idx.mp4")
             val ext = resolveSourceExtension(context, uri, name, mime)
-            val local = copyUriToWork(context, uri, File(originalsDir, "og_${idx}.$ext"), onCopied)
-            val probed = FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath)
+            var local = copyUriToWork(context, uri, File(originalsDir, "og_${idx}.$ext"), onCopied)
+            var probed = FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath)
             val isImg = isImageSource(ext, mime, probed)
+            // Whatever it's called. Other photos aren't in either.
+            if (isImg && probed.videoCodec in setOf("av1", "hevc")) {
+                local = asPng(context, req.jobId, local, name)
+                probed = FfmpegRunner.probeVideo(context, req.jobId, local.absolutePath)
+            }
             val shown = if (isImg) FfmpegRunner.photoSize(context, req.jobId, local.absolutePath) else null
             val meta = if (shown != null) probed.copy(width = shown.first, height = shown.second) else probed
             val ab = if (isImg) {
@@ -253,8 +269,8 @@ object RecreatorEngine {
                 val samples = mutableListOf<RgbFrame>()
                 FfmpegRunner.readFrames(
                     context, req.jobId, local.absolutePath, BOX_W, sampleH,
-                    fps = RecreatorSampling.evenFps(meta.durationSec, 24, maxFps = 2.0),
-                    skipFrame = if (meta.durationSec >= LONG_MOVIE_THRESHOLD_SEC) "nokey" else null,
+                    fps = RecreatorSampling.evenFps(meta.pictureSec, 24, maxFps = 2.0),
+                    skipFrame = if (meta.pictureSec >= LONG_MOVIE_THRESHOLD_SEC) "nokey" else null,
                     maxFrames = 24,
                 ) { samples += it }
                 ShotMatcher.sourceBox(samples, meta.width, meta.height)
@@ -266,7 +282,7 @@ object RecreatorEngine {
                 width = meta.width,
                 height = meta.height,
                 fps = meta.fps,
-                durationSec = if (isImg) 0.0 else meta.durationSec,
+                durationSec = if (isImg) 0.0 else meta.pictureSec,
                 hasAudio = if (isImg) false else meta.hasAudio,
                 activeBox = ab,
                 isImage = isImg,
@@ -277,7 +293,7 @@ object RecreatorEngine {
                 if (isImg) {
                     "      Source og_$idx ($name): ${meta.width}x${meta.height}, still image"
                 } else {
-                    "      Source og_$idx ($name): ${meta.width}x${meta.height}, ${"%.1f".format(meta.durationSec)}s, active=${ab.w}x${ab.h}"
+                    "      Source og_$idx ($name): ${meta.width}x${meta.height}, ${"%.1f".format(meta.pictureSec)}s, active=${ab.w}x${ab.h}"
                 },
             )
         }
@@ -334,6 +350,43 @@ object RecreatorEngine {
         return plan
     }
 
+    /**
+     * [photo] as a PNG, in its place. ffmpeg can't hold an AVIF or HEIC photo for the
+     * length of a shot, as it takes it for a video.
+     */
+    private suspend fun asPng(context: Context, jobId: String, photo: File, name: String): File {
+        val png = File(photo.parentFile, "${photo.nameWithoutExtension}.png")
+        val made = withContext(Dispatchers.IO) {
+            // Android's own reader knows the grid of tiles that phones save HEIC as.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return@withContext false
+            runCatching {
+                val picture = ImageDecoder.decodeBitmap(ImageDecoder.createSource(photo)) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val over = max(info.size.width, info.size.height) / MAX_PHOTO.toDouble()
+                    if (over > 1) decoder.setTargetSize((info.size.width / over).toInt(), (info.size.height / over).toInt())
+                }
+                png.outputStream().use { picture.compress(Bitmap.CompressFormat.PNG, 100, it) }.also { picture.recycle() }
+            }.getOrDefault(false)
+        }
+        if (!made) {
+            try {
+                FfmpegRunner.runFfmpeg(
+                    context, jobId,
+                    listOf("-y", "-hide_banner", "-loglevel", "error", "-i", photo.absolutePath, "-frames:v", "1", png.absolutePath),
+                )
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                throw IllegalStateException("This phone can't read the photo $name. Save it as a JPG and add that instead.", e)
+            }
+        }
+        photo.delete()
+        return png
+    }
+
+    private enum class Rendered(val label: String) {
+        NEW("Rendered"), UNCHANGED("Unchanged"), NO_PICTURE("The original has no picture there, so black for")
+    }
+
     /** Renders one shot, or finds it already rendered exactly like this. */
     private suspend fun renderShot(
         context: Context,
@@ -343,7 +396,7 @@ object RecreatorEngine {
         render: RenderConfig,
         frames: Int,
         segDir: File,
-    ): Pair<File, Boolean> {
+    ): Pair<File, Rendered> {
         val freezes = if (shot.freezeSegments.isNotEmpty() && !src.isImage) {
             RecreatorFilterBuilder.buildFreezePlan(shot, src.durationSec)
         } else emptyList()
@@ -357,7 +410,9 @@ object RecreatorEngine {
 
         val key = RecreatorFilterBuilder.fingerprint(freezes.indices.map { partArgs(it, "") } + listOf(finalArgs("", "")))
         val segment = File(segDir, "seg_$key.mp4")
-        if (segment.length() > 0) return segment to true
+        val black = File(segDir, "black_$key.mp4")
+        if (segment.length() > NO_FRAMES_BYTES) return segment to Rendered.UNCHANGED
+        if (black.length() > NO_FRAMES_BYTES) return black to Rendered.NO_PICTURE
 
         val temps = mutableListOf<File>()
         try {
@@ -366,17 +421,26 @@ object RecreatorEngine {
                     temps += it
                     FfmpegRunner.runFfmpeg(context, jobId, partArgs(i, it.absolutePath))
                 }
-            }
+            }.filter { it.length() > NO_FRAMES_BYTES }
             val list = File(segDir, "tmp_$key.txt").also { temps += it }
             if (parts.isNotEmpty()) list.writeText(concatList(parts))
             // Renamed only once complete, or a cancelled render would be reused.
             val part = File(segDir, "tmp_$key.mp4").also { temps += it }
-            FfmpegRunner.runFfmpeg(context, jobId, finalArgs(list.absolutePath, part.absolutePath))
-            check(part.renameTo(segment)) { "Could not save a rendered shot." }
+            if (freezes.isEmpty() || parts.isNotEmpty()) {
+                FfmpegRunner.runFfmpeg(context, jobId, finalArgs(list.absolutePath, part.absolutePath))
+            }
+            if (part.length() > NO_FRAMES_BYTES) {
+                check(part.renameTo(segment)) { "Could not save a rendered shot." }
+            } else {
+                // Left out, everything after it would come too early for the sound.
+                FfmpegRunner.runFfmpeg(context, jobId, RecreatorFilterBuilder.buildBlankArgs(shot, render, part.absolutePath, frames))
+                check(part.renameTo(black)) { "Could not save a rendered shot." }
+                return black to Rendered.NO_PICTURE
+            }
         } finally {
             temps.forEach { it.delete() }
         }
-        return segment to false
+        return segment to Rendered.NEW
     }
 
     private fun concatList(files: List<File>): String =
@@ -441,11 +505,11 @@ object RecreatorEngine {
         val frames = RecreatorEditing.frameCounts(plan.shots, fps)
         val segFiles = plan.shots.mapIndexed { idx, shot ->
             val src = sourcesMap[shot.sourceId] ?: error("Unknown source ${shot.sourceId}")
-            val (segment, reused) = renderShot(context, jobId, src, shot, plan.render, frames[idx], segDir)
+            val (segment, how) = renderShot(context, jobId, src, shot, plan.render, frames[idx], segDir)
             onProgress(
                 76f + 16f * (idx + 1) / max(1, plan.shots.size),
                 "Rendered shot ${idx + 1}/${plan.shots.size}",
-                "      ${if (reused) "Unchanged" else "Rendered"} shot ${idx + 1}/${plan.shots.size} (${"%.2f".format(shot.refDurationSec)}s${if (src.isImage) ", image" else if (shot.freezeSegments.isNotEmpty()) ", freeze" else ""})",
+                "      ${how.label} shot ${idx + 1}/${plan.shots.size} (${"%.2f".format(shot.refDurationSec)}s${if (src.isImage) ", image" else if (shot.freezeSegments.isNotEmpty()) ", freeze" else ""})",
             )
             segment
         }
@@ -497,8 +561,18 @@ object RecreatorEngine {
         MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf("video/mp4"), null)
 
         val gridFile = RecreatorProjects.verifyGrid(context, projectId)
+        // Of the last render. If making the new ones fails, none is better than the wrong ones.
+        RecreatorProjects.gridPages(gridFile).forEach { it.delete() }
         onProgress(95f, "Building verify grid…", "      Generating verify_grid.png contact sheet…")
-        runCatching { generateVerifyGrid(context, jobId, plan, outFile, gridFile) }
+        runCatching {
+            var from = 0.0
+            plan.shots.chunked(GRID_SHOTS).forEachIndexed { page, shots ->
+                generateVerifyGrid(
+                    context, jobId, plan, shots, page * GRID_SHOTS, from, outFile, RecreatorProjects.gridPage(gridFile, page + 1),
+                )
+                from += shots.sumOf { it.refDurationSec }
+            }
+        }
 
         val outMeta = FfmpegRunner.probeVideo(context, jobId, outFile.absolutePath)
         onProgress(100f, "Done", "Saved $aspectLabel (${outMeta.width}x${outMeta.height}, ${"%.2f".format(outMeta.durationSec)}s) → ${outFile.name}")
@@ -524,6 +598,10 @@ object RecreatorEngine {
         context: Context,
         jobId: String,
         plan: EditPlan,
+        shots: List<ShotPlan>,
+        /** How many shots, and seconds of the finished video, come before [shots]. */
+        shotsBefore: Int,
+        secondsBefore: Double,
         outFile: File,
         gridFile: File,
     ) {
@@ -532,7 +610,7 @@ object RecreatorEngine {
         val topH = 26
         val rowH = tile + headH
         val (recW, recH) = fitInTile(plan.render.outWidth, plan.render.outHeight, tile)
-        val bmp = Bitmap.createBitmap(tile * 3, topH + rowH * max(1, plan.shots.size), Bitmap.Config.ARGB_8888)
+        val bmp = Bitmap.createBitmap(tile * 3, topH + rowH * max(1, shots.size), Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         canvas.drawColor(Color.rgb(12, 12, 15))
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -545,8 +623,8 @@ object RecreatorEngine {
         canvas.drawText("RECREATED ${plan.render.aspect.label}", tile * 2 + 10f, 18f, textPaint)
 
         val sourcesMap = plan.sources.associateBy { it.id }
-        var outCursor = 0.0
-        plan.shots.forEachIndexed { i, shot ->
+        var outCursor = secondsBefore
+        shots.forEachIndexed { i, shot ->
             val yTop = topH + i * rowH
             val barPaint = Paint().apply { color = Color.rgb(24, 24, 30) }
             canvas.drawRect(0f, yTop.toFloat(), (tile * 3).toFloat(), (yTop + headH).toFloat(), barPaint)
@@ -570,7 +648,7 @@ object RecreatorEngine {
             }.joinToString(" ").ifBlank { "clean" }
             val ogLabel = if (shot.isMissing) "NOT FOUND" else if (shot.isBlank) "BLACK" else if (ogSrc?.isImage == true) "OG IMG" else "OG ${"%.1f".format(shot.ogStartSec)}-${"%.1f".format(shot.ogEndSec)}s"
             canvas.drawText(
-                "Shot ${i + 1} | $ogLabel | conf=${"%.2f".format(shot.confidence)} | $tags",
+                "Shot ${shotsBefore + i + 1} | $ogLabel | conf=${"%.2f".format(shot.confidence)} | $tags",
                 8f,
                 yTop + 20f,
                 labelPaint,

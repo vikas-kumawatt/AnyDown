@@ -16,7 +16,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -177,8 +179,9 @@ class MainActivity : ComponentActivity() {
                                         state = state,
                                         jobs = jobs,
                                         onUrlChange = viewModel::onUrlChange,
-                                        onFetch = { viewModel.resolve() },
-                                        onFetchPlaylist = { viewModel.resolve(wholePlaylist = true) },
+                                        onFetch = viewModel::resolve,
+                                        onCancelFetch = viewModel::cancelResolve,
+                                        onFetchPlaylist = viewModel::resolvePlaylist,
                                         onDownloadEntries = { entries, quality ->
                                             withStorageAccess { viewModel.downloadEntries(entries, quality) }
                                         },
@@ -198,6 +201,7 @@ class MainActivity : ComponentActivity() {
                                         onRetryJob = { jobId ->
                                             withStorageAccess { viewModel.retryJob(jobId) }
                                         },
+                                        onRemoveJob = viewModel::removeJob,
                                         onOpenFile = { FileActions.open(this@MainActivity, it) },
                                         onShareFile = { FileActions.share(this@MainActivity, it) },
                                         onUploadJobToDrive = viewModel::uploadJobToDrive,
@@ -255,6 +259,7 @@ class MainActivity : ComponentActivity() {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
+                                    .selectableGroup()
                                     .background(Palette.surface)
                                     .border(width = 1.dp, color = Palette.border)
                                     .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -267,7 +272,7 @@ class MainActivity : ComponentActivity() {
                                             .weight(1f)
                                             .clip(RoundedCornerShape(12.dp))
                                             .background(if (selected) Palette.accent else Palette.surfaceRaised)
-                                            .clickable { activeTab = id }
+                                            .selectable(selected, role = Role.Tab) { activeTab = id }
                                             .padding(vertical = 11.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
