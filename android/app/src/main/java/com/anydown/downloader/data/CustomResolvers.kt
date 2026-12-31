@@ -33,10 +33,9 @@ object CustomResolvers {
      */
     fun resolve(
         url: String,
-        proxyUrl: String,
+        proxy: Proxy?,
         trace: MutableList<String> = mutableListOf(),
     ): DirectResult? = try {
-        val proxy = Http.proxyOf(proxyUrl)
         when {
             isThreads(url) -> resolveThreads(url, proxy)
             TeraboxParser.handles(url) -> resolveTerabox(url, proxy)
@@ -73,7 +72,9 @@ object CustomResolvers {
             ),
             proxy = proxy,
         )
-        return ThreadsParser.parse(response.body)?.also {
+        // A share link only names the post once it has been followed.
+        val code = ThreadsParser.postCode(response.finalUrl) ?: ThreadsParser.postCode(url)
+        return ThreadsParser.parse(response.body, code)?.also {
             Log.i(TAG, "threads: ${it.media.size} media found")
         }
     }

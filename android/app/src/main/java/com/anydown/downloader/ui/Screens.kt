@@ -675,8 +675,10 @@ private fun AdvancedPanel(
                 Text(
                     "For sites your network blocks outright. Accepts " +
                         "socks5://host:port or http://host:port, or find a free " +
-                        "public one. Those are slower, and see which sites you " +
-                        "visit — not what you download.",
+                        "public one. Links, previews and downloads go through it; " +
+                        "Google Drive and yt-dlp updates don't. Free ones are slower. " +
+                        "They see which sites you visit, and everything about links " +
+                        "that start with http:// instead of https://.",
                     style = Type.small.copy(color = Palette.textTertiary),
                 )
                 Spacer(Modifier.height(12.dp))

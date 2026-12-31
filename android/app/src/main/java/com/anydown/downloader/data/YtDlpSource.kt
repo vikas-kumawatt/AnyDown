@@ -27,8 +27,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
+import java.net.Proxy
 import java.security.MessageDigest
 
 /**
@@ -102,6 +101,13 @@ object YtDlpSource {
     fun setProxy(context: Context, proxy: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(KEY_PROXY, proxy.trim()).apply()
+    }
+
+    /** Fails here, before anything has connected without it. */
+    private fun usableProxy(context: Context): Proxy? = try {
+        ProxySetting.of(context)
+    } catch (e: ProxySetting.Unusable) {
+        throw SourceException(Errors.Classified(Errors.Code.FAILED, e.message!!), e)
     }
 
     /** Options applied to every request: proxy, geo-bypass, playlist guard, cache. */
@@ -250,52 +256,18 @@ object YtDlpSource {
      * [UrlNormalizer] can rewrite the host. Best-effort: on any failure the
      * original URL is returned and yt-dlp gets its usual shot at it.
      */
-    private fun followRedirects(url: String): String {
-        var current = url
-        repeat(5) {
-            val connection = try {
-                (URL(current).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "HEAD"
-                    instanceFollowRedirects = false
-                    connectTimeout = REDIRECT_TIMEOUT_MS
-                    readTimeout = REDIRECT_TIMEOUT_MS
-                    // Some share endpoints only redirect for a real browser.
-                    setRequestProperty(
-                        "User-Agent",
-                        "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
-                            "(KHTML, like Gecko) Chrome/120 Mobile Safari/537.36",
-                    )
-                }
-            } catch (e: Exception) {
-                Log.i(TAG, "redirect resolve failed for $current: ${e.message}")
-                return current
-            }
-
-            val location = try {
-                val code = connection.responseCode
-                if (code !in 300..399) return current
-                connection.getHeaderField("Location")
-            } catch (e: Exception) {
-                Log.i(TAG, "redirect read failed: ${e.message}")
-                return current
-            } finally {
-                connection.disconnect()
-            }
-
-            if (location.isNullOrBlank()) return current
-            current = try {
-                URL(URL(current), location).toString()
-            } catch (e: Exception) {
-                return current
-            }
-        }
-        return current
+    private fun followRedirects(url: String, proxy: Proxy?): String = try {
+        // Some share endpoints only redirect for a real browser, which Http claims to be.
+        Http.finalUrl(url, proxy = proxy, method = "HEAD", timeoutMs = REDIRECT_TIMEOUT_MS)
+    } catch (e: Exception) {
+        Log.i(TAG, "redirect resolve failed for $url: ${e.message}")
+        url
     }
 
     /** Resolve short links, then rewrite renamed hosts and strip tracking junk. */
-    private fun prepareUrl(raw: String): String {
+    private fun prepareUrl(raw: String, proxy: Proxy?): String {
         val resolved =
-            if (UrlNormalizer.isShortLink(raw)) followRedirects(raw.trim()) else raw.trim()
+            if (UrlNormalizer.isShortLink(raw)) followRedirects(raw.trim(), proxy) else raw.trim()
         return UrlNormalizer.normalize(resolved)
     }
 
@@ -312,14 +284,15 @@ object YtDlpSource {
     ): Resolved =
         withContext(Dispatchers.IO) {
             ensureInitialised(context)
-            val url = prepareUrl(rawUrl)
+            val proxy = usableProxy(context)
+            val url = prepareUrl(rawUrl, proxy)
             if (url != rawUrl.trim()) Log.i(TAG, "normalised to $url")
 
             // Sites yt-dlp has no extractor for get resolved by hand first.
             // Returning null falls through, so this can only ever help.
             val resolverTrace = mutableListOf<String>()
             if (CustomResolvers.handles(url)) {
-                CustomResolvers.resolve(url, getProxy(context), resolverTrace)?.let { direct ->
+                CustomResolvers.resolve(url, proxy, resolverTrace)?.let { direct ->
                     return@withContext Resolved(
                         title = direct.title,
                         thumbnail = direct.thumbnail,
@@ -514,7 +487,7 @@ object YtDlpSource {
 
         // Same normalisation as resolve, or the format ids won't match the page
         // that produced them.
-        val url = prepareUrl(rawUrl)
+        val url = prepareUrl(rawUrl, usableProxy(context))
         val work = unfinishedDir(resumeKey).apply { mkdirs() }
         val pathFile = File(context.cacheDir, "finished-$resumeKey.txt")
 

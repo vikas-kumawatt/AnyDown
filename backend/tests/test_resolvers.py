@@ -6,6 +6,9 @@ parsing is where the risk lives, because it reads markup we don't control.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from app.extractor import build_plans_from_direct
@@ -119,6 +122,40 @@ def test_threads_carries_required_headers() -> None:
     assert result is not None
     assert "User-Agent" in result.media[0].headers
     assert "Referer" in result.media[0].headers
+
+
+def test_threads_takes_only_the_linked_post_from_a_page_with_several() -> None:
+    """The same page the Android tests read."""
+    html = (Path(__file__).parents[2] / "testdata" / "threads_several_posts.html").read_text()
+
+    def names(code: str | None) -> list[str]:
+        result = threads.parse(html, code)
+        return [m.url.rsplit("/", 1)[1].split("?")[0] for m in result.media] if result else []
+
+    assert names("MINE_-1") == ["mine.mp4"]
+    assert names("QUOTED1") == ["quoted.mp4"]
+    assert names("ALBUM1") == ["part1.mp4", "part2.mp4"]
+    assert names("PHOTO1") == ["photo.jpg"]
+    for missing in ("TEXT1", "ELSEWHERE"):
+        with pytest.raises(threads.PostNotFound):
+            names(missing)
+    # The same data as text inside more JSON.
+    posts = [
+        json.dumps({"code": c, "video_versions": [{"url": f"https://a.fbcdn.net/{c}.mp4"}]})
+        for c in "AB"
+    ]
+    nested = threads.parse(f"<script>{json.dumps({'s': posts[0], 't': posts[1]})}</script>", "B")
+    assert nested is not None and [m.url for m in nested.media] == ["https://a.fbcdn.net/B.mp4"]
+    # Nothing to tell posts apart by: as before.
+    plain = page('{"video_versions":[{"url":"https://scontent.cdninstagram.com/v/a.mp4"}]}')
+    result = threads.parse(plain, "MINE_-1")
+    assert result is not None and len(result.media) == 1
+
+
+def test_threads_finds_the_code_in_a_link() -> None:
+    assert threads.post_code("https://www.threads.net/@some.one/post/C8x_-1a/?x=1") == "C8x_-1a"
+    assert threads.post_code("https://www.threads.com/t/C8x") == "C8x"
+    assert threads.post_code("https://www.threads.com/share/abc/") is None
 
 
 def test_threads_handles_only_its_own_hosts() -> None:

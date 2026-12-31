@@ -28,8 +28,8 @@ import java.net.URL
  *
  * The test is an HTTPS request through the proxy, so a candidate only passes if
  * it really tunnels to the site — a proxy can't fake a valid certificate. The
- * same holds for downloads: a public proxy sees which hosts you connect to, but
- * not what you fetch from them.
+ * same holds for https downloads: a public proxy sees which hosts you connect to,
+ * but not what you fetch from them. Of a plain http link it sees everything.
  */
 object ProxyFinder {
 
@@ -102,7 +102,7 @@ object ProxyFinder {
     }
 
     private fun probe(proxyUrl: String, testUrl: String): Found? {
-        val proxy = Http.proxyOf(proxyUrl) ?: return null
+        val proxy = runCatching { ProxySetting.parse(proxyUrl) }.getOrNull() ?: return null
         val started = System.nanoTime()
         return try {
             val connection = URL(testUrl).openConnection(proxy) as HttpURLConnection

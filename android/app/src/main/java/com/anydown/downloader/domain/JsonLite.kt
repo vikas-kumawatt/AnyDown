@@ -142,6 +142,70 @@ object JsonLite {
         }
     }
 
+    /** Every quoted text in [json], as it's written there. */
+    fun stringsIn(json: String): Sequence<String> = sequence {
+        var i = json.indexOf('"')
+        while (i >= 0) {
+            val end = endOfString(json, i)
+            if (end < 0) break
+            yield(json.substring(i + 1, end))
+            i = json.indexOf('"', end + 1)
+        }
+    }
+
+    /** An object that has [value] itself, not in something inside it, and where it is. */
+    data class Coded(val value: String, val range: IntRange)
+
+    /** Every object in [json] with a text [key] of its own, in the order they end. */
+    fun objectsWith(json: String, key: String): List<Coded> {
+        val result = mutableListOf<Coded>()
+        // For each bracket that's open: where, and the value found in it.
+        val open = ArrayDeque<Pair<Int, String?>>()
+        var i = 0
+        while (i < json.length) {
+            when (json[i]) {
+                '{', '[' -> open.addLast(i to null)
+                '}', ']' -> open.removeLastOrNull()?.let { (start, value) ->
+                    if (value != null && json[start] == '{') result += Coded(value, start..i)
+                }
+                '"' -> {
+                    val end = endOfString(json, i)
+                    if (end < 0) return result
+                    val isKey = end - i - 1 == key.length && json.startsWith(key, i + 1)
+                    i = end
+                    if (isKey) valueAfter(json, end)?.let { value ->
+                        open.removeLastOrNull()?.let { open.addLast(it.first to value) }
+                    }
+                }
+            }
+            i++
+        }
+        return result
+    }
+
+    /** The text that follows the key ending at [end], if it's text. */
+    private fun valueAfter(json: String, end: Int): String? {
+        var i = end + 1
+        while (i < json.length && json[i].isWhitespace()) i++
+        if (json.getOrNull(i) != ':') return null
+        i++
+        while (i < json.length && json[i].isWhitespace()) i++
+        if (json.getOrNull(i) != '"') return null
+        val close = endOfString(json, i)
+        return if (close < 0) null else unescape(json.substring(i + 1, close))
+    }
+
+    /** Where each array at `"key":[…]` within [range] is. */
+    fun arraysIn(json: String, key: String, range: IntRange): List<IntRange> {
+        val found = mutableListOf<IntRange>()
+        for (match in Regex("\"${Regex.escape(key)}\"\\s*:\\s*\\[").findAll(json, range.first)) {
+            if (match.range.last > range.last) break
+            val close = matchingBracket(json, match.range.last)
+            if (close > 0) found += match.range.last..close
+        }
+        return found
+    }
+
     /** Top-level `{…}` objects within an array body. */
     fun splitObjects(body: String): List<String> {
         val out = mutableListOf<String>()
