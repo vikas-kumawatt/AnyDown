@@ -496,9 +496,11 @@ class DownloadService : Service() {
 
             // Re-read preferences in case the user toggled deletion mid-upload.
             val deleteLocal = DrivePrefs.load(applicationContext).deleteLocalAfterUpload
-            val deleted = deleteLocal && removeLocalFile(file)
+            val deleted = deleteLocal && result.isSafelyStored && removeLocalFile(file)
             val message = if (deleted) {
                 "Uploaded to Drive/${result.folderName} (local copy removed)"
+            } else if (deleteLocal && !result.isSafelyStored) {
+                "Uploaded to Drive/${result.folderName} · kept on this phone too, as Drive didn't confirm it"
             } else {
                 "Uploaded to Drive/${result.folderName} · kept locally"
             }

@@ -30,7 +30,7 @@ object ThreadsParser {
     )
 
     /** Meta's media CDN hosts. Used to tell post media from site furniture. */
-    private val CDN_HINTS = listOf("cdninstagram", "fbcdn", "scontent")
+    private val CDN = listOf("cdninstagram.com", "fbcdn.net")
 
     fun parse(html: String, fallbackTitle: String = "Threads post"): DirectResult? {
         val text = JsonLite.unescape(html)
@@ -64,7 +64,7 @@ object ThreadsParser {
 
         for (entry in JsonLite.allObjectsIn(text, "video_versions")) {
             val url = JsonLite.string(entry, "url") ?: continue
-            if (!url.contains(".mp4", ignoreCase = true)) continue
+            if (!url.contains(".mp4", ignoreCase = true) || !WebAddress.isOn(url, CDN)) continue
             val height = JsonLite.int(entry, "height")?.takeIf { it > 0 }
             found.putIfAbsent(stripQuery(url), media(url, height, FormatPlanner.Kind.PROGRESSIVE))
         }
@@ -72,7 +72,7 @@ object ThreadsParser {
         if (found.isEmpty()) {
             VIDEO_URL.findAll(text)
                 .map { it.value.trimEnd('\\', ',', ')') }
-                .filter { candidate -> CDN_HINTS.any { it in candidate } }
+                .filter { WebAddress.isOn(it, CDN) }
                 .forEach { url ->
                     found.putIfAbsent(stripQuery(url), media(url, null, FormatPlanner.Kind.PROGRESSIVE))
                 }
@@ -87,7 +87,7 @@ object ThreadsParser {
 
         for (entry in JsonLite.allObjectsIn(text, "candidates")) {
             val url = JsonLite.string(entry, "url") ?: continue
-            if (CDN_HINTS.none { it in url }) continue
+            if (!WebAddress.isOn(url, CDN)) continue
             val height = JsonLite.int(entry, "height")?.takeIf { it > 0 }
             found.putIfAbsent(stripQuery(url), media(url, height, FormatPlanner.Kind.IMAGE))
         }
@@ -96,9 +96,7 @@ object ThreadsParser {
             // Only accept og:image when it's on Meta's media CDN. Matching any
             // image URL would defeat the point — a site logo or an OpenGraph
             // placeholder is not the post's media.
-            val fromMeta = meta["og:image"]?.takeIf { url ->
-                CDN_HINTS.any { it in url }
-            }
+            val fromMeta = meta["og:image"]?.takeIf { WebAddress.isOn(it, CDN) }
             if (fromMeta != null) {
                 found.putIfAbsent(stripQuery(fromMeta), media(fromMeta, null, FormatPlanner.Kind.IMAGE))
             }

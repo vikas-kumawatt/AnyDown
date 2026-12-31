@@ -138,4 +138,35 @@ class ThreadsParserTest {
         val html = """<html><body><script>{"video_versions":[{"url":"https://scontent.cdninstagram.com/a.mp4"}]}</script></body></html>"""
         assertEquals("Threads post", ThreadsParser.parse(html)!!.title)
     }
+
+    /** Anyone can put anything in a page, and what's found here is handed to yt-dlp. */
+    @Test
+    fun `takes nothing that isn't on the media cdn, wherever the page puts it`() {
+        val bad = listOf(
+            "file:///data/data/com.anydown.downloader/shared_prefs/anydown.xml?.mp4",
+            "--exec=id;.mp4",
+            "ftp://scontent.cdninstagram.com/v/a.mp4",
+            "https://evil.com/cdninstagram.com/a.mp4",
+            "https://scontent.cdninstagram.com.evil.com/a.mp4",
+            "https://evilfbcdn.net/a.mp4",
+            "https://scontent.cdninstagram.com@evil.com/a.mp4",
+            "https://192.168.1.1/fbcdn.net/a.mp4",
+        )
+        for (url in bad) {
+            assertNull(url, ThreadsParser.parse("""<script>{"video_versions":[{"height":720,"url":"$url"}]}</script>"""))
+            assertNull(url, ThreadsParser.parse("""<script>{"candidates":[{"height":720,"url":"$url"}]}</script>"""))
+            assertNull(url, ThreadsParser.parse("""<meta property="og:image" content="$url" />"""))
+        }
+        val good = "https://instagram.fdel1-1.fna.fbcdn.net/v/a.mp4?x=1"
+        assertEquals(good, ThreadsParser.parse("""<script>{"video_versions":[{"url":"$good"}]}</script>""")!!.media[0].url)
+    }
+
+    @Test
+    fun `only web links count as web links`() {
+        assertTrue(WebAddress.isWeb("https://d.terabox.com/file/abc?fid=9&x=a%20b"))
+        assertTrue(WebAddress.isWeb("http://v.redd.it:8080/x"))
+        for (url in listOf("file:///etc/hosts", "-x", "--exec=a", "https://", "https://a.com/x y", " https://a.com", "https://u@a.com/")) {
+            assertTrue(url, !WebAddress.isWeb(url))
+        }
+    }
 }

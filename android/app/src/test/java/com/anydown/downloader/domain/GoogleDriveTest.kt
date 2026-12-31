@@ -1,6 +1,7 @@
 package com.anydown.downloader.domain
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -146,5 +147,27 @@ class GoogleDriveTest {
             GoogleDrive.ErrorKind.NETWORK,
             GoogleDrive.classifyAuthError(7, "Network error").kind,
         )
+    }
+
+    @Test
+    fun `a folder in the bin is not in place`() {
+        fun folder(trashed: Boolean) = """{ "id": "f1", "trashed": $trashed }"""
+        assertTrue(GoogleDrive.isInPlace(200, folder(trashed = false)))
+        assertFalse(GoogleDrive.isInPlace(200, folder(trashed = true)))
+        assertFalse(GoogleDrive.isInPlace(404, """{"error":{"code":404}}"""))
+        // Nothing said about it isn't good news.
+        assertFalse(GoogleDrive.isInPlace(200, """{"id":"f1"}"""))
+        assertFalse(GoogleDrive.isInPlace(200, ""))
+        assertEquals("https://www.googleapis.com/drive/v3/files/a%2Fb?fields=id,trashed,size", GoogleDrive.fileStateUrl("a/b"))
+    }
+
+    @Test
+    fun `the copy on the phone may only go once all of it is in Drive`() {
+        fun file(size: String, trashed: Boolean = false) = """{"id":"v1","trashed":$trashed,"size":"$size"}"""
+        assertTrue(GoogleDrive.isSafelyStored(200, file("1000"), 1000))
+        assertFalse(GoogleDrive.isSafelyStored(200, file("999"), 1000))
+        assertFalse(GoogleDrive.isSafelyStored(200, file("1000", trashed = true), 1000))
+        assertFalse(GoogleDrive.isSafelyStored(200, """{"id":"v1","trashed":false}""", 1000))
+        assertFalse(GoogleDrive.isSafelyStored(500, file("1000"), 1000))
     }
 }
