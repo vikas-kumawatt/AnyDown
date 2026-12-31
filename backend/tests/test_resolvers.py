@@ -380,3 +380,20 @@ def test_threads_takes_nothing_that_is_not_on_the_media_cdn(url) -> None:
         '<meta property="og:image" content="%s" />',
     ):
         assert threads.parse(html % url) is None
+
+
+async def test_asking_afresh_skips_what_was_kept(monkeypatch) -> None:
+    from app import resolvers
+
+    asked = []
+
+    def read_page(url: str) -> DirectResult:
+        asked.append(url)
+        return DirectResult(title=f"read {len(asked)}", thumbnail=None, media=[])
+
+    monkeypatch.setattr(resolvers, "_resolve_sync", read_page)
+    url = "https://www.threads.net/@a/post/1"
+    assert (await resolvers.resolve(url)).title == "read 1"
+    assert (await resolvers.resolve(url)).title == "read 1"
+    assert (await resolvers.resolve(url, use_cache=False)).title == "read 2"
+    assert (await resolvers.resolve(url)).title == "read 2"

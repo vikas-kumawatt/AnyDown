@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.url_normalizer import is_short_link, normalize
+from app.url_normalizer import normalize
 
 
 def test_rewrites_threads_com_to_the_host_ytdlp_matches() -> None:
@@ -69,22 +69,3 @@ def test_preserves_port_and_path() -> None:
     assert normalize("https://example.com:8443/deep/path.mp4?utm_medium=x") == (
         "https://example.com:8443/deep/path.mp4"
     )
-
-
-def test_recognises_links_worth_resolving_first() -> None:
-    for url in (
-        "https://pin.it/6jSSzAZ95",
-        "https://vm.tiktok.com/ZM123/",
-        "https://www.threads.com/share/_vqVsdeS1/",
-        "https://fb.watch/abc/",
-        "https://youtu.be/abc",
-        "https://lnkd.in/xyz",
-    ):
-        assert is_short_link(url), url
-
-    for url in (
-        "https://www.youtube.com/watch?v=abc",
-        "https://www.dailymotion.com/video/x1",
-        "not a url",
-    ):
-        assert not is_short_link(url), url

@@ -61,3 +61,22 @@ async def test_waiting_too_long_is_busy(monkeypatch) -> None:
     assert len(busy) == 5 - get_settings().max_concurrent_reads
     assert busy[0].code is ErrorCode.BUSY and busy[0].status_code == 503
     assert await reads.read(count.reader, "after") == "AFTER"
+
+
+async def test_whoever_asks_is_told_when_it_takes_too_long(monkeypatch) -> None:
+    monkeypatch.setattr(get_settings(), "read_limit", 0.05)
+    count = Counted(0.3)
+    with pytest.raises(AppError) as caught:
+        await reads.read(count.reader, "slow")
+    assert caught.value.status_code == 504 and "too long" in caught.value.message
+    # Still going, so asking again waits for that one instead of starting another.
+    monkeypatch.setattr(get_settings(), "read_limit", 5)
+    assert await reads.read(count.reader, "slow") == "SLOW" and count.total == 1
+
+
+async def test_a_timeout_of_its_own_is_passed_on() -> None:
+    def fails(url: str) -> None:
+        raise asyncio.TimeoutError("the site's")
+
+    with pytest.raises(asyncio.TimeoutError, match="the site's"):
+        await reads.read(fails, "u")

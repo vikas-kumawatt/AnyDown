@@ -68,9 +68,9 @@ def handles(url: str) -> bool:
     return threads.handles(url) or terabox.handles(url)
 
 
-async def resolve(url: str) -> DirectResult | None:
+async def resolve(url: str, *, use_cache: bool = True) -> DirectResult | None:
     """None means "not mine, or I couldn't" — the caller then tries yt-dlp."""
-    cached = _cache.get(url)
+    cached = _cache.get(url) if use_cache else None
     if cached is not None:
         return cached
     try:
@@ -95,7 +95,7 @@ def _resolve_sync(url: str) -> DirectResult | None:
         follow_redirects=True,
         timeout=httpx.Timeout(settings.upstream_timeout),
         headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"},
-        proxy=settings.read_proxy,
+        proxy=settings.way_out,
     ) as client:
         if threads.handles(url):
             return threads.resolve(client, url)

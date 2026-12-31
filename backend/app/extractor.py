@@ -122,7 +122,7 @@ def _ydl_opts() -> dict[str, Any]:
         # section 3). The cache dir holds player code only; see above.
         "cachedir": _YTDLP_CACHE_DIR,
         "geo_bypass": True,
-        **({"proxy": proxy} if (proxy := settings.read_proxy) else {}),
+        **({"proxy": proxy} if (proxy := settings.way_out) else {}),
     }
 
 
@@ -325,8 +325,7 @@ def _bucket_key(fmt: dict[str, Any]) -> str:
     survived, and the winner could be an audio-only rendition — which is why
     "Original quality (MP4)" downloaded audio.
     """
-    height = fmt.get("height")
-    if isinstance(height, int) and height > 0:
+    if height := _height_of(fmt):
         return f"h{height}"
     return f"f{fmt.get('format_id', id(fmt))}"
 

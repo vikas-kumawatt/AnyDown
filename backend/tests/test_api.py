@@ -313,3 +313,22 @@ def test_the_app_key_check_cant_be_talked_around(client: TestClient, monkeypatch
         assert answer.status_code == 401, host
     assert client.get("/api/health").status_code == 200
     assert client.post("/api/resolve", json={}, headers={"X-App-Key": "k3y"}).status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("ext", "kind", "expected"),
+    [
+        ("webm", "audio", "audio/webm"),
+        ("webm", "merge", "video/webm"),
+        ("mp4", "audio", "audio/mp4"),
+        ("m4a", "audio", "audio/mp4"),
+        ("jpg", "image", "image/jpeg"),
+        ("xyz", "audio", "application/octet-stream"),
+    ],
+)
+def test_sound_isnt_called_a_video(ext: str, kind: str, expected: str) -> None:
+    from types import SimpleNamespace
+
+    from app.main import _media_type
+
+    assert _media_type(SimpleNamespace(ext=ext, kind=kind)) == expected

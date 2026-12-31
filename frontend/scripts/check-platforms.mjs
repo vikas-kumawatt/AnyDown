@@ -5,11 +5,14 @@
 // Plain Node, no build step: `npm test`.
 
 import { detectPlatform, PLATFORMS } from '../src/platforms.js'
+import { findLink } from '../src/links.js'
 import { formatBytes, formatDuration } from '../src/format.js'
 
 let failures = 0
+let checks = 0
 
 function eq(name, got, want) {
+  checks += 1
   if (got !== want) {
     console.error(`FAIL ${name}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`)
     failures += 1
@@ -76,6 +79,13 @@ eq('duration: minutes', formatDuration(212), '3:32')
 eq('duration: hours', formatDuration(3725), '1:02:05')
 eq('duration: zero is hidden', formatDuration(0), null)
 
-const total = ALLOWED.length + REJECTED.length + 8
-console.log(failures === 0 ? `ok - ${total} checks passed` : `${failures} failed`)
+// The cases of android's LinksTest.kt that are about one link.
+eq('link: as it is', findLink(' https://youtu.be/a '), 'https://youtu.be/a')
+eq('link: in a sentence', findLink('Look (https://x.com/a/status/1)!'), 'https://x.com/a/status/1')
+eq('link: its own bracket', findLink('https://e.org/Foo_(bar).'), 'https://e.org/Foo_(bar)')
+eq('link: the first of a list', findLink('https://a.b/1,https://a.b/2'), 'https://a.b/1')
+eq('link: a comma of its own', findLink('https://a.b/1,2'), 'https://a.b/1,2')
+eq('link: none', findLink(' hello '), 'hello')
+
+console.log(failures === 0 ? `ok - ${checks} checks passed` : `${failures} failed`)
 process.exit(failures === 0 ? 0 : 1)
