@@ -30,6 +30,23 @@ data class DirectResult(
     val media: List<DirectMedia>,
 )
 
+/**
+ * Addresses found inside a web page, which can say anything at all. "file:" would
+ * read this phone's own files, and one starting with "-" would be an option to yt-dlp.
+ */
+object WebAddress {
+
+    private val HOST = Regex("""^https?://([A-Za-z0-9._-]+)(?::\d+)?(?:[/?#]\S*)?$""", RegexOption.IGNORE_CASE)
+
+    fun isWeb(url: String): Boolean = HOST.matches(url)
+
+    /** On one of [domains] or a subdomain of it. "cdn.example.evil.com" isn't on "cdn.example". */
+    fun isOn(url: String, domains: List<String>): Boolean {
+        val host = HOST.find(url)?.groupValues?.get(1)?.lowercase()?.trimEnd('.') ?: return false
+        return domains.any { host == it || host.endsWith(".$it") }
+    }
+}
+
 /** Serialises headers for transport through a Service Intent. */
 object HeaderBlob {
 

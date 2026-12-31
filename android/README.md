@@ -53,12 +53,13 @@ The release build reads its key from four repository secrets
 | `ANDROID_KEY_ALIAS` | the key's alias |
 | `ANDROID_KEY_PASSWORD` | the key's password |
 
-Create a key with:
+Create a key with the commands below. They keep it in your home folder and not
+in this one, where it could end up in a commit for everyone to see:
 
 ```bash
-keytool -genkeypair -v -keystore anydown-release.jks -alias anydown \
+keytool -genkeypair -v -keystore ~/anydown-release.jks -alias anydown \
   -keyalg RSA -keysize 4096 -validity 10000
-base64 -w0 anydown-release.jks   # the ANDROID_KEYSTORE_BASE64 value
+base64 -w0 ~/anydown-release.jks   # the ANDROID_KEYSTORE_BASE64 value
 ```
 
 **Back the keystore and passwords up somewhere safe.** Every future update

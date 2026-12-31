@@ -111,10 +111,10 @@ class RecreatorEditingTest {
         val left = RecreatorEditing.delete(plan(shot(0, 0.0, 1.0), shot(1, 1.0, 2.0), shot(2, 2.0, 6.0)), 1)
         val ranges = RecreatorEditing.refRanges(left.shots)
         assertEquals(listOf(0.0 to 1.0, 2.0 to 6.0), ranges)
-        val args = RecreatorFilterBuilder.buildMuxArgs("v", "r", true, "aac", AudioMode.REF, "o", ranges, 6.0)
+        val args = RecreatorFilterBuilder.buildMuxArgs("v", "r", true, "aac", AudioMode.REF, "o", ranges, 6.0, lengthSec = 4.0)
         assertTrue(args.any { "concat=n=2:v=0:a=1" in it })
         // With every shot there the meme's audio is still copied untouched.
-        val whole = RecreatorFilterBuilder.buildMuxArgs("v", "r", true, "aac", AudioMode.REF, "o", listOf(0.0 to 6.0), 6.0)
+        val whole = RecreatorFilterBuilder.buildMuxArgs("v", "r", true, "aac", AudioMode.REF, "o", listOf(0.0 to 6.0), 6.0, lengthSec = 4.0)
         assertEquals("copy", whole[whole.indexOf("-c:a") + 1])
         val one = plan(shot(0, 0.0, 1.0))
         assertSame(one, RecreatorEditing.delete(one, 0))

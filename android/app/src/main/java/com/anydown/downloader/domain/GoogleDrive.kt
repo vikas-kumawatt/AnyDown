@@ -96,6 +96,24 @@ object GoogleDrive {
         return "$FILES_ENDPOINT?q=$encoded&pageSize=1&spaces=drive&fields=files(id,name)"
     }
 
+    /** Address to ask how one of the app's own files or folders is doing. */
+    fun fileStateUrl(fileId: String): String =
+        "$FILES_ENDPOINT/${URLEncoder.encode(fileId, "UTF-8")}?fields=id,trashed,size"
+
+    /**
+     * Whether something is there and not in the bin, going by the answer from
+     * [fileStateUrl]. Drive accepts uploads to a folder in the bin without a word, and
+     * empties the bin after 30 days. Things inside a binned folder count as binned too.
+     */
+    fun isInPlace(code: Int, body: String): Boolean =
+        code in 200..299 && parseFileId(body) != null && NOT_TRASHED.containsMatchIn(body)
+
+    /** Whether all of an upload is there, so that the copy on the phone can go. */
+    fun isSafelyStored(code: Int, body: String, expectedBytes: Long): Boolean =
+        isInPlace(code, body) && JsonLite.string(body, "size")?.toLongOrNull() == expectedBytes
+
+    private val NOT_TRASHED = Regex("\"trashed\"\\s*:\\s*false")
+
     /** JSON body for creating a Drive folder. */
     fun buildFolderMetadataJson(folderName: String): String {
         val safe = escapeJsonString(sanitizeFolderName(folderName))

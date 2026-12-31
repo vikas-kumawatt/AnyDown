@@ -17,5 +17,8 @@ android/.idea/
 *.iml
 *.apk
 *.keystore
+*.jks
+*.p12
+*.pfx
 # Fetched by the downloadFonts Gradle task, not committed.
 android/app/src/main/res/font/plus_jakarta_sans.ttf

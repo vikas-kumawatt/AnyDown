@@ -7,7 +7,7 @@ import com.anydown.downloader.domain.FormatPlanner.Option
  * The quality to use when nobody is there to choose one: shared links, several
  * links at once, playlists.
  */
-enum class QualityPref(val label: String, private val maxHeight: Int? = null) {
+enum class QualityPref(val label: String, private val limit: Int? = null) {
     ASK("Ask me"),
     BEST("Best"),
     P1080("1080p", 1080),
@@ -21,13 +21,13 @@ enum class QualityPref(val label: String, private val maxHeight: Int? = null) {
         this == MP3 -> options.firstOrNull { it.audioFormat != null }
             ?: options.firstOrNull { it.kind == Kind.AUDIO }
             ?: options.first()
-        maxHeight == null -> options.first()
+        limit == null -> options.first()
         else -> {
-            val sized = options.filter { it.height != null && it.kind != Kind.IMAGE }
+            val sized = options.filter { it.quality != null && it.kind != Kind.IMAGE }
             // Never above the limit when something fits under it; otherwise the
-            // smallest there is. Without any heights, whatever yt-dlp thinks best.
-            sized.filter { it.height!! <= maxHeight }.maxByOrNull { it.height!! }
-                ?: sized.minByOrNull { it.height!! }
+            // smallest there is. Without any sizes, whatever yt-dlp thinks best.
+            sized.filter { it.quality!! <= limit }.maxByOrNull { it.quality!! }
+                ?: sized.minByOrNull { it.quality!! }
                 ?: options.first()
         }
     }

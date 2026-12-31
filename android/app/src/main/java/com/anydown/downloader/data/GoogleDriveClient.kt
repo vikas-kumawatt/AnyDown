@@ -66,6 +66,8 @@ object GoogleDriveClient {
         val folderName: String,
         val fileName: String,
         val bytesUploaded: Long,
+        /** Drive has all of it, and not in the bin. Until then the copy on the phone stays. */
+        val isSafelyStored: Boolean,
     )
 
     // ----------------------------------------------------------------------
@@ -277,10 +279,27 @@ object GoogleDriveClient {
                 folderName = safeFolder,
                 fileName = file.name,
                 bytesUploaded = totalBytes,
+                isSafelyStored = isSafelyStored(context, token, settings.accountEmail, fileId, totalBytes),
             )
         } finally {
             cancellations.remove(jobId, cancelFlag)
         }
+    }
+
+    /** Asks Drive for the file back, in effect. Any doubt counts as a no. */
+    private suspend fun isSafelyStored(
+        context: Context, accessToken: String, accountEmail: String?, fileId: String, totalBytes: Long,
+    ): Boolean = try {
+        fun ask(token: String) = request(GoogleDrive.fileStateUrl(fileId), "GET", token)
+        var state = ask(accessToken)
+        // A long upload can outlast the token it was started with.
+        if (state.code == 401) state = ask(refreshSilentToken(context, accessToken, accountEmail))
+        GoogleDrive.isSafelyStored(state.code, state.body, totalBytes)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "couldn't check the upload: ${e.message}")
+        false
     }
 
     private suspend fun getSilentToken(context: Context, accountEmail: String?): String =
@@ -308,7 +327,15 @@ object GoogleDriveClient {
     }
 
     private fun ensureFolder(context: Context, accessToken: String, safeFolderName: String): String {
-        DrivePrefs.getCachedFolderId(context, safeFolderName)?.let { return it }
+        DrivePrefs.getCachedFolderId(context, safeFolderName)?.let { cached ->
+            val state = request(GoogleDrive.fileStateUrl(cached), "GET", accessToken)
+            if (GoogleDrive.isInPlace(state.code, state.body)) return cached
+            if (state.code !in 200..299 && state.code != 404) {
+                throw DriveException(GoogleDrive.classifyHttpError(state.code, state.body))
+            }
+            // Deleted, or in the bin, where uploads would follow it.
+            DrivePrefs.clearCachedFolderId(context)
+        }
 
         val searchResp = request(
             url = GoogleDrive.folderSearchUrl(safeFolderName),

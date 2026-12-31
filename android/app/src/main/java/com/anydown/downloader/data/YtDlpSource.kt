@@ -8,6 +8,7 @@ import com.anydown.downloader.domain.Errors
 import com.anydown.downloader.domain.Filenames
 import com.anydown.downloader.domain.FormatPlanner
 import com.anydown.downloader.domain.HeaderBlob
+import com.anydown.downloader.domain.WebAddress
 import com.anydown.downloader.domain.Playlists
 import com.anydown.downloader.domain.UrlNormalizer
 import com.yausername.ffmpeg.FFmpeg
@@ -18,6 +19,8 @@ import com.yausername.youtubedl_android.mapper.VideoFormat
 import com.yausername.youtubedl_android.mapper.VideoInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -73,6 +76,7 @@ object YtDlpSource {
     private const val INFO_MAX_AGE_MS = 30L * 60 * 1000
 
     private val initMutex = Mutex()
+    private val gate = EngineGate()
     @Volatile private var initialised = false
     @Volatile private var ffmpegAvailable = false
 
@@ -190,14 +194,19 @@ object YtDlpSource {
     suspend fun updateEngine(context: Context): String = withContext(Dispatchers.IO) {
         ensureInitialised(context)
         try {
-            val status = YoutubeDL.getInstance()
-                .updateYoutubeDL(context, YoutubeDL.UpdateChannel.NIGHTLY)
+            val status = gate.replace {
+                YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.NIGHTLY)
+            }
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
             when (status?.name) {
                 "ALREADY_UP_TO_DATE" -> "yt-dlp is already up to date."
                 else -> "yt-dlp updated. Retry your link."
             }
+        } catch (e: EngineGate.InUse) {
+            throw SourceException(
+                Errors.Classified(Errors.Code.FAILED, "yt-dlp is busy with a link. Update it when that's done."), e,
+            )
         } catch (e: Exception) {
             throw SourceException(
                 Errors.Classified(
@@ -216,7 +225,8 @@ object YtDlpSource {
      * The bundled extractors are stale the day the APK is built, so waiting for
      * the user to discover the Update button means the first few links they try
      * fail for no visible reason. Silent by design: it either quietly helps or
-     * quietly does nothing.
+     * quietly does nothing, as it does when a link is already being worked on.
+     * Then the next start of the app tries again.
      */
     suspend fun updateIfStale(context: Context) = withContext(Dispatchers.IO) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -329,10 +339,18 @@ object YtDlpSource {
                 addOption("--dump-single-json")
                 addOption("--flat-playlist")
                 addOption("--playlist-items", item?.toString() ?: "1:${Playlists.MAX_ENTRIES}")
+                endOfOptions()
             }
+            val job = currentCoroutineContext()
 
             val output = try {
-                YoutubeDL.getInstance().execute(request, processId, null).out
+                gate.use(onWait = { job.ensureActive() }) {
+                    YoutubeDL.getInstance().execute(request, processId, null).out
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: EngineGate.InUse) {
+                throw stillUpdating(e)
             } catch (e: Exception) {
                 val classified = Errors.classify(e.message)
                 // When the built-in resolver tried first, its reasons matter more
@@ -438,6 +456,7 @@ object YtDlpSource {
             formatId = id,
             ext = format.ext,
             height = format.height.takeIf { it > 0 },
+            width = format.width.takeIf { it > 0 },
             vcodec = format.vcodec,
             acodec = format.acodec,
             fileSize = format.fileSize.takeIf { it > 0 },
@@ -522,10 +541,19 @@ object YtDlpSource {
             }
             // Stop pressed while the link was still being prepared: there was no
             // process to kill then, so it has to be honoured here and below.
-            if (isCancelled()) throw CancellationException("stopped before starting")
-            YoutubeDL.getInstance().execute(request, processId) { progress, etaSeconds, line ->
-                if (isCancelled()) cancel(processId)
-                onProgress(Progress(progress, etaSeconds, line))
+            fun stopIfAsked() {
+                if (isCancelled()) throw CancellationException("stopped before starting")
+            }
+            stopIfAsked()
+            try {
+                gate.use(onWait = ::stopIfAsked) {
+                    YoutubeDL.getInstance().execute(request, processId) { progress, etaSeconds, line ->
+                        if (isCancelled()) cancel(processId)
+                        onProgress(Progress(progress, etaSeconds, line))
+                    }
+                }
+            } catch (e: EngineGate.InUse) {
+                throw stillUpdating(e)
             }
             if (isCancelled()) throw CancellationException("stopped while finishing")
         }
@@ -585,6 +613,9 @@ object YtDlpSource {
         // media URLs have expired, yt-dlp re-extracts from the page by itself —
         // but only with --abort-on-error. By default the CLI swallows the failed
         // download and that fallback never runs.
+        if (option.directUrl != null && !WebAddress.isWeb(option.directUrl)) {
+            throw SourceException(Errors.Classified(Errors.Code.FAILED, "That page gave an address that isn't a web link."))
+        }
         val savedInfo = if (option.directUrl == null) freshInfo(context, url, item) else null
         return (
             if (savedInfo != null) YoutubeDLRequest(emptyList())
@@ -617,8 +648,18 @@ object YtDlpSource {
             // Keep the download timestamp rather than the upload date, so new
             // files sort to the top of the Downloads list.
             addOption("--no-mtime")
+            if (savedInfo == null) endOfOptions()
         }
     }
+
+    /** Whatever the link looks like, it's a link. Goes last: links come right after it. */
+    internal fun YoutubeDLRequest.endOfOptions() {
+        addCommands(listOf("--"))
+    }
+
+    private fun stillUpdating(cause: Exception) = SourceException(
+        Errors.Classified(Errors.Code.FAILED, "yt-dlp is still being updated. Try again in a minute."), cause,
+    )
 
     /** The file yt-dlp says it made, or failing that the likeliest one there. */
     private fun finishedFile(work: File, pathFile: File): File? {

@@ -5,8 +5,10 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.AudioMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.CropMode
 import com.anydown.downloader.domain.recreator.RecreatorModels.FadeSpec
 import com.anydown.downloader.domain.recreator.RecreatorModels.ShotEffects
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class RecreatorFilterBuilderTest {
@@ -112,6 +114,7 @@ class RecreatorFilterBuilderTest {
             refAudioCodec = "aac",
             audioMode = AudioMode.REF,
             outputPath = "out.mp4",
+            lengthSec = 4.0,
         )
         assertTrue(args.contains("-c:a"))
         assertEquals("copy", args[args.indexOf("-c:a") + 1])
@@ -251,5 +254,44 @@ class RecreatorFilterBuilderTest {
             flip = false, mode = CropMode.PAD, outW = 1440, outH = 1080,
         )
         assertTrue("Expected pad=1440:1080: $padExpr", padExpr.contains("pad=1440:1080:"))
+    }
+
+    /** On a computer without ffmpeg this is skipped. */
+    @Test
+    fun `sound shorter or longer than the video leaves every frame in`() {
+        fun run(vararg args: String): String {
+            val p = ProcessBuilder(*args).redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText()
+            assertEquals(out, 0, p.waitFor())
+            return out.trim()
+        }
+        assumeTrue(runCatching { run("ffmpeg", "-version"); run("ffprobe", "-version") }.isSuccess)
+        val dir = Files.createTempDirectory("mux").toFile()
+        try {
+            fun file(name: String) = dir.resolve(name).path
+            run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=30:duration=4", "-pix_fmt", "yuv420p", file("v.mp4"))
+            for ((name, seconds) in listOf("short" to "2.5", "long" to "7")) {
+                run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=$seconds", file("$name.m4a"))
+                run("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=$seconds", file("$name.wav"))
+                dir.resolve("$name.txt").writeText("file '${file("$name.wav")}'")
+                fun mux(ranges: List<Pair<Double, Double>>) = RecreatorFilterBuilder.buildMuxArgs(
+                    file("v.mp4"), file("$name.m4a"), true, "aac", AudioMode.REF, file("out.mp4"), ranges, seconds.toDouble(), 4.0,
+                )
+                val ways = mapOf(
+                    "copied" to mux(emptyList()),
+                    "cut" to mux(listOf(0.0 to 1.0, 1.5 to seconds.toDouble())),
+                    "og" to RecreatorFilterBuilder.buildOgAudioMuxArgs(file("v.mp4"), file("$name.txt"), file("out.mp4"), 4.0),
+                )
+                for ((way, args) in ways) {
+                    run("ffmpeg", *args.toTypedArray())
+                    fun ask(what: String, stream: String) =
+                        run("ffprobe", "-v", "error", "-count_packets", "-select_streams", stream, "-show_entries", "stream=$what", "-of", "csv=p=0", file("out.mp4")).trimEnd(',')
+                    assertEquals("$name $way", "120", ask("nb_read_packets", "v"))
+                    assertTrue("$name $way", ask("duration", "a").toDouble() < 4.1)
+                }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

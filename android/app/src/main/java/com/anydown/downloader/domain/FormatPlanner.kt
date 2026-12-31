@@ -21,7 +21,19 @@ object FormatPlanner {
         val acodec: String?,
         val fileSize: Long?,
         val bitrateKbps: Double?,
-    )
+        val width: Int? = null,
+    ) {
+        /**
+         * The number in "1080p": the shorter side. For anything filmed upright the
+         * height is the longer one, so 1080x1920 is 1080p and not 1920p.
+         */
+        val quality: Int?
+            get() {
+                val h = height?.takeIf { it > 0 } ?: return null
+                val w = width?.takeIf { it > 0 } ?: return h
+                return minOf(w, h)
+            }
+    }
 
     enum class Kind { BEST, PROGRESSIVE, MERGE, AUDIO, IMAGE }
 
@@ -44,8 +56,8 @@ object FormatPlanner {
         val directUrl: String? = null,
         /** Headers the host requires, as `K: V` lines. */
         val headerBlob: String? = null,
-        /** Known resolution, for picking an option without anyone looking. */
-        val height: Int? = null,
+        /** [RawFormat.quality] where known, for picking an option without anyone looking. */
+        val quality: Int? = null,
         /** Passed as `--audio-format`: the download is converted to this. */
         val audioFormat: String? = null,
     )
@@ -66,7 +78,7 @@ object FormatPlanner {
             kind = Kind.AUDIO,
             selector = "ba/b",
             mergeContainer = null,
-            height = null,
+            quality = null,
             audioFormat = "mp3",
         )
         val at = options.indexOfFirst { it.kind == Kind.IMAGE }.takeIf { it >= 0 } ?: options.size
@@ -183,7 +195,7 @@ object FormatPlanner {
             )
         }
 
-        // Known resolutions descending, then bitrate descending.
+        // Known qualities descending, then bitrate descending.
         //
         // The bitrate tie-break matters: when an extractor reports no heights at
         // all (Pinterest), every key ties on height, and falling back to
@@ -191,7 +203,7 @@ object FormatPlanner {
         // formats worst-first.
         val ordered = (progressive.keys + videoOnly.keys).sortedWith(
             compareByDescending<String> { key ->
-                (progressive[key] ?: videoOnly.getValue(key)).height ?: 0
+                (progressive[key] ?: videoOnly.getValue(key)).quality ?: 0
             }.thenByDescending { key ->
                 (progressive[key] ?: videoOnly.getValue(key)).bitrateKbps ?: 0.0
             }
@@ -203,13 +215,13 @@ object FormatPlanner {
                 val ext = prog.ext?.lowercase() ?: "mp4"
                 options += Option(
                     id = "p-${prog.formatId}",
-                    label = labelFor(prog.height, ext),
+                    label = labelFor(prog.quality, ext),
                     ext = ext,
                     sizeBytes = estimateSize(prog, durationSeconds),
                     kind = Kind.PROGRESSIVE,
                     selector = prog.formatId,
                     mergeContainer = null,
-                    height = prog.height?.takeIf { it > 0 },
+                    quality = prog.quality,
                 )
                 continue
             }
@@ -223,13 +235,13 @@ object FormatPlanner {
             val audioSize = estimateSize(bestAudio, durationSeconds)
             options += Option(
                 id = "m-${video.formatId}+${bestAudio.formatId}",
-                label = labelFor(video.height, container),
+                label = labelFor(video.quality, container),
                 ext = container,
                 sizeBytes = if (videoSize != null && audioSize != null) videoSize + audioSize else null,
                 kind = Kind.MERGE,
                 selector = "${video.formatId}+${bestAudio.formatId}",
                 mergeContainer = container,
-                height = video.height?.takeIf { it > 0 },
+                quality = video.quality,
             )
         }
 
@@ -295,11 +307,9 @@ object FormatPlanner {
         return (bitrate * 1000 / 8 * durationSeconds).toLong()
     }
 
-    private fun labelFor(height: Int?, ext: String): String {
-        val h = height?.takeIf { it > 0 }
-        return if (h != null) "${h}p ${ext.uppercase()}"
+    private fun labelFor(quality: Int?, ext: String): String =
+        if (quality != null) "${quality}p ${ext.uppercase()}"
         else "Original quality (${ext.uppercase()})"
-    }
 
     /**
      * yt-dlp accepts both as `--merge-output-format`, and in both cases the

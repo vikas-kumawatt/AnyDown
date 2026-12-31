@@ -75,10 +75,19 @@ MEDIA_TYPES = {
 
 
 def client_key(request: Request) -> str:
-    """Rate-limit key. Render terminates TLS at a proxy, so trust X-Forwarded-For."""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    """Rate-limit key: the caller's address as our own proxy saw it.
+
+    Each proxy adds the address it was called from to the end of
+    X-Forwarded-For. Whatever comes before those is the caller's own say-so, and
+    reading it let anyone reset the limit by sending a different header.
+    """
+    hops = settings.trusted_proxies
+    if hops > 0:
+        # A header sent twice is one list, in order.
+        forwarded = ",".join(request.headers.getlist("x-forwarded-for"))
+        addresses = [part.strip() for part in forwarded.split(",") if part.strip()]
+        if addresses:
+            return addresses[-hops] if len(addresses) >= hops else addresses[0]
     return request.client.host if request.client else "unknown"
 
 

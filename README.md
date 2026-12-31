@@ -219,9 +219,11 @@ All backend settings are `APP_`-prefixed environment variables (see
 |---|---|---|
 | `APP_CORS_ORIGINS` | localhost dev ports | Comma-separated exact origins |
 | `APP_RATE_LIMITS` | `10/minute,100/day` | Per client IP |
+| `APP_TRUSTED_PROXIES` | `1` | Proxies in front of the app, so the limits go by the address the outermost one saw. `0` ignores `X-Forwarded-For` |
 | `APP_MAX_HEIGHT` | `1080` | Higher resolutions are never offered |
 | `APP_MAX_MERGE_BYTES` | `209715200` | Oversized merges fall back to a single stream |
 | `APP_MAX_CONCURRENT_DOWNLOADS` | `2` | Extra requests get `503 BUSY` |
+| `APP_STALL_TIMEOUT` | `60` | Seconds a source may send nothing before its download is dropped |
 | `APP_APP_KEY` | unset | Optional shared secret, see below |
 
 #### Optional shared secret

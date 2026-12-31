@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     # Comma-separated slowapi limits, applied per client IP.
     rate_limits: str = "10/minute,100/day"
+    # How many proxies stand between the internet and this app, each adding an
+    # address to X-Forwarded-For. One on Azure Container Apps. With 0 the header
+    # is ignored.
+    trusted_proxies: int = 1
     # Optional shared secret. When set, requests must send X-App-Key.
     app_key: str = ""
 
@@ -47,6 +51,9 @@ class Settings(BaseSettings):
     ffmpeg_path: str = "ffmpeg"
     chunk_size: int = 256 * 1024
     upstream_timeout: int = 30
+    # Seconds a source may send nothing before its download is given up. Not a
+    # limit on how long a download takes.
+    stall_timeout: float = 60
     max_concurrent_downloads: int = 2
     # Merged (video+audio) requests whose estimated size exceeds this fall back
     # to the best progressive format. See README for why this is a

@@ -6,6 +6,8 @@ parsing is where the risk lives, because it reads markup we don't control.
 
 from __future__ import annotations
 
+import pytest
+
 from app.extractor import build_plans_from_direct
 from app.resolvers import terabox, threads
 
@@ -279,7 +281,7 @@ async def test_resolved_posts_are_cached_for_the_download(monkeypatch) -> None:
     from app import resolvers
 
     calls: list[str] = []
-    result = threads.parse(page('"video_versions":[{"url":"https://scontent.x/v.mp4"}]'))
+    result = threads.parse(page('"video_versions":[{"url":"https://scontent.cdninstagram.com/v.mp4"}]'))
     assert result is not None
 
     def fake_resolve_sync(url: str):
@@ -308,3 +310,20 @@ async def test_a_failed_resolve_is_retried(monkeypatch) -> None:
     await resolvers.resolve(url)
     await resolvers.resolve(url)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("url", [
+    "file:///etc/passwd?.mp4",
+    "ftp://scontent.cdninstagram.com/v/a.mp4",
+    "https://evil.com/cdninstagram.com/a.mp4",
+    "https://scontent.cdninstagram.com.evil.com/a.mp4",
+    "https://evilfbcdn.net/a.mp4",
+    "https://scontent.cdninstagram.com@evil.com/a.mp4",
+])
+def test_threads_takes_nothing_that_is_not_on_the_media_cdn(url) -> None:
+    for html in (
+        '<script>{"video_versions":[{"height":720,"url":"%s"}]}</script>',
+        '<script>{"candidates":[{"height":720,"url":"%s"}]}</script>',
+        '<meta property="og:image" content="%s" />',
+    ):
+        assert threads.parse(html % url) is None
