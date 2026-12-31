@@ -8,8 +8,8 @@
 fastapi==0.170.8
 uvicorn[standard]==0.58.0
 pydantic==2.14.4
-pydantic-settings==2.7.1
-httpx==0.28.1
+pydantic-settings==2.16.4
+httpx==0.29.0
 slowapi==0.1.10
 # curl-cffi: TLS impersonation, which the TikTok, Instagram, Facebook, Vimeo,
 #   Reddit, Dailymotion and SoundCloud extractors use to avoid being blocked.
