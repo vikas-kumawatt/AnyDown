@@ -60,8 +60,12 @@ export default function App() {
 
     timersRef.current.push(setTimeout(() => setSlow(true), COLD_START_HINT_MS))
 
+    // Kept with the result: by the time a quality is picked, the text box may
+    // hold another link.
+    const source = url.trim()
     try {
-      setMedia(await resolveMedia(url.trim(), controller.signal))
+      const result = await resolveMedia(source, controller.signal)
+      setMedia({ ...result, source })
     } catch (err) {
       if (err.name === 'AbortError') return
       setError({ message: err.message, detail: err.detail })
@@ -80,7 +84,7 @@ export default function App() {
       // A real anchor click hands the response to the browser's own download
       // manager, so the file never passes through JS memory.
       const anchor = document.createElement('a')
-      anchor.href = downloadUrl(url.trim(), format.id)
+      anchor.href = downloadUrl(media.source, format.id)
       anchor.target = '_blank'
       anchor.rel = 'noopener'
       anchor.download = ''
@@ -89,7 +93,7 @@ export default function App() {
       anchor.remove()
       timersRef.current.push(setTimeout(() => setStartedId(null), 8000))
     },
-    [url],
+    [media],
   )
 
   if (!acknowledged) {
