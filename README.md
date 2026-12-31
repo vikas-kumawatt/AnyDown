@@ -8,7 +8,7 @@ original footage. There are two versions, and they work independently:
 | Runs on | your phone, with no server | your own server, used from a browser |
 | Downloads | yes | yes |
 | Playlists, MP3, subtitles | yes | no |
-| Resolution | whatever the site offers | up to 1080p |
+| Resolution | whatever the site offers | the same, up to a size limit |
 | Recreate video edits | yes | no |
 | Google Drive upload | yes | no |
 
@@ -18,7 +18,7 @@ frontend/   React + Vite + Tailwind SPA               ->  Netlify
 backend/    FastAPI + yt-dlp + ffmpeg                 ->  Azure Container Apps
 deploy/     one-time Azure setup script
 render.yaml Render blueprint, the previous backend host
-PRD.md      the web version's original requirements
+PRD.md      the web version's original plan, kept for history
 ```
 
 ---
@@ -69,9 +69,10 @@ rest of this page is about this version.
 ### How it works
 
 `POST /api/resolve` runs `yt_dlp.YoutubeDL().extract_info(url, download=False)`
-and returns a de-duplicated list of qualities. `GET /api/download` re-derives
-that same list, matches the requested format id against it, and streams the
-result through one of two paths:
+and returns a de-duplicated list of qualities. `POST /api/prepare`
+checks that the chosen one can be sent, and `GET /api/download` sends it. Both
+re-derive that same list and match the requested format id against it. The file
+takes one of two paths:
 
 | Path | When | Server cost |
 |---|---|---|
@@ -220,9 +221,9 @@ All backend settings are `APP_`-prefixed environment variables (see
 | `APP_CORS_ORIGINS` | localhost dev ports | Comma-separated exact origins |
 | `APP_RATE_LIMITS` | `10/minute,100/day` | Per client IP |
 | `APP_TRUSTED_PROXIES` | `1` | Proxies in front of the app, so the limits go by the address the outermost one saw. `0` ignores `X-Forwarded-For` |
-| `APP_MAX_HEIGHT` | `1080` | Higher resolutions are never offered |
-| `APP_MAX_MERGE_BYTES` | `209715200` | Oversized merges fall back to a single stream |
+| `APP_MAX_MERGE_BYTES` | `209715200` | Downloads that need ffmpeg and are bigger get the best quality that fits, and the page says so |
 | `APP_MAX_CONCURRENT_DOWNLOADS` | `2` | Extra requests get `503 BUSY` |
+| `APP_MAX_CONCURRENT_READS` | `4` | Links read at once. More wait a few seconds, then get `503 BUSY` |
 | `APP_STALL_TIMEOUT` | `60` | Seconds a source may send nothing before its download is dropped |
 | `APP_APP_KEY` | unset | Optional shared secret, see below |
 
@@ -236,40 +237,33 @@ site — a speed bump for bots, not real access control.
 
 ---
 
-### Where this departs from the PRD
+### Why it's built this way
 
-Three deliberate changes. Each one is required to deliver what the PRD asks for.
+**ffmpeg gets addresses, or pipes, never files.** A merge hands ffmpeg both streams
+and reads the result from `pipe:1`, so the data passes through once and never
+touches disk. Streams a site only serves fast in pieces, and DASH ones, are fetched
+by the app and fed to ffmpeg through pipes.
 
-**1. ffmpeg takes URLs as inputs, not two pipes.**
-Section 7.2 describes piping the video and audio streams into ffmpeg's stdin
-concurrently. A process has one stdin, and ffmpeg can only read one `pipe:0`,
-so two concurrent piped inputs aren't possible without named pipes and extra
-moving parts. Instead ffmpeg is handed both stream URLs directly (with the
-platform's required headers) and writes to `pipe:1`. Same outcome — data flows
-through in one pass and never touches disk.
+**`/api/download` is a GET.** Only a plain navigation hands a file to the browser's
+own download manager. Fetching it in the page would hold the whole video in the
+browser's memory first. The price is that the page can't see it fail, so it asks
+`POST /api/prepare` first: that answers with the error, or with the quality
+that will be sent.
 
-**2. `/api/download` is a GET, not a POST.**
-Section 8 sketches a POST. But only a plain GET navigation hands a response to
-the browser's own download manager. With a POST the SPA would have to `fetch`
-the response and assemble a Blob, which buffers the entire video in browser
-memory before saving — precisely the "download to the website, then download to
-your phone" double-hop section 8 rules out. GET keeps the download a true
-pass-through, and gives you a real progress bar in the notification shade.
+**The size limit guards bandwidth and timeouts, not memory.** Memory stays around the
+chunk size whether a video is 5 MB or 5 GB.
 
-**3. The size threshold guards bandwidth and timeouts, not RAM.**
-Section 7.2 assumes the in-memory merge could exhaust the server's 512 MB. It
-can't: the pipeline is a genuine stream, so resident memory stays around the
-chunk size regardless of whether the video is 5 MB or 5 GB. The real free-tier
-risks are the request timeout and the bandwidth quota. `APP_MAX_MERGE_BYTES` is
-still implemented and still auto-falls back — it's just guarding the constraint
-that actually binds. Open question 1 in section 15 resolves to: tune it against
-download duration, not memory.
+**Everything goes out through one door.** Links come from strangers, and can lead or
+redirect to addresses inside the server's own network. `app/gate.py` is a small
+local proxy that the app, yt-dlp and ffmpeg all connect through, and it only
+connects to public addresses. The exception is reading links through
+`APP_PROXY`, when that's set: then that proxy decides.
 
 Smaller notes: merged output is *fragmented* MP4 (`frag_keyframe+empty_moov`),
 since a normal MP4 writes its index at the end and can't be streamed; VP9/Opus
-sources produce `.mkv` because MP4 can't hold them reliably; and HLS/DASH
-sources route through ffmpeg even when a single stream carries both tracks,
-because a playlist can't be fetched with a plain GET.
+sources produce `.mkv` because MP4 can't hold them reliably; and HLS sources
+route through ffmpeg even when a single stream carries both tracks, because a
+playlist can't be fetched with a plain GET.
 
 ---
 
@@ -278,13 +272,10 @@ because a playlist can't be fetched with a plain GET.
 Extractors break when platforms change — this is the expected failure mode, not
 a bug in this app. When something stops resolving:
 
-```bash
-cd backend
-pip install -U yt-dlp
-```
-
-then bump the pin in `requirements.txt` and redeploy. `GET /api/health` reports
-the running yt-dlp and ffmpeg versions.
+merge the newest yt-dlp pull request; Dependabot opens one every week there's a new
+version. To do it by hand, raise the version in `backend/requirements.in`, run the
+two `uv` commands at the top of that file, and merge that. `GET /api/health`
+reports the running yt-dlp and ffmpeg versions.
 
 Instagram, Facebook, Snapchat and Threads are best-effort. Most of their
 content needs a logged-in session, and this app deliberately doesn't support
@@ -296,6 +287,11 @@ designed boundary, not a failure.
 ## Legal
 
 Personal use only, on content you have the right to download. Most platforms'
-terms prohibit this regardless of intent. Don't deploy it publicly, don't share
-the URL, don't redistribute what you download. No DRM-protected content is
+terms prohibit this regardless of intent. Don't run the web version as a public
+service, and don't redistribute what you download. No DRM-protected content is
 supported and none should be attempted.
+
+The Android app contains other people's work, some of it under the GNU General
+Public License 3.0. Who made what, under which terms, is in
+[the notices](android/app/src/main/assets/licences/NOTICES.txt), and in the app
+under **Licences** at the bottom of the home screen.

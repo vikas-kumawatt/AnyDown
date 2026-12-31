@@ -1,0 +1,50 @@
+# Opens pull requests with newer versions. Nothing is merged by itself: the checks
+# run, and you decide.
+version: 2
+updates:
+  # Weekly, because yt-dlp goes stale fast: sites change, and old versions stop
+  # reading them.
+  - package-ecosystem: uv
+    directory: /backend
+    schedule:
+      interval: weekly
+    groups:
+      server:
+        patterns: ['*']
+        exclude-patterns: [yt-dlp]
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+    groups:
+      website:
+        patterns: ['*']
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: /backend
+    schedule:
+      interval: monthly
+    ignore:
+      # A new Python is a decision, not an update.
+      - dependency-name: python
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']
+
+  # A pull request for these also needs new checksums; see android/README.md.
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: monthly
+    groups:
+      app:
+        patterns: ['*']
+        update-types: [minor, patch]

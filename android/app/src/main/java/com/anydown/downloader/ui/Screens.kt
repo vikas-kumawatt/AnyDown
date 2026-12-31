@@ -294,6 +294,11 @@ fun HomeScreen(
                 )
             }
 
+            Spacer(Modifier.height(36.dp))
+            var showLicences by remember { mutableStateOf(false) }
+            TextAction("Licences", { showLicences = true })
+            if (showLicences) LicencesDialog { showLicences = false }
+
             Spacer(Modifier.height(40.dp))
         }
     }

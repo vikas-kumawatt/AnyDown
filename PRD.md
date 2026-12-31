@@ -1,8 +1,11 @@
 # Product Requirements Document (PRD)
 ## All-in-One Video Downloader (Personal Use)
 
+> **Kept for history.** This is the plan the web version started from. It has moved on
+> since, and the README and the code are what count.
+
 **Version:** 1.0
-**Status:** Draft
+**Status:** Historic
 **Owner:** [Your Name]
 **Last Updated:** 2026-08-26
 
