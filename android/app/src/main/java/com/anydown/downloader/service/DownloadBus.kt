@@ -1,5 +1,7 @@
 package com.anydown.downloader.service
 
+import com.anydown.downloader.data.DriveSession
+import com.anydown.downloader.data.DriveTarget
 import com.anydown.downloader.domain.FormatPlanner
 import com.anydown.downloader.domain.QualityPref
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +34,8 @@ object DownloadBus {
         val subtitles: String? = null,
         /** Read the link again first; what was read before may have expired. */
         val refresh: Boolean = false,
+        /** Null to keep it on the phone only. */
+        val drive: DriveTarget? = null,
     ) {
         /**
          * Names the folder an unfinished download waits in. The same for every
@@ -54,6 +58,8 @@ object DownloadBus {
         val filePath: String? = null,
         val driveState: DriveState = DriveState.NONE,
         val request: Request? = null,
+        /** Lets an upload that broke off carry on. */
+        val driveSession: DriveSession? = null,
     ) {
         val isActive: Boolean get() = status == Status.QUEUED || status == Status.RUNNING
 
