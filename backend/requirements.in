@@ -1,0 +1,18 @@
+# What the server needs. requirements.txt is made from this, with every package it
+# pulls in and their checksums; after a change here, in this folder:
+#   uv pip compile --universal --python-version 3.12 --generate-hashes requirements.in -o requirements.txt
+#   uv pip compile --universal --python-version 3.12 --generate-hashes requirements-dev.in -c requirements.txt -o requirements-dev.txt
+#
+# Pinned so a surprise upstream release can't break a deploy.
+# yt-dlp is the exception: bump it often (PRD section 13) — extractors rot fast.
+fastapi==0.170.8
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+pydantic-settings==2.7.1
+httpx==0.28.1
+slowapi==0.1.10
+# curl-cffi: TLS impersonation, which the TikTok, Instagram, Facebook, Vimeo,
+#   Reddit, Dailymotion and SoundCloud extractors use to avoid being blocked.
+# deno: the JavaScript runtime yt-dlp needs to solve YouTube's player
+#   challenges. Without one, YouTube offers few formats or none.
+yt-dlp[default,curl-cffi,deno]==2026.12.12

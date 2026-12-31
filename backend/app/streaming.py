@@ -22,9 +22,11 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import unicodedata
 from collections import deque
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from urllib.parse import quote, urlsplit
 
 import anyio
@@ -67,6 +69,23 @@ class StreamInterrupted(Exception):
     """
 
 
+def _busy() -> AppError:
+    return AppError(
+        ErrorCode.BUSY,
+        "The server is busy with other downloads. Try again in a moment.",
+        status_code=503,
+    )
+
+
+def _no_ffmpeg() -> AppError:
+    return AppError(
+        ErrorCode.UPSTREAM_ERROR,
+        "ffmpeg isn't installed on the server, so merged formats are "
+        "unavailable. Pick a single-stream quality instead.",
+        status_code=503,
+    )
+
+
 class DownloadSlot:
     """Fail-fast concurrency guard. Raises BUSY instead of queueing forever."""
 
@@ -77,11 +96,7 @@ class DownloadSlot:
         # No await between the check and the acquire, so on a single event loop
         # this cannot race.
         if _download_slots.locked():
-            raise AppError(
-                ErrorCode.BUSY,
-                "A download is already in progress. Try again in a moment.",
-                status_code=503,
-            )
+            raise _busy()
         await _download_slots.acquire()
         self._acquired = True
 
@@ -144,6 +159,20 @@ async def _assert_public_async(*sources: MediaSource | None) -> None:
 # --------------------------------------------------------------------------
 
 
+def _client() -> httpx.AsyncClient:
+    settings = get_settings()
+    return httpx.AsyncClient(
+        # Between chunks, not in total: a long download is fine, a silent one
+        # would hold its slot for good.
+        timeout=httpx.Timeout(settings.upstream_timeout, read=settings.stall_timeout),
+        follow_redirects=True,
+        limits=httpx.Limits(max_connections=4),
+        proxy=settings.media_proxy,
+        # Not whatever proxy the environment names: that would go around the gate.
+        trust_env=False,
+    )
+
+
 async def open_direct_stream(
     source: MediaSource,
 ) -> tuple[int | None, AsyncIterator[bytes]]:
@@ -155,13 +184,7 @@ async def open_direct_stream(
     about as long to download as to watch.
     """
     settings = get_settings()
-    client = httpx.AsyncClient(
-        # Between chunks, not in total: a long download is fine, a silent one
-        # would hold its slot for good.
-        timeout=httpx.Timeout(settings.upstream_timeout, read=settings.stall_timeout),
-        follow_redirects=True,
-        limits=httpx.Limits(max_connections=4),
-    )
+    client = _client()
     try:
         response = await _send(client, source, 0)
     except BaseException:
@@ -201,6 +224,30 @@ async def open_direct_stream(
             await client.aclose()
 
     return total, iterator()
+
+
+async def _open_parts(source: MediaSource) -> AsyncIterator[bytes]:
+    """A DASH stream's pieces, one after the other."""
+    async with _client() as client:
+        for url in source.parts:
+            response = await _send_again(client, replace(source, url=url, chunk_size=None))
+            try:
+                async for chunk in response.aiter_bytes(get_settings().chunk_size):
+                    yield chunk
+            except httpx.HTTPError as exc:
+                raise StreamInterrupted("a piece failed partway") from exc
+            finally:
+                await response.aclose()
+
+
+async def _send_again(client: httpx.AsyncClient, source: MediaSource) -> httpx.Response:
+    """Hundreds of requests, so one that's refused is asked for twice more."""
+    for wait in (0.5, 2):
+        try:
+            return await _send(client, source, 0)
+        except AppError:
+            await asyncio.sleep(wait)
+    return await _send(client, source, 0)
 
 
 async def _send(
@@ -267,8 +314,13 @@ def _input_args(source: MediaSource, pipe_fd: int | None = None) -> list[str]:
     return args
 
 
+def _fed_by_us(source: MediaSource) -> bool:
+    """Whether ffmpeg gets this input through a pipe instead of its address."""
+    return bool(source.parts or (source.chunk_size and source.protocol in ("http", "https")))
+
+
 def _has_playlist(inputs: list[MediaSource]) -> bool:
-    return any(source.protocol not in ("http", "https") for source in inputs)
+    return any(s.protocol not in ("http", "https") and not s.parts for s in inputs)
 
 
 def build_ffmpeg_args(
@@ -303,6 +355,15 @@ def build_ffmpeg_args(
     return args
 
 
+def _ffmpeg_env() -> dict[str, str]:
+    """ffmpeg sends http and https alike through ``http_proxy``."""
+    env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "no_proxy")}
+    proxy = get_settings().media_proxy
+    if proxy:
+        env["http_proxy"] = proxy
+    return env
+
+
 async def open_ffmpeg_stream(plan: DownloadPlan) -> tuple[None, AsyncIterator[bytes]]:
     """Start ffmpeg and return (None, chunk iterator).
 
@@ -313,12 +374,12 @@ async def open_ffmpeg_stream(plan: DownloadPlan) -> tuple[None, AsyncIterator[by
 
     # ffmpeg can only fetch a URL as one request, which a throttling host (see
     # open_direct_stream) slows to playback speed. Those inputs are fetched here
-    # in ranges and handed to ffmpeg through a pipe instead.
+    # in ranges and handed to ffmpeg through a pipe instead. So are DASH pieces.
     inputs = [source for source in (plan.video, plan.audio) if source is not None]
     pipes = {
         index: os.pipe()
         for index, source in enumerate(inputs)
-        if source.chunk_size and source.protocol in ("http", "https")
+        if _fed_by_us(source)
     }
     args = build_ffmpeg_args(plan, {index: read for index, (read, _) in pipes.items()})
 
@@ -330,17 +391,13 @@ async def open_ffmpeg_stream(plan: DownloadPlan) -> tuple[None, AsyncIterator[by
             stderr=asyncio.subprocess.PIPE,
             limit=settings.chunk_size * 4,
             pass_fds=[read for read, _ in pipes.values()],
+            env=_ffmpeg_env(),
         )
     except FileNotFoundError as exc:
         for read, write in pipes.values():
             os.close(read)
             os.close(write)
-        raise AppError(
-            ErrorCode.UPSTREAM_ERROR,
-            "ffmpeg isn't installed on the server, so merged formats are "
-            "unavailable. Pick a single-stream quality instead.",
-            status_code=503,
-        ) from exc
+        raise _no_ffmpeg() from exc
 
     feeders: list[asyncio.Task[None]] = []
     for index, (read, write) in pipes.items():
@@ -451,7 +508,10 @@ async def _feed_pipe(source: MediaSource, write_fd: int) -> None:
     writer = asyncio.StreamWriter(transport, protocol, None, loop)
     chunks = None
     try:
-        _, chunks = await open_direct_stream(source)
+        if source.parts:
+            chunks = _open_parts(source)
+        else:
+            _, chunks = await open_direct_stream(source)
         async for chunk in chunks:
             writer.write(chunk)
             await writer.drain()
@@ -467,6 +527,20 @@ async def _feed_pipe(source: MediaSource, write_fd: int) -> None:
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
+
+
+async def check_sources(plan: DownloadPlan) -> None:
+    """Raise what a download would run into right away, without starting one."""
+    if _download_slots.locked():
+        raise _busy()
+    if plan.needs_ffmpeg and shutil.which(get_settings().ffmpeg_path) is None:
+        raise _no_ffmpeg()
+    sources = [source for source in (plan.video, plan.audio) if source is not None]
+    await _assert_public_async(*sources)
+    async with _client() as client:
+        for source in sources:
+            response = await _send(client, source, 0)
+            await response.aclose()
 
 
 async def open_stream(plan: DownloadPlan) -> tuple[int | None, AsyncIterator[bytes]]:

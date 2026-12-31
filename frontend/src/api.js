@@ -12,8 +12,8 @@ const FRIENDLY = {
     'That content is private or login-walled. Only public content works.',
   RATE_LIMITED: 'Too many requests. Wait a minute and try again.',
   NO_FORMATS: 'Nothing downloadable was found at that link.',
-  BUSY: 'A download is already running. Try again in a moment.',
-  UPSTREAM_ERROR: 'The platform refused the request. Try fetching again.',
+  BUSY: 'The server is busy. Try again in a moment.',
+  UPSTREAM_ERROR: 'The platform refused the request. Fetch the link again.',
 }
 
 export class ApiError extends Error {
@@ -26,16 +26,33 @@ export class ApiError extends Error {
   }
 }
 
-export async function resolveMedia(url, signal) {
+export function resolveMedia(url, signal) {
+  return post('/api/resolve', { url }, signal)
+}
+
+// How a download would go, asked before starting it: once the browser has it, its
+// errors are out of this page's sight. Answers with the choice to download, which
+// is another one if this is over the server's size limit.
+export async function prepareDownload(url, formatId, signal) {
+  try {
+    return await post('/api/prepare', { url, formatId }, signal)
+  } catch (error) {
+    // A server from before this call existed: download without asking.
+    if (error.code === 'NO_SUCH_CALL') return { formatId, lowered: false }
+    throw error
+  }
+}
+
+async function post(path, payload, signal) {
   let response
   try {
-    response = await fetch(`${API_BASE}/api/resolve`, {
+    response = await fetch(`${API_BASE}${path}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         ...(APP_KEY ? { 'X-App-Key': APP_KEY } : {}),
       },
-      body: JSON.stringify({ url }),
+      body: JSON.stringify(payload),
       signal,
     })
   } catch (error) {
@@ -54,7 +71,8 @@ export async function resolveMedia(url, signal) {
   }
 
   if (!response.ok) {
-    const code = body?.error || 'EXTRACTION_FAILED'
+    const missing = response.status === 404 && !body?.error
+    const code = body?.error || (missing ? 'NO_SUCH_CALL' : 'EXTRACTION_FAILED')
     throw new ApiError(
       code,
       FRIENDLY[code] || body?.message || 'Something went wrong.',

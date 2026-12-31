@@ -10,6 +10,7 @@ Skipped automatically when ffmpeg/ffprobe aren't installed.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import http.server
 import json
@@ -18,11 +19,14 @@ import socketserver
 import subprocess
 import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import ClassVar
 
 import pytest
 
+from app import extractor, streaming
+from app.errors import AppError
 from app.extractor import DownloadPlan, MediaSource
 from app.streaming import open_ffmpeg_stream
 
@@ -313,3 +317,60 @@ async def test_a_host_that_stops_honouring_range_never_duplicates_bytes(
             body += chunk
 
     assert body == expected[: 2 * RANGE_LIMIT], "cut off, never restarted"
+
+
+# --------------------------------------------------------------------------
+# DASH
+# --------------------------------------------------------------------------
+
+
+async def test_each_dash_quality_is_its_own_picture(tmp_path: Path, monkeypatch) -> None:
+    """The manifest lists all three, and ffmpeg given that always took the first."""
+    site = tmp_path / "site"
+    site.mkdir()
+    sizes = {120: "160x120", 240: "320x240", 480: "640x480"}
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=duration=3:size=640x480:rate=10",
+            "-f", "lavfi", "-i", "sine=duration=3",
+            "-map", "0:v", "-map", "0:v", "-map", "0:v", "-map", "1:a",
+            *(a for i, s in enumerate(sizes.values()) for a in (f"-s:v:{i}", s)),
+            "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-f", "dash", "-seg_duration", "1", "-adaptation_sets", "id=0,streams=v id=1,streams=a",
+            str(site / "m.mpd"),
+        ],
+        check=True, timeout=60,
+    )
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args):
+            super().__init__(*args, directory=str(site))
+
+        def log_message(self, *args):
+            pass
+
+    server = _serve(Handler)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        info = await asyncio.to_thread(extractor._extract_sync, f"{base}/m.mpd")
+        plans = {p.height: p for p in extractor.build_plans(info).values() if p.kind == "merge"}
+        assert set(plans) == set(sizes)
+        for height, plan in plans.items():
+            streams = _probe(await _collect(plan, tmp_path))
+            assert {s["codec_type"] for s in streams} == {"video", "audio"}
+            assert [s["height"] for s in streams if s["codec_type"] == "video"] == [height]
+
+        # A piece that's gone can't pass for a shorter video.
+        broken = plans[240]
+        lost = replace(broken.video, parts=(*broken.video.parts[:2], f"{base}/gone.m4s"))
+        monkeypatch.setattr(streaming.asyncio, "sleep", _no_wait)
+        with pytest.raises((streaming.StreamInterrupted, AppError)):
+            await _collect(replace(broken, video=lost), tmp_path)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+async def _no_wait(seconds: float) -> None:
+    pass

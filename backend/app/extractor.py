@@ -20,14 +20,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from urllib.parse import urljoin
 
-import anyio
 import yt_dlp
 from yt_dlp.utils import DownloadError, ExtractorError, UnsupportedError
 
 from .cache import TTLCache
 from .config import get_settings
 from .errors import AppError, ErrorCode, classify_extractor_error, clean_detail
+from .reads import read
 from .resolvers import DirectResult
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,9 @@ class MediaSource:
     # Largest single request the host tolerates. YouTube throttles anything
     # bigger than 10 MB to roughly playback speed, so it's fetched in ranges.
     chunk_size: int | None = None
+    # A DASH stream's pieces, in order. ``url`` is then the manifest, which lists
+    # every quality, and ffmpeg given that would take the first one.
+    parts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +121,7 @@ def _ydl_opts() -> dict[str, Any]:
         # section 3). The cache dir holds player code only; see above.
         "cachedir": _YTDLP_CACHE_DIR,
         "geo_bypass": True,
-        **({"proxy": settings.proxy} if settings.proxy else {}),
+        **({"proxy": proxy} if (proxy := settings.read_proxy) else {}),
     }
 
 
@@ -206,7 +210,7 @@ async def resolve(url: str, *, use_cache: bool = True) -> dict[str, Any]:
             return cached
 
     try:
-        info = await anyio.to_thread.run_sync(_extract_sync, url)
+        info = await read(_extract_sync, url)
     except AppError:
         raise
     except UnsupportedError as exc:
@@ -281,6 +285,17 @@ def _to_source(fmt: dict[str, Any]) -> MediaSource:
             str(k): str(v) for k, v in (fmt.get("http_headers") or {}).items() if v
         },
         chunk_size=chunk_size if isinstance(chunk_size, int) and chunk_size > 0 else None,
+        parts=_parts_of(fmt),
+    )
+
+
+def _parts_of(fmt: dict[str, Any]) -> tuple[str, ...]:
+    fragments = fmt.get("fragments")
+    if fmt.get("protocol") != "http_dash_segments" or not isinstance(fragments, list):
+        return ()
+    base = str(fmt.get("fragment_base_url") or fmt["url"])
+    return tuple(
+        str(part.get("url") or urljoin(base, str(part.get("path") or ""))) for part in fragments
     )
 
 
@@ -553,13 +568,21 @@ def container_ext(container: str | None) -> str:
 def pick_fallback_plan(
     plans: dict[str, DownloadPlan], max_bytes: int
 ) -> DownloadPlan | None:
-    """Best plan that avoids a merge and fits under the size guard."""
+    """Best video that fits under the size guard.
+
+    A merge has to say how big it is. A single stream that doesn't gets the benefit
+    of the doubt. At the same height, one that needs no ffmpeg wins.
+    """
     candidates = [
         plan
         for plan in plans.values()
-        if plan.kind == "progressive"
-        and (plan.filesize is None or plan.filesize <= max_bytes)
+        if (plan.kind == "progressive" and plan.filesize is None)
+        or (
+            plan.kind in ("progressive", "merge")
+            and plan.filesize is not None
+            and plan.filesize <= max_bytes
+        )
     ]
     if not candidates:
         return None
-    return max(candidates, key=lambda p: (p.height or 0))
+    return max(candidates, key=lambda p: (p.height or 0, not p.needs_ffmpeg))

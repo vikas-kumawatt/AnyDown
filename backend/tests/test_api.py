@@ -33,7 +33,6 @@ def test_health_reports_engine_versions(client: TestClient) -> None:
     body = client.get("/api/health").json()
     assert body["status"] == "ok"
     assert body["ytdlp_version"]
-    assert body["max_height"] == 1080
 
 
 def test_resolve_returns_expected_shape(client: TestClient, stub_resolve) -> None:
@@ -295,3 +294,15 @@ def test_more_or_no_proxies_can_be_set(monkeypatch) -> None:
     assert _key(monkeypatch, "1.1.1.1, 203.0.113.7, 10.0.0.2", proxies=2) == "203.0.113.7"
     assert _key(monkeypatch, "1.1.1.1", proxies=0) == "10.0.0.9"
     assert _key(monkeypatch) == "10.0.0.9"
+
+
+def test_the_app_key_check_cant_be_talked_around(client: TestClient, monkeypatch) -> None:
+    """The Host header used to be able to change which path the check saw."""
+    from app import main
+
+    monkeypatch.setattr(main.settings, "app_key", "k3y")
+    for host in ("api.example", "api.example/x?", "api.example/api/health?"):
+        answer = client.post("/api/resolve", json={"url": YT_URL}, headers={"Host": host})
+        assert answer.status_code == 401, host
+    assert client.get("/api/health").status_code == 200
+    assert client.post("/api/resolve", json={}, headers={"X-App-Key": "k3y"}).status_code == 422

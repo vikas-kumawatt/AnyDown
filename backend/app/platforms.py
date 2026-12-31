@@ -150,30 +150,50 @@ def is_obviously_private(host: str) -> bool:
     URL would put a DNS round-trip in the request path and make the result
     depend on the network. The realistic case here — somebody pasting
     ``http://169.254.169.254/`` or ``http://localhost:8000/`` — is caught by
-    inspection, and streaming.py still resolves and re-checks every media URL
-    before a single byte is fetched.
+    inspection. Everything that's fetched then goes through gate.py, which checks
+    the address it connects to.
     """
     if not host:
         return True
     name = host.lower().rstrip(".")
     if name in _PRIVATE_NAMES or name.endswith(_PRIVATE_SUFFIXES):
         return True
+    # Also the short and odd spellings of one: 127.1, 2130706433, 0x7f000001.
     try:
-        ip = ipaddress.ip_address(name.strip("[]"))
+        name = socket.inet_ntoa(socket.inet_aton(name))
+    except (OSError, UnicodeError):
+        pass
+    try:
+        ipaddress.ip_address(name.strip("[]"))
     except ValueError:
-        return False  # a normal hostname; the media-URL check covers the rest
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_multicast
-        or ip.is_unspecified
-    )
+        return False  # a normal hostname; is_private_host looks it up
+    return is_private_address(name.strip("[]"))
+
+
+# Azure's own service inside every virtual machine and container. The address looks
+# public, and isn't.
+_NOT_PUBLIC = frozenset({"168.63.129.16"})
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def is_private_address(address: str) -> bool:
+    """True unless ``address`` is one on the public internet."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        # An IPv4 address in another form is as public as that address.
+        inner = ip.ipv4_mapped or ip.sixtofour
+        if inner is None and ip in _NAT64:
+            inner = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if inner is not None:
+            ip = inner
+    return not ip.is_global or ip.is_multicast or ip.is_reserved or str(ip) in _NOT_PUBLIC
 
 
 def is_private_host(host: str) -> bool:
-    """True if a hostname resolves to a non-public address.
+    """True if a hostname resolves to a non-public address, or to none.
 
     Applied to the URL the user supplies and again to the media URLs yt-dlp
     returns, so neither can point the server at its own metadata service.
@@ -182,22 +202,6 @@ def is_private_host(host: str) -> bool:
         return True
     try:
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    except OSError:
+    except (OSError, UnicodeError):
         return True
-
-    for info in infos:
-        address = info[4][0]
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            return True
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
-            return True
-    return False
+    return not infos or any(is_private_address(str(info[4][0])) for info in infos)

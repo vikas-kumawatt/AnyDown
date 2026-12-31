@@ -41,7 +41,6 @@ class Settings(BaseSettings):
     app_key: str = ""
 
     # --- Extraction ---------------------------------------------------------
-    max_height: int = 1080
     # Seconds yt-dlp may spend on a single socket operation.
     extract_timeout: int = 25
     resolve_cache_ttl: int = 300
@@ -59,7 +58,12 @@ class Settings(BaseSettings):
     # to the best progressive format. See README for why this is a
     # bandwidth/timeout guard rather than a memory guard.
     max_merge_bytes: int = 200 * 1024 * 1024
-    # Block media URLs that resolve to private/loopback addresses.
+    # Links being read at the same time, and how many seconds one waits its turn
+    # before the answer is "busy".
+    max_concurrent_reads: int = 4
+    read_wait: float = 8
+    # Refuse links and media addresses that lead to private/loopback addresses, by
+    # sending everything through gate.py.
     block_private_media_hosts: bool = True
 
     # Optional proxy for sites the host's network blocks outright. Some sites
@@ -71,6 +75,20 @@ class Settings(BaseSettings):
 
     # --- Ops ----------------------------------------------------------------
     log_level: str = "INFO"
+
+    @property
+    def media_proxy(self) -> str | None:
+        """What media is fetched through."""
+        if not self.block_private_media_hosts:
+            return None
+        from . import gate
+
+        return gate.url()
+
+    @property
+    def read_proxy(self) -> str | None:
+        """What links are read through: the operator's own proxy, if there is one."""
+        return self.proxy or self.media_proxy
 
     @property
     def cors_origin_list(self) -> list[str]:
