@@ -294,4 +294,18 @@ class RecreatorFilterBuilderTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `a shot is reversed at whichever size takes less memory`() {
+        val shot = RecreatorModels.ShotPlan(0, 0.0, 2.0, "v", 0.0, 2.0, reverse = true)
+        fun filters(width: Int, height: Int): String {
+            val src = RecreatorModels.SourceMeta("v", "v", "v.mp4", width, height, 30.0, 9.0, false)
+            val args = RecreatorFilterBuilder.buildShotArgs(src, shot, RecreatorModels.RenderConfig(size = 720), "o.mp4")
+            return args[args.indexOf("-vf") + 1]
+        }
+        val large = filters(3840, 2160)
+        assertTrue(large, large.indexOf("reverse") > large.indexOf("scale="))
+        val small = filters(320, 180)
+        assertTrue(small, small.indexOf("reverse") in 0 until small.indexOf("scale="))
+    }
 }

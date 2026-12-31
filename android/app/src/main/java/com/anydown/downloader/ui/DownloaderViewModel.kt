@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class DownloaderViewModel(application: Application) : AndroidViewModel(application) {
@@ -68,6 +69,8 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         val driveBusy: Boolean = false,
         val driveStatus: String? = null,
         val driveError: GoogleDrive.DriveError? = null,
+        /** Google may still allow AnyDown in, and only its own page can change that. */
+        val driveAccessLeft: Boolean = false,
     )
 
     private val prefs = application.getSharedPreferences("anydown", Context.MODE_PRIVATE)
@@ -90,6 +93,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private var resolveJob: Job? = null
+    private var reads = 0
 
     init {
         viewModelScope.launch {
@@ -112,7 +116,18 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         _state.update { it.copy(url = url, error = null) }
     }
 
-    fun resolve(wholePlaylist: Boolean = false) {
+    /** The list that the video on screen is part of, whatever the field says by now. */
+    fun resolvePlaylist() {
+        val ready = _state.value.stage as? Stage.Ready ?: return
+        read(ready.url, wholePlaylist = true)
+    }
+
+    fun cancelResolve() {
+        resolveJob?.cancel()
+        _state.update { if (it.stage is Stage.Resolving) it.copy(stage = Stage.Idle) else it }
+    }
+
+    fun resolve() {
         val text = _state.value.url.trim()
         val links = Links.extract(text)
         if (links.size > 1) {
@@ -122,7 +137,10 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
             }
             return
         }
-        val url = links.firstOrNull() ?: text
+        read(links.firstOrNull() ?: text, wholePlaylist = false)
+    }
+
+    private fun read(url: String, wholePlaylist: Boolean) {
         Platforms.rejectionReason(url)?.let { reason ->
             _state.update {
                 it.copy(
@@ -136,7 +154,9 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
             _state.update { it.copy(stage = Stage.Resolving, error = null, notice = null) }
-            runCatching { YtDlpSource.resolve(getApplication(), url, wholePlaylist = wholePlaylist) }
+            runCatching {
+                YtDlpSource.resolve(getApplication(), url, wholePlaylist = wholePlaylist, processId = "read-${reads++}")
+            }
                 .onSuccess { media ->
                     _state.update {
                         it.copy(
@@ -147,7 +167,8 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
                 .onFailure { error ->
-                    if (error is CancellationException) return@onFailure
+                    // Stopped, and another link may already be in its place.
+                    if (error is CancellationException || !isActive) return@onFailure
                     _state.update { it.copy(stage = Stage.Idle, error = classify(error)) }
                 }
         }
@@ -178,7 +199,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         DownloadService.enqueue(
             getApplication(),
             entries.map {
-                DownloadBus.Request(it.url, it.title, option = null, quality, it.item, subtitleOption())
+                DownloadBus.Request(it.url, it.title, option = null, quality, it.item, it.itemId, subtitleOption())
             },
         )
         val count = if (entries.size == 1) "1 download" else "${entries.size} downloads"
@@ -295,7 +316,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             _state.update { it.copy(driveBusy = true, driveError = null) }
             val email = GoogleDriveClient.fetchUserEmail(accessToken)
-            DrivePrefs.setConnected(getApplication(), email, enableAutoUpload = true)
+            DrivePrefs.setConnected(getApplication(), email)
             val saved = DrivePrefs.load(getApplication())
             _state.update {
                 it.copy(
@@ -307,6 +328,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                     driveFolderName = saved.folderName,
                     driveStatus = "Connected${saved.accountEmail?.let { e -> " as $e" } ?: ""}.",
                     driveError = null,
+                    driveAccessLeft = false,
                 )
             }
         }
@@ -326,7 +348,7 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         if (_state.value.driveBusy) return
         viewModelScope.launch {
             _state.update { it.copy(driveBusy = true, driveError = null, driveStatus = "Disconnecting…") }
-            GoogleDriveClient.disconnect(getApplication())
+            val revoked = GoogleDriveClient.disconnect(getApplication())
             val saved = DrivePrefs.load(getApplication())
             _state.update {
                 it.copy(
@@ -336,8 +358,12 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
                     driveEnabled = saved.enabled,
                     driveDeleteLocal = saved.deleteLocalAfterUpload,
                     driveFolderName = saved.folderName,
-                    driveStatus = "Disconnected from Google Drive.",
+                    driveStatus = if (revoked) "Disconnected from Google Drive." else {
+                        "Disconnected on this phone. Google couldn't be told, so it may still allow AnyDown in. " +
+                            "You can remove AnyDown on Google's own page."
+                    },
                     driveError = null,
+                    driveAccessLeft = !revoked,
                 )
             }
         }
@@ -397,7 +423,24 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun clearFinishedJobs() {
-        DownloadBus.clearFinished()
+        viewModelScope.launch(Dispatchers.IO) {
+            val kept = DownloadBus.clearFinished { job ->
+                job.canRetry && job.request?.let { YtDlpSource.hasUnfinished(it.resumeKey) } == true
+            }
+            YtDlpSource.pruneUnfinished(DownloadBus::canResume)
+            if (kept > 0) _state.update {
+                it.copy(
+                    notice = (if (kept == 1) "Kept 1 unfinished download, so you can carry on with it. "
+                    else "Kept $kept unfinished downloads, so you can carry on with them. ") + "Remove deletes what's there.",
+                )
+            }
+        }
+    }
+
+    /** One entry that's over, and whatever part of it was downloaded. */
+    fun removeJob(jobId: String) {
+        if (DownloadBus.isActive(jobId)) return
+        DownloadBus.remove(jobId)
         viewModelScope.launch(Dispatchers.IO) { YtDlpSource.pruneUnfinished(DownloadBus::canResume) }
     }
 

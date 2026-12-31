@@ -30,6 +30,7 @@ object DownloadBus {
         val quality: QualityPref? = null,
         /** Which video of the page; see [com.anydown.downloader.domain.Playlists.Entry]. */
         val item: Int? = null,
+        val itemId: String? = null,
         /** Value for `--sub-langs`, or null for no subtitles. */
         val subtitles: String? = null,
         /** Read the link again first; what was read before may have expired. */
@@ -43,7 +44,7 @@ object DownloadBus {
          */
         val resumeKey: String
             get() = MessageDigest.getInstance("SHA-256")
-                .digest("$url|$item|${option?.id ?: quality?.name}|${option?.selector}".toByteArray())
+                .digest("$url|$item|${option?.id ?: quality?.name}|${option?.selector}${itemId?.let { "|$it" }.orEmpty()}".toByteArray())
                 .joinToString("") { "%02x".format(it) }.take(24)
     }
 
@@ -55,6 +56,8 @@ object DownloadBus {
         val percent: Float = 0f,
         val etaSeconds: Long = -1,
         val message: String? = null,
+        /** What went wrong in yt-dlp's own words, if it did. */
+        val detail: String? = null,
         val filePath: String? = null,
         val driveState: DriveState = DriveState.NONE,
         val request: Request? = null,
@@ -118,8 +121,40 @@ object DownloadBus {
     fun canResume(key: String): Boolean =
         _jobs.value.any { (it.isActive || it.canRetry) && it.request?.resumeKey == key }
 
-    /** Drops finished entries; the active ones stay. */
-    fun clearFinished() = _jobs.update { current ->
-        current.filter { it.isActive }
+    /**
+     * Drops entries that are over, but for those [keep] wants to stay. Those that are
+     * still going always do. Returns how many were kept that could have gone.
+     */
+    fun clearFinished(keep: (Job) -> Boolean = { false }): Int {
+        // Looked at beforehand: the change itself may be tried more than once.
+        val over = _jobs.value.filterNot { it.isActive }
+        val drop = over.filterNot(keep).map { it.id }.toSet()
+        _jobs.update { current -> current.filter { it.isActive || it.id !in drop } }
+        return over.size - drop.size
+    }
+
+    /**
+     * Ends an upload that got there. The phone's copy goes, by [removeCopy], only once
+     * the job is marked done: from then on Stop can't touch it, and before that Stop
+     * says the copy was kept.
+     *
+     * Returns what the job now says, or null if it was stopped first.
+     */
+    fun finishUpload(id: String, uploaded: String, kept: String, removeCopy: (() -> Boolean)?): String? {
+        val finished = updateIfActive(id) {
+            it.copy(
+                status = Status.DONE,
+                percent = 100f,
+                etaSeconds = -1,
+                message = kept,
+                driveState = DriveState.UPLOADED,
+                driveSession = null,
+            )
+        }
+        if (!finished) return null
+        if (removeCopy == null || !removeCopy()) return kept
+        val message = "$uploaded (local copy removed)"
+        update(id) { it.copy(message = message, filePath = null) }
+        return message
     }
 }

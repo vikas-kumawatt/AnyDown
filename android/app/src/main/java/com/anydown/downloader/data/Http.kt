@@ -76,6 +76,32 @@ object Http {
 
     data class Response(val body: String, val finalUrl: String, val cookies: String?)
 
+    /** Saves [url] to [dest], following redirects. [digest] gets every byte that's written. */
+    fun download(url: String, dest: java.io.File, maxBytes: Long, digest: java.security.MessageDigest) {
+        // As it is: a file's hash is that of the file, not of a compressed copy.
+        val connection = open(finalUrl(url, method = "HEAD"), mapOf("Accept-Encoding" to "identity"), null, null)
+        try {
+            val code = connection.responseCode
+            if (code !in 200..299) throw HttpException("HTTP $code for $url")
+            var total = 0L
+            connection.inputStream.use { input ->
+                dest.outputStream().use { output ->
+                    val chunk = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(chunk)
+                        if (read < 0) break
+                        total += read
+                        if (total > maxBytes) throw HttpException("response larger than $maxBytes bytes")
+                        digest.update(chunk, 0, read)
+                        output.write(chunk, 0, read)
+                    }
+                }
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     /**
      * Where [url] redirects to, without fetching the destination.
      *
@@ -89,9 +115,10 @@ object Http {
         proxy: java.net.Proxy? = null,
         method: String = "GET",
         timeoutMs: Int = TIMEOUT_MS,
+        maxHops: Int = 6,
     ): String {
         var current = url
-        repeat(6) { hop ->
+        repeat(maxHops) { hop ->
             val connection = open(current, headers, cookies, proxy, method, timeoutMs)
             try {
                 val code = connection.responseCode

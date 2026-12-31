@@ -59,7 +59,13 @@ object RecreatorProjects {
     fun dir(context: Context, id: String) = File(root(context), id).apply { mkdirs() }
     fun inputs(context: Context, id: String) = File(dir(context, id), "inputs").apply { mkdirs() }
     fun segments(context: Context, id: String) = File(dir(context, id), SEGMENTS).apply { mkdirs() }
+    /** The first page. Long videos have more, see [gridPages]. */
     fun verifyGrid(context: Context, id: String) = File(dir(context, id), "verify_grid.png")
+    fun gridPage(first: File, number: Int) = if (number == 1) first else File(first.parentFile, "verify_grid_$number.png")
+
+    /** Those there are, starting from [first]. */
+    fun gridPages(first: File): List<File> =
+        generateSequence(1) { it + 1 }.map { gridPage(first, it) }.takeWhile { it.isFile }.toList()
 
     /** Leaves [name] or [outputPath] as they were when null. Throws if it can't be written. */
     @Synchronized

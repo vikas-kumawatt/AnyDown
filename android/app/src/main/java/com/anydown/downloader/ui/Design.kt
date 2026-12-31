@@ -32,14 +32,16 @@ object Palette {
 
     val text = Color(0xFFF4F4F6)
     val textSecondary = Color(0xFF9E9EA8)
-    val textTertiary = Color(0xFF6B6B76)
+    /** As dim as text can be and still reach 4.5:1 on every surface it sits on. */
+    val textTertiary = Color(0xFF8A8A95)
     val onAccent = Color(0xFF0D0D0F)
 
     /** The one bright surface: primary buttons are near-white on dark. */
     val accent = Color(0xFFF4F4F6)
 
     val border = Color(0xFF26262C)
-    val borderStrong = Color(0xFF3A3A43)
+    /** For edges that say something, such as which box is selected. At least 3:1. */
+    val borderStrong = Color(0xFF6E6E7A)
 
     val danger = Color(0xFFFF6B6B)
     val success = Color(0xFF4ADE80)

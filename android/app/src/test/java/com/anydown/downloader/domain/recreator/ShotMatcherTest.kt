@@ -69,7 +69,7 @@ class ShotMatcherTest {
 
     private fun match(ref: Clip, original: Clip = og): ShotMatcher.Result = runBlocking {
         ShotMatcher(reader(mapOf("ref" to ref, "og" to original)))
-            .match(VideoMeta("ref", ref.w, ref.h, 30.0, ref.sec, true, "aac", "h264"), listOf(ogMeta.copy(durationSec = original.sec)), autoTiming = true)
+            .match(VideoMeta("ref", ref.w, ref.h, 30.0, ref.sec, true, "aac", "h264"), listOf(ogMeta.copy(width = original.w, height = original.h, activeBox = ActiveBox.full(original.w, original.h), durationSec = original.sec)), autoTiming = true)
     }
 
     private fun ShotPlan.isAt(from: Double, to: Double, within: Double = 0.1) {
@@ -536,5 +536,40 @@ class ShotMatcherTest {
         val dark = frames { x, y, f -> if (f % 4 == 0 || (y > 20 && x > 30)) 20 + (x + y + f) % 40 else 0 }
         assertEquals(ActiveBox.full(1920, 1080), ShotMatcher.sourceBox(dark, 1920, 1080))
         assertEquals(ActiveBox.full(1920, 1080), ShotMatcher.sourceBox(emptyList(), 1920, 1080))
+    }
+
+    @Test
+    fun `cuts in a long reference are on the frame they're on`() {
+        // At this size it's only looked at 15 times a second.
+        val cuts = listOf(361, 824, 1093).map { it / 30.0 }
+        val film = Clip(360, 640, 60.0) { x, y, t -> place((t / 15).toInt() + 1, x + 0.25 * sin(2 * t), y, t % 15) }
+        val from = listOf(1.0, 16.0, 31.0, 46.0)
+        val shots = match(
+            Clip(360, 640, 45.0) { x, y, t ->
+                val i = cuts.count { t >= it - 1e-6 }
+                film.colour(x, y, from[i] + if (i == 0) t else t - cuts[i - 1])
+            },
+            film,
+        ).shots
+        assertEquals("$shots", 4, shots.size)
+        for (i in cuts.indices) {
+            assertEquals("$shots", cuts[i], shots[i + 1].refStartSec, 0.002)
+            assertEquals("$shots", cuts[i], shots[i].refEndSec, 0.002)
+            assertEquals("$shots", from[i + 1], shots[i + 1].ogStartSec, 0.035)
+        }
+    }
+
+    @Test
+    fun `short scenes are found however long the original is`() {
+        for (minutes in listOf(10, 19)) {
+            val sec = minutes * 60.0
+            val film = Clip(640, 360, sec) { x, y, t -> place((t / 1.3).toInt() + 1, x + 0.3 * sin(3 * t), y, t) }
+            // Scenes that would be missed by looking 400 times, or the first ones if none would.
+            val looks = List(400) { (it * sec / 400 / 1.3).toInt() }.toSet()
+            val scenes = (100..400).filter { it !in looks }.ifEmpty { listOf(200, 203) }.let { listOf(it.first(), it.last()) }.map { it * 1.3 + 0.05 }
+            val shots = match(captioned(2.4) { x, y, t -> film.colour(x, y, if (t < 1.2) scenes[1] + t else scenes[0] + t - 1.2) }, film).shots
+            assertEquals("$minutes minutes: $shots", 2, shots.size)
+            for ((shot, at) in shots.zip(scenes.reversed())) shot.isAt(at, at + 1.2, within = 0.15)
+        }
     }
 }

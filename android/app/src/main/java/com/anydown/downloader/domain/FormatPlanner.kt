@@ -1,5 +1,7 @@
 package com.anydown.downloader.domain
 
+import java.security.MessageDigest
+
 /**
  * Decides which qualities to offer.
  *
@@ -88,8 +90,11 @@ object FormatPlanner {
     /** Turns custom-resolver output into offerable options. */
     fun fromDirect(result: DirectResult): List<Option> =
         result.media.mapIndexed { index, media ->
+            val key = mediaKey(media.url)
+            // The same address twice is the same thing twice, so which is which doesn't matter.
+            val before = result.media.take(index).count { mediaKey(it.url) == key }
             Option(
-                id = "d-$index",
+                id = "d-$key" + if (before > 0) "-${before + 1}" else "",
                 label = media.label,
                 ext = media.ext,
                 sizeBytes = media.sizeBytes,
@@ -98,8 +103,35 @@ object FormatPlanner {
                 mergeContainer = null,
                 directUrl = media.url,
                 headerBlob = HeaderBlob.encode(media.headers),
+                quality = media.height.takeIf { media.kind == Kind.PROGRESSIVE },
             )
         }
+
+    /**
+     * [chosen] with a working address again, out of what the post has now, or null if
+     * it's no longer there. Not by position: posts get edited, and sites list a post's
+     * videos in whatever order they like.
+     */
+    fun renewed(chosen: Option, options: List<Option>): Option? {
+        val key = mediaKey(chosen.directUrl ?: return null)
+        val alike = options.filter { it.directUrl != null && mediaKey(it.directUrl) == key }
+        // Where the path doesn't tell them apart, only the very same id will do.
+        val same = alike.takeIf { it.distinctBy(Option::directUrl).size == 1 }?.first()
+            ?: alike.firstOrNull { it.id == chosen.id } ?: return null
+        return chosen.copy(directUrl = same.directUrl, headerBlob = same.headerBlob)
+    }
+
+    /**
+     * Names what's at an address. Its path does; the server varies, and what's after
+     * the "?" is a signature that's new every time.
+     */
+    private fun mediaKey(url: String): String {
+        var path = url.substringAfter("://").substringAfter('/', "").substringBefore('?').substringBefore('#')
+        // One video can have several of these.
+        if (path.endsWith(".m3u8") || path.endsWith(".mpd")) path = path.substringBeforeLast('/')
+        return MessageDigest.getInstance("SHA-256").digest(path.toByteArray())
+            .joinToString("") { "%02x".format(it) }.take(12)
+    }
 
     private val MP4_COMPATIBLE = setOf("mp4", "m4a", "m4v", "mov", "3gp", "aac")
 

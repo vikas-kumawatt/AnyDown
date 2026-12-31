@@ -99,6 +99,8 @@ object RecreatorModels {
         val hasAudio: Boolean,
         val audioCodec: String = "",
         val videoCodec: String = "",
+        /** How long there's a picture for. The sound can go on for longer. */
+        val pictureSec: Double = durationSec,
     )
 
     val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "bmp", "heic", "heif", "avif")

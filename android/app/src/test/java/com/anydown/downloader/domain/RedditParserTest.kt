@@ -89,7 +89,7 @@ class RedditParserTest {
             <body><shreddit-player src="https://v.redd.it/abc123xyz/HLSPlaylist.m3u8?a=SIGNED&amp;v=1&amp;f=sd">
             </shreddit-player></body></html>
         """.trimIndent()
-        val result = RedditParser.parseHtml(html)!!
+        val result = RedditParser.parseHtml(html, "abc")!!
 
         assertEquals("Samay's best roast", result.title)
         assertEquals("https://v.redd.it/abc123xyz/HLSPlaylist.m3u8?a=SIGNED&v=1&f=sd", result.media[0].url)
@@ -102,7 +102,7 @@ class RedditParserTest {
               data-hls-url="https://v.redd.it/abc123xyz/HLSPlaylist.m3u8?a=SIGNED&amp;v=1&amp;f=sd"
               data-mpd-url="https://v.redd.it/abc123xyz/DASHPlaylist.mpd?a=SIGNED&amp;v=1&amp;f=sd"></div>
         """.trimIndent()
-        val result = RedditParser.parseHtml(html)!!
+        val result = RedditParser.parseHtml(html, "abc")!!
         assertEquals("https://v.redd.it/abc123xyz/HLSPlaylist.m3u8?a=SIGNED&v=1&f=sd", result.media[0].url)
     }
 
@@ -116,12 +116,27 @@ class RedditParserTest {
 
     @Test
     fun `html with only a bare video id still gets a manifest`() {
-        val result = RedditParser.parseHtml("""<div data-url="https://v.redd.it/abc123xyz"></div>""")!!
+        val result = RedditParser.parseHtml("""<div data-url="https://v.redd.it/abc123xyz"></div>""", "abc")!!
         assertEquals("https://v.redd.it/abc123xyz/DASHPlaylist.mpd", result.media[0].url)
     }
 
     @Test
     fun `html without any reddit video yields nothing`() {
-        assertNull(RedditParser.parseHtml("<html><body>A text post.</body></html>"))
+        assertNull(RedditParser.parseHtml("<html><body>A text post.</body></html>", "abc"))
+    }
+
+    @Test
+    fun `a video in a comment, or in another post, isn't the post's`() {
+        val video = """<shreddit-player src="https://v.redd.it/%s/HLSPlaylist.m3u8"></shreddit-player>"""
+        fun page(post: String, comment: String) =
+            """<shreddit-post id="t3_abc">$post</shreddit-post><shreddit-comment thingid="t1_x">$comment</shreddit-comment>"""
+        assertNull(RedditParser.parseHtml(page("Just text.", video.format("theirs")), "abc"))
+        assertEquals("https://v.redd.it/mine/HLSPlaylist.m3u8", RedditParser.parseHtml(page(video.format("mine"), video.format("theirs")), "abc")!!.media.first().url)
+        // Also as the start of another post on the page.
+        val other = """<shreddit-post id="t3_zzz">${video.format("theirs")}</shreddit-post>"""
+        assertNull(RedditParser.parseHtml(other + page("Just text.", ""), "abc"))
+        // Old Reddit.
+        val old = """<div class="thing id-t3_abc" data-fullname="t3_abc">text</div><div class="thing id-t1_x"><div data-hls-url="https://v.redd.it/theirs/HLSPlaylist.m3u8"></div></div>"""
+        assertNull(RedditParser.parseHtml(old, "abc"))
     }
 }

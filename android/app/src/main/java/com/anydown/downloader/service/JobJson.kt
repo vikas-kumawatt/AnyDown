@@ -17,6 +17,9 @@ object JobJson {
     /** Older finished downloads are dropped from the list. Their files stay. */
     const val MAX_JOBS = 200
 
+    /** The end is where the error is. */
+    private const val MAX_DETAIL = 2_000
+
     fun write(jobs: List<Job>): String {
         val room = (MAX_JOBS - jobs.count { it.isActive }).coerceAtLeast(0)
         val recent = jobs.filterNot { it.isActive }.takeLast(room).map { it.id }.toSet()
@@ -57,6 +60,7 @@ object JobJson {
         .put("label", job.label)
         .put("status", job.status.name)
         .putOpt("message", job.message)
+        .putOpt("detail", job.detail?.takeLast(MAX_DETAIL))
         .putOpt("file", job.filePath)
         .put("drive", job.driveState.name)
         .putOpt("request", job.request?.let(::toJson))
@@ -67,6 +71,7 @@ object JobJson {
         .put("title", request.title)
         .putOpt("quality", request.quality?.name)
         .putOpt("item", request.item)
+        .putOpt("item_id", request.itemId)
         .putOpt("subtitles", request.subtitles)
         .putOpt("option", request.option?.let(::toJson))
         .putOpt("drive_target", request.drive?.let(::toJson))
@@ -102,6 +107,7 @@ object JobJson {
         status = Status.valueOf(o.getString("status")),
         percent = if (o.getString("status") == Status.DONE.name) 100f else 0f,
         message = o.text("message"),
+        detail = o.text("detail"),
         filePath = o.text("file"),
         driveState = DriveState.valueOf(o.getString("drive")),
         request = o.optJSONObject("request")?.let { r ->
@@ -111,6 +117,7 @@ object JobJson {
                 option = r.optJSONObject("option")?.let(::optionFrom),
                 quality = r.text("quality")?.let { QualityPref.fromName(it) },
                 item = if (r.has("item")) r.getInt("item") else null,
+                itemId = r.text("item_id"),
                 subtitles = r.text("subtitles"),
                 drive = r.optJSONObject("drive_target")?.let {
                     DriveTarget(it.text("account"), it.getString("folder"), it.getBoolean("delete_local"))

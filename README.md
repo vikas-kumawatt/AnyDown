@@ -275,7 +275,9 @@ a bug in this app. When something stops resolving:
 merge the newest yt-dlp pull request; Dependabot opens one every week there's a new
 version. To do it by hand, raise the version in `backend/requirements.in`, run the
 two `uv` commands at the top of that file, and merge that. `GET /api/health`
-reports the running yt-dlp and ffmpeg versions.
+reports the running yt-dlp and ffmpeg versions, and the commit it was built from.
+
+The logs name the sites that were asked, never the addresses.
 
 Instagram, Facebook, Snapchat and Threads are best-effort. Most of their
 content needs a logged-in session, and this app deliberately doesn't support

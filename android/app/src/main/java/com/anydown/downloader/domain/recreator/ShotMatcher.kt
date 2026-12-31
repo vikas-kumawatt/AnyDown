@@ -253,12 +253,46 @@ class ShotMatcher(
         }
         val filled = Glitch.fill(shots, sources, refFrames, refFps) { f -> masks[cuts.indexOfFirst { f in it }] }
         val black = matches.map { it.first }.filter { it.shot.isBlack }
-        return Result(
-            filled.map { shot ->
-                if (shot.isMissing && black.any { it.startSec == shot.refStartSec }) shot.copy(matchMethod = ShotPlan.BLACK, confidence = 1.0) else shot
-            },
-            box, maskRatio,
-        )
+        val named = filled.map { shot ->
+            if (shot.isMissing && black.any { it.startSec == shot.refStartSec }) shot.copy(matchMethod = ShotPlan.BLACK, confidence = 1.0) else shot
+        }
+        val starts = exactStarts(named, ref, box, refFrames.first(), refFps) { sec -> masks[cuts.indexOfFirst { min((sec * refFps).toInt(), refFrames.lastIndex) in it }] }
+        return Result(ExactCuts.move(named, sources, starts), box, maskRatio)
+    }
+
+    /** Where the cuts are among all of the reference's frames, when only some were looked at. By shot. */
+    private suspend fun exactStarts(
+        shots: List<ShotPlan>, ref: VideoMeta, box: ActiveBox, like: RgbFrame, refFps: Double, maskAt: (sec: Double) -> BooleanArray,
+    ): Map<Int, Double> {
+        val fps = min(ref.fps, 60.0)
+        if (fps < refFps * 1.02) return emptyMap()
+        // Each frame from [looks] looks ahead of where the cut seems to be, to just behind it.
+        fun around(i: Int, looks: Int): IntRange = shots[i].refStartSec.let { seen ->
+            max(0, ((seen - looks / refFps) * fps).toInt() - 1)..((seen + (looks - 1) / refFps) * fps).roundToInt() + 1
+        }
+        // In a lively scene a cut is only noticed from the original no longer fitting, a little later.
+        val near = (1..shots.lastIndex).filter { ExactCuts.isCut(shots[it - 1], shots[it]) }.associateWith { around(it, 3) }
+        if (near.isEmpty()) return emptyMap()
+        val frames = near.mapValues { mutableListOf<Plane>() }
+        val last = near.values.maxOf { it.last }
+        var count = 0
+        // From half a frame in, or rounding could make it the frame before.
+        reader.read(ref.path, like.width, like.height, fps, 0.5 / fps, null, box, null, last + 1) { frame ->
+            val wanted = near.filterValues { count in it }.keys
+            if (wanted.isNotEmpty()) Plane.of(frame).let { plane -> wanted.forEach { frames.getValue(it) += plane } }
+            count++
+        }
+        return near.mapNotNull { (i, range) ->
+            val masks = listOf(maskAt(shots[i].refStartSec - 0.5 / refFps), maskAt(shots[i].refStartSec + 0.5 / refFps))
+            val open = like.data.indices.step(3).map { it / 3 }.filter { p -> masks.none { it[p] } }.toIntArray()
+            if (open.isEmpty()) return@mapNotNull null
+            val changes = frames.getValue(i).zipWithNext { a, b -> change(a, b, open) }
+            fun cutIn(part: IntRange): Int? {
+                val from = part.first - range.first
+                return ExactCuts.find(changes.drop(from).take(part.last - part.first), JUMP)?.let { part.first + it + 1 }
+            }
+            (cutIn(range) ?: cutIn(around(i, 1)))?.let { i to it / fps }
+        }.toMap()
     }
 
     /** Finds shots that the next one is only playing on from. */
@@ -552,8 +586,9 @@ class ShotMatcher(
         }
         val long = src.durationSec >= LONG_SEC
         if (!long) {
-            val fps = RecreatorSampling.evenFps(src.durationSec, 400, maxFps = 4.0)
-            val frames = read(src.path, COARSE_W, h, fps, 0.0, null, box, null, 400).map { bytes(Plane.of(it)) }
+            val most = looks(src.durationSec)
+            val fps = RecreatorSampling.evenFps(src.durationSec, most, maxFps = 4.0)
+            val frames = read(src.path, COARSE_W, h, fps, 0.0, null, box, null, most).map { bytes(Plane.of(it)) }
             return Indexed(
                 src, box, Stills(COARSE_W, h, frames),
                 RecreatorSampling.frameTimes(frames.size, fps, 0.0, src.durationSec), Detail.ALL, null,
@@ -630,14 +665,16 @@ class ShotMatcher(
         val h = planeHeight(box, FINE_W)
         val fps = filmFps(src)
         val frames = ArrayList<ByteArray>()
-        reader.read(src.path, FINE_W, h, fps, from, lengthSec, box, null, Int.MAX_VALUE) { frames += bytes(Plane.of(it)) }
+        // Whether it fits was worked out from its length, and files can be wrong about that.
+        val most = (budget(FILM_BYTES) / (FINE_W * h)).toInt() + 1
+        reader.read(src.path, FINE_W, h, fps, from, lengthSec, box, null, most) { frames += bytes(Plane.of(it)) }
         return if (frames.isEmpty()) null else Film(fps, Stills(FINE_W, h, frames), from)
     }
 
     private fun indexed(src: SourceMeta, box: ActiveBox, film: Film): Indexed {
         val h = planeHeight(box, COARSE_W)
         val length = film.endSec - film.startSec
-        val fps = min(4.0, 400 / length.coerceAtLeast(0.1))
+        val fps = min(4.0, looks(length) / length.coerceAtLeast(0.1))
         val picks = generateSequence(0.0) { it + 1 / fps }.takeWhile { it < length }.map { film.index(film.startSec + it) }.toList()
         val frames = picks.map { bytes(film.stills.plane(it).resized(COARSE_W, h)) }
         return Indexed(src, box, Stills(COARSE_W, h, frames), picks.map(film::time), Detail.ALL, film)
@@ -1583,7 +1620,11 @@ class ShotMatcher(
         private const val REF_W = 96
         private const val FINE_W = 160
         private const val TEXT_W = 480
-        private const val LONG_SEC = 1200.0
+        /** From here on an original is a film: too long to look at often enough to see every scene. */
+        private const val LONG_SEC = 640.0
+
+        /** How often to look at an original of [sec]: at least every 0.8 seconds, or a short scene could be missed. */
+        private fun looks(sec: Double): Int = (sec / 0.8).roundToInt().coerceIn(400, 800)
         private const val REF_BYTES = 32L * 1024 * 1024
 
         /** What the budgets for originals below were set for. */

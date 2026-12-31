@@ -106,4 +106,24 @@ class FfmpegRunnerTest {
         assertNull(size("P6\n360"))
         assertNull(size("not a picture at all, whatever this may be"))
     }
+
+    @Test
+    fun `a file's length is found wherever it is`() {
+        fun lengths(video: String, format: String) = FfmpegRunner.parseProbe(
+            """{"streams":[{"codec_type":"video","width":64,"height":64$video}],"format":{$format}}""", "f",
+        ).let { it.durationSec to it.pictureSec }
+        // The sound goes on for longer.
+        assertEquals(5.0 to 2.0, lengths(""","duration":"2.0"""", """"duration":"5.0""""))
+        assertEquals(5.0 to 2.5, lengths(""","tags":{"DURATION":"00:00:02.500000000"}""", """"duration":"5.0""""))
+        assertEquals(5.0 to 5.0, lengths("", """"duration":"5.0""""))
+        assertEquals(3723.5 to 3723.5, lengths(""","tags":{"DURATION":"01:02:03.500000000"}""", ""))
+        assertEquals(0.04 to 0.04, lengths(""","duration":"N/A"""", """"duration":"N/A""""))
+    }
+
+    @Test
+    fun `a file that doesn't say how long it is gets measured`() {
+        assertEquals(2.0, FfmpegRunner.parseLength("10.0,0.5\n11.5,0.5\n11.0,0.5\n"), 1e-9)
+        assertEquals(1.5, FfmpegRunner.parseLength("0.0,N/A\n1.5,N/A\nN/A,N/A\n"), 1e-9)
+        assertEquals(0.0, FfmpegRunner.parseLength(""), 0.0)
+    }
 }

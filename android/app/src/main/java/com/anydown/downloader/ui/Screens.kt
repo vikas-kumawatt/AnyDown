@@ -7,6 +7,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,7 +46,11 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -139,6 +144,7 @@ fun HomeScreen(
     jobs: List<DownloadBus.Job>,
     onUrlChange: (String) -> Unit,
     onFetch: () -> Unit,
+    onCancelFetch: () -> Unit,
     onFetchPlaylist: () -> Unit,
     onDownloadEntries: (List<Playlists.Entry>, QualityPref) -> Unit,
     onToggleSettings: () -> Unit,
@@ -151,6 +157,7 @@ fun HomeScreen(
     onDismissMessages: () -> Unit,
     onCancelJob: (String) -> Unit,
     onRetryJob: (String) -> Unit,
+    onRemoveJob: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     onShareFile: (String) -> Unit,
     onUploadJobToDrive: (DownloadBus.Job) -> Unit,
@@ -192,6 +199,10 @@ fun HomeScreen(
                 loading = busy,
                 loadingLabel = "Reading link",
             )
+            if (busy) {
+                Spacer(Modifier.height(10.dp))
+                GhostButton("Cancel", onCancelFetch, Modifier.align(Alignment.End), color = Palette.danger)
+            }
 
             Spacer(Modifier.height(14.dp))
             DownloadSettingsPanel(
@@ -216,6 +227,7 @@ fun HomeScreen(
                 busy = state.driveBusy,
                 status = state.driveStatus,
                 error = state.driveError,
+                accessLeft = state.driveAccessLeft,
                 onToggle = onToggleDrivePanel,
                 onConnect = onConnectDrive,
                 onDisconnect = onDisconnectDrive,
@@ -286,6 +298,7 @@ fun HomeScreen(
                     driveConnected = state.driveConnected,
                     onCancelJob = onCancelJob,
                     onRetryJob = onRetryJob,
+                    onRemoveJob = onRemoveJob,
                     onOpenFile = onOpenFile,
                     onShareFile = onShareFile,
                     onUploadJobToDrive = onUploadJobToDrive,
@@ -390,6 +403,7 @@ private fun UrlField(
                     keyboardActions = KeyboardActions(onGo = { onSubmit() }),
                     modifier = Modifier
                         .weight(1f)
+                        .semantics { contentDescription = "Link to download" }
                         .onFocusChanged { focused = it.isFocused },
                     decorationBox = { inner ->
                         Box {
@@ -457,6 +471,7 @@ private fun GoogleDrivePanel(
     busy: Boolean,
     status: String?,
     error: GoogleDrive.DriveError?,
+    accessLeft: Boolean,
     onToggle: () -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
@@ -471,7 +486,7 @@ private fun GoogleDrivePanel(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .clickable(onClick = onToggle)
+                .clickable(role = Role.Button, onClick = onToggle)
                 .padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -550,7 +565,7 @@ private fun GoogleDrivePanel(
                             textStyle = Type.inputText.copy(fontSize = 14.sp),
                             cursorBrush = SolidColor(Palette.text),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).semantics { contentDescription = "Drive folder" },
                             decorationBox = { inner ->
                                 Box {
                                     if (folderName.isEmpty()) {
@@ -568,7 +583,7 @@ private fun GoogleDrivePanel(
                         )
                         if (folderName.isNotEmpty() && folderName != GoogleDrive.DEFAULT_FOLDER_NAME) {
                             Spacer(Modifier.width(10.dp))
-                            CloseButton(onClick = { onFolderChange(GoogleDrive.DEFAULT_FOLDER_NAME) })
+                            CloseButton(onClick = { onFolderChange(GoogleDrive.DEFAULT_FOLDER_NAME) }, label = "Use the usual folder")
                         }
                     }
 
@@ -609,7 +624,20 @@ private fun GoogleDrivePanel(
 
                 if (status != null) {
                     Spacer(Modifier.height(10.dp))
-                    Text(status, style = Type.small.copy(color = Palette.textTertiary))
+                    Text(
+                        status,
+                        style = Type.small.copy(color = Palette.textTertiary),
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+                if (accessLeft) {
+                    val context = LocalContext.current
+                    Spacer(Modifier.height(10.dp))
+                    GhostButton(
+                        "Open Google's page",
+                        { FileActions.openPage(context, "https://myaccount.google.com/permissions") },
+                        color = Palette.text,
+                    )
                 }
 
                 if (error != null) {
@@ -653,7 +681,7 @@ private fun AdvancedPanel(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .clickable(onClick = onToggle)
+                .clickable(role = Role.Button, onClick = onToggle)
                 .padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -706,7 +734,7 @@ private fun AdvancedPanel(
                             keyboardType = KeyboardType.Uri,
                             imeAction = ImeAction.Done,
                         ),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).semantics { contentDescription = "Proxy address" },
                         decorationBox = { inner ->
                             Box {
                                 if (proxy.isEmpty()) {
@@ -781,7 +809,7 @@ private fun DownloadSettingsPanel(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
-                .clickable(onClick = onToggle)
+                .clickable(role = Role.Button, onClick = onToggle)
                 .padding(vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -837,6 +865,7 @@ private fun DownloadSettingsPanel(
                             imeAction = ImeAction.Done,
                         ),
                         modifier = Modifier
+                            .semantics { contentDescription = "Subtitle languages" }
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(Palette.base)
@@ -1029,12 +1058,14 @@ private fun ActivityBlock(
     driveConnected: Boolean,
     onCancelJob: (String) -> Unit,
     onRetryJob: (String) -> Unit,
+    onRemoveJob: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     onShareFile: (String) -> Unit,
     onUploadJobToDrive: (DownloadBus.Job) -> Unit,
     onClearFinished: () -> Unit,
     onStopAll: () -> Unit,
 ) {
+    val context = LocalContext.current
     val active = jobs.filter { it.isActive }
     val finished = jobs.filterNot { it.isActive }.asReversed()
     var showAll by rememberSaveable { mutableStateOf(false) }
@@ -1045,7 +1076,7 @@ private fun ActivityBlock(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("ACTIVITY", style = Type.labelBright, modifier = Modifier.weight(1f))
             if (active.size > 1) TextAction("Stop all", onStopAll, color = Palette.danger)
-            // The list only. Downloaded files are never touched.
+            // Downloaded files are never touched, and unfinished ones stay in the list.
             if (finished.isNotEmpty()) TextAction("Clear list", onClearFinished, color = Palette.textTertiary)
         }
         Spacer(Modifier.height(12.dp))
@@ -1075,6 +1106,7 @@ private fun ActivityBlock(
                         Spacer(Modifier.height(4.dp))
                         Text(
                             job.message ?: job.label,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             style = Type.small.copy(
                                 color = when {
                                     job.status == DownloadBus.Status.FAILED -> Palette.danger
@@ -1111,13 +1143,20 @@ private fun ActivityBlock(
                 val finishedFile = job.filePath?.takeIf { job.status == DownloadBus.Status.DONE }
                 if (finishedFile != null || job.canRetry) {
                     Spacer(Modifier.height(12.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         if (finishedFile != null) {
                             GhostButton("Open", { onOpenFile(finishedFile) }, color = Palette.text)
                             GhostButton("Share", { onShareFile(finishedFile) }, color = Palette.text)
                         }
                         if (job.canRetry) {
                             GhostButton("Retry", { onRetryJob(job.id) }, color = Palette.text)
+                            GhostButton("Remove", { onRemoveJob(job.id) })
+                        }
+                        if (job.detail != null && job.status == DownloadBus.Status.FAILED) {
+                            GhostButton("Copy details", { FileActions.copyDetails(context, job.message.orEmpty(), job.detail) })
                         }
                     }
                 }

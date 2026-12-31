@@ -137,10 +137,16 @@ object GoogleDriveClient {
             )
     }
 
-    /** Clears the local cached token and best-effort revokes the grant. */
-    suspend fun disconnect(context: Context) = withContext(Dispatchers.IO) {
+    /**
+     * Forgets the account here, and asks Google to end AnyDown's access. False if Google
+     * couldn't be told, or didn't agree, and so still allows it.
+     */
+    suspend fun disconnect(context: Context): Boolean = withContext(Dispatchers.IO) {
         val settings = DrivePrefs.load(context)
         val client = Identity.getAuthorizationClient(context)
+
+        // Not known if it couldn't be read when connecting. Without it there's no asking.
+        var email = settings.accountEmail
 
         // Clear any cached token first.
         runCatching {
@@ -152,24 +158,26 @@ object GoogleDriveClient {
                 .build()
             val result = client.authorize(req).await()
             result.accessToken?.takeIf { it.isNotBlank() }?.let { token ->
+                email = email ?: fetchUserEmail(token)
                 client.clearToken(ClearTokenRequest.builder().setToken(token).build()).await()
             }
         }
 
         // Revoke the OAuth grant so future sign-ins re-prompt cleanly.
-        settings.accountEmail?.let { email ->
+        val revoked = email?.let { address ->
             runCatching {
                 val revokeRequest = RevokeAccessRequest.builder()
-                    .setAccount(Account(email, "com.google"))
+                    .setAccount(Account(address, "com.google"))
                     .setScopes(driveScopes)
                     .build()
                 client.revokeAccess(revokeRequest).await()
             }.onFailure { e ->
                 Log.w(TAG, "revokeAccess failed (clearing local state anyway)", e)
-            }
-        }
+            }.isSuccess
+        } ?: false
 
         DrivePrefs.clearConnection(context)
+        revoked
     }
 
     /** Best-effort lookup of the authorized account's email address. */
