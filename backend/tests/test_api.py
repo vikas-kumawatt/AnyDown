@@ -265,3 +265,33 @@ def test_extraction_errors_carry_ytdlps_own_words(
     body = response.json()
     assert body["error"] == "BLOCKED"
     assert body["detail"] == raw
+
+
+# --------------------------------------------------------------------------
+# Rate limiting
+# --------------------------------------------------------------------------
+
+
+def _key(monkeypatch, *forwarded: str, proxies: int = 1) -> str:
+    from starlette.requests import Request
+
+    from app.main import client_key, settings
+
+    monkeypatch.setattr(settings, "trusted_proxies", proxies)
+    return client_key(Request({
+        "type": "http",
+        "client": ("10.0.0.9", 1234),
+        "headers": [(b"x-forwarded-for", value.encode()) for value in forwarded],
+    }))
+
+
+def test_a_made_up_forwarded_address_does_not_reset_the_limit(monkeypatch) -> None:
+    assert _key(monkeypatch, "203.0.113.7") == "203.0.113.7"
+    assert _key(monkeypatch, "1.1.1.1, 203.0.113.7") == "203.0.113.7"
+    assert _key(monkeypatch, "1.1.1.1", "203.0.113.7") == "203.0.113.7"
+
+
+def test_more_or_no_proxies_can_be_set(monkeypatch) -> None:
+    assert _key(monkeypatch, "1.1.1.1, 203.0.113.7, 10.0.0.2", proxies=2) == "203.0.113.7"
+    assert _key(monkeypatch, "1.1.1.1", proxies=0) == "10.0.0.9"
+    assert _key(monkeypatch) == "10.0.0.9"

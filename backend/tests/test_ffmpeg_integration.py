@@ -284,7 +284,7 @@ async def test_a_host_that_stops_honouring_range_never_duplicates_bytes(
     ranged_server, media_dir, monkeypatch
 ):
     """A 200 mid-file is the whole body again; appending it would corrupt the file."""
-    from app.streaming import open_direct_stream
+    from app.streaming import StreamInterrupted, open_direct_stream
 
     base, handler = ranged_server
     real_do_get = handler.do_GET
@@ -307,6 +307,9 @@ async def test_a_host_that_stops_honouring_range_never_duplicates_bytes(
     _, chunks = await open_direct_stream(
         MediaSource(f"{base}/video.mp4", "mp4", "https", {}, RANGE_LIMIT)
     )
-    body = b"".join([chunk async for chunk in chunks])
+    body = b""
+    with pytest.raises(StreamInterrupted):
+        async for chunk in chunks:
+            body += chunk
 
-    assert body == expected[: 2 * RANGE_LIMIT], "truncated, never restarted"
+    assert body == expected[: 2 * RANGE_LIMIT], "cut off, never restarted"

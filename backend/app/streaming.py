@@ -41,12 +41,30 @@ logger = logging.getLogger(__name__)
 _download_slots = asyncio.Semaphore(get_settings().max_concurrent_downloads)
 
 _UNSAFE_FILENAME = re.compile(r"[^\w \-.\[\]()&'!,]+", re.UNICODE)
+# What ffmpeg says, before carrying on regardless, when an input it fetches itself
+# stops before its end.
+_CUT_SHORT = re.compile(r"partial file|Input/output error", re.I)
+# A playlist's pieces aren't asked for again. For a single file "ends prematurely"
+# means nothing: ffmpeg says it, reconnects and goes on.
+_PIECE_LOST = re.compile(
+    r"Stream ends prematurely|Failed to open segment|partial file|Input/output error", re.I
+)
 _FIRST_CHUNK_TIMEOUT = 45  # ffmpeg cold start + upstream connect
 
 
 # --------------------------------------------------------------------------
 # Concurrency
 # --------------------------------------------------------------------------
+
+
+class StreamInterrupted(Exception):
+    """A download that had already started can't be finished.
+
+    The status and headers are long gone by then, so this is let through to the
+    server, which drops the connection without ending the response. The browser
+    then reports a failed download. Ending it normally would leave a cut-off
+    video looking like a finished one.
+    """
 
 
 class DownloadSlot:
@@ -138,7 +156,9 @@ async def open_direct_stream(
     """
     settings = get_settings()
     client = httpx.AsyncClient(
-        timeout=httpx.Timeout(settings.upstream_timeout, read=None),
+        # Between chunks, not in total: a long download is fine, a silent one
+        # would hold its slot for good.
+        timeout=httpx.Timeout(settings.upstream_timeout, read=settings.stall_timeout),
         follow_redirects=True,
         limits=httpx.Limits(max_connections=4),
     )
@@ -155,6 +175,7 @@ async def open_direct_stream(
         offset = 0
         try:
             while True:
+                began_at = offset
                 async for chunk in current.aiter_bytes(settings.chunk_size):
                     offset += len(chunk)
                     yield chunk
@@ -162,15 +183,19 @@ async def open_direct_stream(
                 # 200 means the host ignored the Range and sent everything.
                 if current.status_code != 206 or total is None or offset >= total:
                     break
+                if offset == began_at:
+                    raise StreamInterrupted(f"the source sent nothing at {offset}")
                 current = await _send(client, source, offset)
                 if current.status_code != 206:
                     # A full body now would restart from byte 0 mid-file.
-                    logger.warning("upstream stopped honouring Range at %s", offset)
-                    break
+                    raise StreamInterrupted(f"the source stopped honouring Range at {offset}")
+                if _range_start(current) not in (None, offset):
+                    raise StreamInterrupted(f"the source sent the wrong part at {offset}")
+            if total is not None and offset != total:
+                raise StreamInterrupted(f"got {offset} of {total} bytes")
         except (httpx.HTTPError, AppError) as exc:
-            # The response has already started; log and end the stream. The
-            # client sees a truncated file, which is the only honest outcome.
-            logger.warning("upstream stream interrupted: %s", exc)
+            logger.warning("upstream stream interrupted: %r", exc)
+            raise StreamInterrupted("the source failed partway") from exc
         finally:
             await current.aclose()
             await client.aclose()
@@ -208,6 +233,12 @@ async def _send(
     return response
 
 
+def _range_start(response: httpx.Response) -> int | None:
+    """Where a 206 says its bytes begin, if it says."""
+    match = re.match(r"\s*bytes\s+(\d+)-", response.headers.get("content-range", ""))
+    return int(match[1]) if match else None
+
+
 def _total_length(response: httpx.Response) -> int | None:
     """Full size of the resource: from Content-Range on a 206, else Content-Length."""
     if response.status_code == 206:
@@ -236,14 +267,20 @@ def _input_args(source: MediaSource, pipe_fd: int | None = None) -> list[str]:
     return args
 
 
+def _has_playlist(inputs: list[MediaSource]) -> bool:
+    return any(source.protocol not in ("http", "https") for source in inputs)
+
+
 def build_ffmpeg_args(
     plan: DownloadPlan, pipe_fds: dict[int, int] | None = None
 ) -> list[str]:
     """``pipe_fds`` maps an input's index to the fd it's fed through instead."""
     settings = get_settings()
-    args = [settings.ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin"]
-
     inputs = [source for source in (plan.video, plan.audio) if source is not None]
+    # A piece missing from a playlist is only worth a warning to ffmpeg.
+    level = "warning" if _has_playlist(inputs) else "error"
+    args = [settings.ffmpeg_path, "-hide_banner", "-loglevel", level, "-nostdin"]
+
     if not inputs:
         raise AppError(ErrorCode.EXTRACTION_FAILED, "No stream to download.", 500)
 
@@ -305,12 +342,14 @@ async def open_ffmpeg_stream(plan: DownloadPlan) -> tuple[None, AsyncIterator[by
             status_code=503,
         ) from exc
 
-    feeders = []
+    feeders: list[asyncio.Task[None]] = []
     for index, (read, write) in pipes.items():
         os.close(read)  # ffmpeg holds its own copy now
         feeders.append(asyncio.create_task(_feed_pipe(inputs[index], write)))
 
     stderr_tail: deque[str] = deque(maxlen=20)
+    cut_short: list[str] = []
+    lost = _PIECE_LOST if _has_playlist(inputs) else _CUT_SHORT
 
     async def drain_stderr() -> None:
         assert process.stderr is not None
@@ -318,6 +357,8 @@ async def open_ffmpeg_stream(plan: DownloadPlan) -> tuple[None, AsyncIterator[by
             text = line.decode("utf-8", "replace").rstrip()
             if text:
                 stderr_tail.append(text)
+                if not cut_short and lost.search(text):
+                    cut_short.append(text)
 
     stderr_task = asyncio.create_task(drain_stderr())
 
@@ -361,17 +402,33 @@ async def open_ffmpeg_stream(plan: DownloadPlan) -> tuple[None, AsyncIterator[by
         try:
             yield first_chunk
             while True:
-                chunk = await process.stdout.read(settings.chunk_size)
+                try:
+                    chunk = await asyncio.wait_for(
+                        process.stdout.read(settings.chunk_size), settings.stall_timeout
+                    )
+                except asyncio.TimeoutError as exc:
+                    logger.warning("ffmpeg went quiet: %s", " | ".join(stderr_tail))
+                    raise StreamInterrupted("the source stopped sending") from exc
                 if not chunk:
                     break
                 yield chunk
             await process.wait()
-            if process.returncode not in (0, None):
+            await stderr_task
+            if process.returncode != 0:
                 logger.warning(
                     "ffmpeg exited rc=%s stderr=%s",
                     process.returncode,
                     " | ".join(stderr_tail),
                 )
+                raise StreamInterrupted("ffmpeg failed partway")
+            # ffmpeg takes an input that stops short for one that has ended, and
+            # exits happily with half a video.
+            for feeder in feeders:
+                if feeder.done() and not feeder.cancelled() and feeder.exception():
+                    raise StreamInterrupted("an input failed partway") from feeder.exception()
+            if cut_short:
+                logger.warning("ffmpeg input cut short: %s", cut_short[0])
+                raise StreamInterrupted("an input ended early")
         finally:
             # Covers normal completion and client disconnect (GeneratorExit /
             # CancelledError), so no orphaned ffmpeg process is left behind.
@@ -384,8 +441,8 @@ async def _feed_pipe(source: MediaSource, write_fd: int) -> None:
     """Stream ``source`` into a pipe ffmpeg reads as one of its inputs.
 
     Closing the pipe is ffmpeg's end-of-input, so it's closed however this
-    ends. A failure here surfaces through ffmpeg: a truncated or missing input
-    makes it error out, which open_ffmpeg_stream already reports.
+    ends. ffmpeg can't tell a failure from the end, so one is raised here as well,
+    for open_ffmpeg_stream to find.
     """
     loop = asyncio.get_running_loop()
     transport, protocol = await loop.connect_write_pipe(
@@ -398,8 +455,8 @@ async def _feed_pipe(source: MediaSource, write_fd: int) -> None:
         async for chunk in chunks:
             writer.write(chunk)
             await writer.drain()
-    except (AppError, ConnectionError) as exc:
-        # ConnectionError: ffmpeg exited and closed its end. Not ours to report.
+    except ConnectionError as exc:
+        # ffmpeg exited and closed its end. Its exit code says whether that's bad.
         logger.warning("ffmpeg input feed stopped: %s", exc)
     finally:
         if chunks is not None:

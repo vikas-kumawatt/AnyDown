@@ -35,8 +35,12 @@ _META_REVERSED = re.compile(
 )
 _HANDLE = re.compile(r"\(@([A-Za-z0-9._]+)\)")
 
-# Meta's media CDN hosts. Used to tell post media from site furniture.
-_CDN_HINTS = ("cdninstagram", "fbcdn", "scontent")
+# Meta's media CDN. Used to tell post media from site furniture, and from whatever
+# else a page may contain: what's found here gets fetched.
+_CDN = re.compile(
+    r"^https?://(?:[a-z0-9_-]+\.)*(?:cdninstagram\.com|fbcdn\.net)(?::\d+)?(?:[/?#]\S*)?\Z",
+    re.IGNORECASE,
+)
 
 _HOST = re.compile(r"^(https?)://([^/?#\s]+)", re.IGNORECASE)
 
@@ -233,7 +237,7 @@ def _collect_videos(text: str) -> list:
     found: dict[str, Any] = {}
     for entry in _objects_in(text, "video_versions"):
         url = entry.get("url")
-        if not isinstance(url, str) or ".mp4" not in url.lower():
+        if not isinstance(url, str) or ".mp4" not in url.lower() or not _CDN.match(url):
             continue
         height = entry.get("height")
         height = height if isinstance(height, int) and height > 0 else None
@@ -242,7 +246,7 @@ def _collect_videos(text: str) -> list:
     if not found:
         for match in _VIDEO_URL.finditer(text):
             url = match.group(0).rstrip("\\,)")
-            if not any(hint in url for hint in _CDN_HINTS):
+            if not _CDN.match(url):
                 continue
             found.setdefault(url.split("?")[0], _media(url, None, "progressive"))
 
@@ -253,7 +257,7 @@ def _collect_images(text: str, meta: dict[str, str]) -> list:
     found: dict[str, Any] = {}
     for entry in _objects_in(text, "candidates"):
         url = entry.get("url")
-        if not isinstance(url, str) or not any(hint in url for hint in _CDN_HINTS):
+        if not isinstance(url, str) or not _CDN.match(url):
             continue
         height = entry.get("height")
         height = height if isinstance(height, int) and height > 0 else None
@@ -263,7 +267,7 @@ def _collect_images(text: str, meta: dict[str, str]) -> list:
         # Only accept og:image when it's on Meta's media CDN. Matching any image
         # URL would defeat the point — a site logo is not the post's media.
         og_image = meta.get("og:image")
-        if og_image and any(hint in og_image for hint in _CDN_HINTS):
+        if og_image and _CDN.match(og_image):
             found.setdefault(og_image.split("?")[0], _media(og_image, None, "image"))
 
     # A post's image ladder is the same picture at several sizes.
