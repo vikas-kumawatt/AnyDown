@@ -1,5 +1,7 @@
 package com.anydown.downloader.service
 
+import com.anydown.downloader.data.DriveSession
+import com.anydown.downloader.data.DriveTarget
 import com.anydown.downloader.domain.FormatPlanner
 import com.anydown.downloader.domain.QualityPref
 import com.anydown.downloader.service.DownloadBus.DriveState
@@ -18,7 +20,10 @@ class JobJsonTest {
         id = "mp3", label = "MP3", ext = "mp3", sizeBytes = null, kind = FormatPlanner.Kind.AUDIO,
         selector = "ba/b", mergeContainer = null, directUrl = "https://x/y?a=1", headerBlob = "Referer: z", audioFormat = "mp3",
     )
-    private val request = Request("https://a/b", "मेरा \"video\"", option, item = 2, subtitles = "en")
+    private val request = Request(
+        "https://a/b", "मेरा \"video\"", option, item = 2, subtitles = "en",
+        drive = DriveTarget("a@example.com", "Clips", deleteLocal = true),
+    )
 
     private fun job(id: String, status: Status, file: String? = null) =
         Job(id, "Title", "720p", status, filePath = file, request = request, message = "m")
@@ -27,11 +32,14 @@ class JobJsonTest {
     fun `finished jobs come back as they were, ready to retry`() {
         val failed = job("1", Status.FAILED)
         val done = job("2", Status.DONE, "/a.mp4").copy(percent = 100f, driveState = DriveState.UPLOADED)
+        val halfUploaded = job("4", Status.DONE, "/b.mp4").copy(
+            percent = 100f, driveState = DriveState.FAILED, driveSession = DriveSession("https://up", 9L, null, "Clips"),
+        )
         val byQuality = job("3", Status.CANCELLED).copy(
             request = Request("https://a", "t", option = null, quality = QualityPref.P720),
         )
-        val read = JobJson.read(JobJson.write(listOf(failed, done, byQuality))) { true }
-        assertEquals(listOf(failed, done, byQuality), read)
+        val read = JobJson.read(JobJson.write(listOf(failed, done, halfUploaded, byQuality))) { true }
+        assertEquals(listOf(failed, done, halfUploaded, byQuality), read)
         assertTrue(read[0].canRetry)
     }
 

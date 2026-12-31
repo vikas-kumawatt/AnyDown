@@ -2,6 +2,9 @@ package com.anydown.downloader
 
 import android.app.Application
 import android.util.Log
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import com.anydown.downloader.data.ProxySetting
 import com.anydown.downloader.data.YtDlpSource
 import com.anydown.downloader.service.DownloadHistory
 import kotlinx.coroutines.CoroutineScope
@@ -9,7 +12,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
-class DownloaderApplication : Application() {
+class DownloaderApplication : Application(), ImageLoaderFactory {
+
+    /** Thumbnails come from the sites too, so they take the proxy as well. */
+    override fun newImageLoader() = ImageLoader.Builder(this)
+        .callFactory(ProxySetting.callFactory { YtDlpSource.getProxy(this) })
+        .build()
 
     override fun onCreate() {
         super.onCreate()

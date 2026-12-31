@@ -1,5 +1,7 @@
 package com.anydown.downloader.service
 
+import com.anydown.downloader.data.DriveSession
+import com.anydown.downloader.data.DriveTarget
 import com.anydown.downloader.domain.FormatPlanner
 import com.anydown.downloader.domain.QualityPref
 import com.anydown.downloader.service.DownloadBus.DriveState
@@ -58,6 +60,7 @@ object JobJson {
         .putOpt("file", job.filePath)
         .put("drive", job.driveState.name)
         .putOpt("request", job.request?.let(::toJson))
+        .putOpt("drive_session", job.driveSession?.let(::toJson))
 
     private fun toJson(request: Request) = JSONObject()
         .put("url", request.url)
@@ -66,6 +69,18 @@ object JobJson {
         .putOpt("item", request.item)
         .putOpt("subtitles", request.subtitles)
         .putOpt("option", request.option?.let(::toJson))
+        .putOpt("drive_target", request.drive?.let(::toJson))
+
+    private fun toJson(target: DriveTarget) = JSONObject()
+        .putOpt("account", target.accountEmail)
+        .put("folder", target.folderName)
+        .put("delete_local", target.deleteLocal)
+
+    private fun toJson(session: DriveSession) = JSONObject()
+        .put("address", session.address)
+        .put("bytes", session.bytes)
+        .putOpt("account", session.accountEmail)
+        .put("folder", session.folderName)
 
     private fun toJson(option: FormatPlanner.Option) = JSONObject()
         .put("id", option.id)
@@ -97,7 +112,13 @@ object JobJson {
                 quality = r.text("quality")?.let { QualityPref.fromName(it) },
                 item = if (r.has("item")) r.getInt("item") else null,
                 subtitles = r.text("subtitles"),
+                drive = r.optJSONObject("drive_target")?.let {
+                    DriveTarget(it.text("account"), it.getString("folder"), it.getBoolean("delete_local"))
+                },
             )
+        },
+        driveSession = o.optJSONObject("drive_session")?.let {
+            DriveSession(it.getString("address"), it.getLong("bytes"), it.text("account"), it.getString("folder"))
         },
     )
 

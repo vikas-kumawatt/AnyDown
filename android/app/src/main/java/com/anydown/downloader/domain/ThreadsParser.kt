@@ -32,11 +32,27 @@ object ThreadsParser {
     /** Meta's media CDN hosts. Used to tell post media from site furniture. */
     private val CDN = listOf("cdninstagram.com", "fbcdn.net")
 
-    fun parse(html: String, fallbackTitle: String = "Threads post"): DirectResult? {
+    private val POST_CODE = Regex("""/(?:post|t)/([A-Za-z0-9_-]+)""")
+    private val SCRIPT = Regex("""<script[^>]*>(.*?)</script>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val MEDIA_KEYS = listOf("\"video_versions\"", "\"candidates\"")
+
+    /** The page holds other people's posts, and not the media of the one asked for. */
+    class PostNotFound : Exception("the page has other posts' media, but none for this one")
+
+    /** The code that names the post in a link such as `/@name/post/ABC123`. */
+    fun postCode(url: String): String? = POST_CODE.find(url)?.groupValues?.get(1)
+
+    /**
+     * [code] is the post's own, from its link. A page also carries replies,
+     * suggestions and quoted posts, so media is only taken from that post. Without
+     * a code, or on a page where no post has one, it's taken from anywhere.
+     */
+    fun parse(html: String, code: String? = null, fallbackTitle: String = "Threads post"): DirectResult? {
         val text = JsonLite.unescape(html)
         val meta = metaTags(html)
 
-        val videos = collectVideos(text)
+        val own = code?.let { ownMedia(html, it) }
+        val videos = own ?: collectVideos(text)
         val images = if (videos.isEmpty()) collectImages(text, meta) else emptyList()
         if (videos.isEmpty() && images.isEmpty()) return null
 
@@ -51,6 +67,45 @@ object ThreadsParser {
             uploader = meta["og:title"]?.let(::uploaderFrom),
             media = videos + images,
         )
+    }
+
+    /**
+     * The media of post [code], or null if this page doesn't say whose is whose.
+     * The data is JSON in script tags, sometimes as text inside more JSON.
+     */
+    private fun ownMedia(html: String, code: String): List<DirectMedia>? {
+        fun hasMedia(json: String) = MEDIA_KEYS.any { it in json }
+        val scripts = SCRIPT.findAll(html).map { it.groupValues[1] }
+        val documents = scripts + scripts.flatMap { script ->
+            JsonLite.stringsIn(script).filter { "_versions" in it || "candidates" in it }.map(JsonLite::unescape)
+        }
+        var hasOthers = false
+        for (json in documents.filter(::hasMedia)) {
+            val posts = JsonLite.objectsWith(json, "code")
+            for (post in posts.filter { it.value == code }) {
+                val block = withoutOthers(json, post, posts)
+                val media = collectVideos(block).ifEmpty { collectImages(block, emptyMap()) }
+                if (media.isNotEmpty()) return media
+            }
+            hasOthers = hasOthers || posts.any { it.value != code && hasMedia(json.substring(it.range)) }
+        }
+        if (hasOthers) throw PostNotFound()
+        return null
+    }
+
+    /** What's inside [post], less any post it quotes. The parts of an album can have codes too, and stay. */
+    private fun withoutOthers(script: String, post: JsonLite.Coded, posts: List<JsonLite.Coded>): String {
+        val out = StringBuilder()
+        var at = post.range.first
+        val inside = posts.filter { it.range.first > post.range.first && it.range.last < post.range.last }
+        val albums = JsonLite.arraysIn(script, "carousel_media", post.range)
+        for (other in inside.sortedBy { it.range.first }) {
+            if (other.range.first < at || other.value == post.value) continue
+            if (albums.any { it.first >= at && other.range.first in it }) continue
+            out.append(script, at, other.range.first).append("{}")
+            at = other.range.last + 1
+        }
+        return out.append(script, at, post.range.last + 1).toString()
     }
 
     /**

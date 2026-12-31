@@ -1,4 +1,5 @@
-FROM python:3.12-slim
+# The tag moves; the digest says exactly which one. Dependabot updates it.
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 # ffmpeg is required for merged 1080p and for HLS/DASH sources. Everything
 # else is already in the slim image.

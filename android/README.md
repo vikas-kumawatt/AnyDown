@@ -32,8 +32,9 @@ GitHub Actions builds everything, so you never need Android Studio.
 1. Raise `versionCode` and `versionName` in `app/build.gradle.kts` and merge that
    into `main`.
 2. Publish a GitHub Release with a new tag, `v` plus the version name, on `main`.
-3. The **Android APK** workflow runs the tests and lint, builds the minified,
-   signed APKs and attaches them to the release.
+3. The **Android APK** workflow runs the tests and lint, builds the minified APKs,
+   signs them in a separate job that runs nothing else, and attaches them to the
+   release.
 
 Pushes to `main` and pull requests that touch the app are built too. Their
 **anydown-debug-apk** artifact is signed with a throwaway key, so Android won't
@@ -81,6 +82,24 @@ gradle wrapper --gradle-version 8.14.3   # once
 ./gradlew :app:testDebugUnitTest
 ./gradlew :app:assembleDebug
 ```
+
+</details>
+
+<details>
+<summary>Changing a library or plugin</summary>
+
+`gradle/verification-metadata.xml` holds a checksum for every library and plugin the
+build uses, and a file that doesn't match stops the build. After changing a version,
+or on a Dependabot pull request that does, add the new ones and commit the file:
+
+```bash
+# The empty folder matters: files Gradle already has aren't written down.
+GRADLE_USER_HOME="$(mktemp -d)" gradle --write-verification-metadata sha256 \
+  :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease
+```
+
+A new library also has to be added to `app/src/main/assets/licences/NOTICES.txt`; a
+test checks.
 
 </details>
 
@@ -186,13 +205,16 @@ upload finished downloads straight to a Drive folder (default: `AnyDown`).
 
 - Uses only the non-sensitive `drive.file` scope — AnyDown can only see the
   folder and files it creates itself, never the rest of your Drive.
-- Streams files in 1 MiB **resumable upload** chunks directly inside
-  `DownloadService`, with progress notifications and automatic resume after
-  transient mobile network drops.
+- An upload that loses its connection keeps trying for about a minute and a half and
+  carries on from where it got to. **Retry Drive** later does too, for as long as
+  Drive remembers the upload (about a week).
+- Each download goes where the settings said when you started it. Changing the
+  folder or account later only affects new ones.
 - Optional **Delete local copy after upload** removes the phone file only
   after Google Drive confirms the upload ID. If an upload fails or access
   expires, the local file is kept safely in `Downloads/AnyDown/` and you can
-  tap **Retry Drive** / **Upload to Drive** on that job later.
+  tap **Retry Drive** / **Upload to Drive** on that job later. Disconnecting
+  switches it off.
 
 <details>
 <summary>One-time Google Cloud setup (required before connecting)</summary>
@@ -256,9 +278,9 @@ it on the JVM. Everything platform-specific sits behind it.
 
 Two changes worth knowing:
 
-**No resolution cap.** The server capped at 1080p to protect a 512 MB free-tier
-instance. Your phone has storage and no request timeout, so every resolution the
-platform offers is listed — including 1440p and 2160p. Those are usually
+**No size limit.** The server swaps very large downloads for a lower quality, to
+stay within its bandwidth and time limits. Your phone has neither, so you get
+whatever you pick — including 1440p and 2160p. Those are usually
 VP9/AV1, which MP4 can't hold reliably, so the label will say **MKV**. VLC plays
 them; Android's default gallery sometimes won't.
 
@@ -303,5 +325,4 @@ from `abiFilters` in `app/build.gradle.kts` if you want it smaller still.
 
 Unchanged from the web version: personal use only, on content you have the right
 to download, public content only, no DRM. Most platforms' terms prohibit this
-regardless of intent. Don't redistribute what you download, and don't publish
-builds of this.
+regardless of intent. Don't redistribute what you download.

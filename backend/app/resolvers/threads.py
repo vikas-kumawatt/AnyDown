@@ -42,6 +42,14 @@ _CDN = re.compile(
     re.IGNORECASE,
 )
 
+_POST_CODE = re.compile(r"/(?:post|t)/([A-Za-z0-9_-]+)")
+_SCRIPT = re.compile(r"<script[^>]*>(.*?)</script>", re.IGNORECASE | re.DOTALL)
+_MEDIA_KEYS = ('"video_versions"', '"candidates"')
+# A string, or a bracket. Everything else in JSON is skipped.
+_TOKEN = re.compile(r'"((?:[^"\\]|\\.)*)"|[\[\]{}]', re.DOTALL)
+_TEXT_VALUE = re.compile(r'\s*:\s*"((?:[^"\\]|\\.)*)"', re.DOTALL)
+_ALBUM = re.compile(r'"carousel_media"\s*:\s*\[')
+
 _HOST = re.compile(r"^(https?)://([^/?#\s]+)", re.IGNORECASE)
 
 
@@ -73,7 +81,18 @@ def resolve(client: "httpx.Client", url: str) -> "DirectResult | None":
         },
     )
     response.raise_for_status()
-    return parse(response.text)
+    # A share link only names the post once it has been followed.
+    return parse(response.text, post_code(str(response.url)) or post_code(url))
+
+
+class PostNotFound(Exception):
+    """The page holds other people's posts, and not the media of the one asked for."""
+
+
+def post_code(url: str) -> str | None:
+    """The code that names the post in a link such as ``/@name/post/ABC123``."""
+    match = _POST_CODE.search(url)
+    return match.group(1) if match else None
 
 
 def _unescape(text: str) -> str:
@@ -206,13 +225,22 @@ REQUIRED_HEADERS = {
 }
 
 
-def parse(html: str, fallback_title: str = "Threads post") -> "DirectResult | None":
+def parse(
+    html: str, code: str | None = None, fallback_title: str = "Threads post"
+) -> "DirectResult | None":
+    """``code`` is the post's own, from its link.
+
+    A page also carries replies, suggestions and quoted posts, so media is only
+    taken from that post. Without a code, or on a page where no post has one, it's
+    taken from anywhere.
+    """
     from . import DirectResult
 
     text = _unescape(html)
     meta = _meta_tags(html)
 
-    videos = _collect_videos(text)
+    own = _own_media(html, code) if code else None
+    videos = own if own is not None else _collect_videos(text)
     images = _collect_images(text, meta) if not videos else []
     if not videos and not images:
         return None
@@ -231,6 +259,85 @@ def parse(html: str, fallback_title: str = "Threads post") -> "DirectResult | No
         uploader=uploader,
         media=tuple(videos + images),
     )
+
+
+def _own_media(html: str, code: str) -> list | None:
+    """The media of post ``code``, or None if this page doesn't say whose is whose.
+
+    The data is JSON in script tags, sometimes as text inside more JSON.
+    """
+    scripts = _SCRIPT.findall(html)
+    documents = scripts + [
+        _text_of(token)
+        for script in scripts
+        for token in _TOKEN.finditer(script)
+        if token.group(1) and ("_versions" in token.group(1) or "candidates" in token.group(1))
+    ]
+    has_others = False
+    for document in documents:
+        if not any(key in document for key in _MEDIA_KEYS):
+            continue
+        posts = _objects_with_code(document)
+        for value, start, end in posts:
+            if value != code:
+                has_others = has_others or any(k in document[start:end] for k in _MEDIA_KEYS)
+                continue
+            block = _without_others(document, code, start, end, posts)
+            media = _collect_videos(block) or _collect_images(block, {})
+            if media:
+                return media
+    if has_others:
+        raise PostNotFound("the page has other posts' media, but none for this one")
+    return None
+
+
+def _text_of(token: "re.Match[str]") -> str:
+    try:
+        return json.loads(token.group(0))
+    except ValueError:
+        return _unescape(token.group(1))
+
+
+def _objects_with_code(script: str) -> list[tuple[str, int, int]]:
+    """Every object with a ``"code"`` of its own: the code, where it starts and ends."""
+    found: list[tuple[str, int, int]] = []
+    # For each bracket that's open: where, and the code found in it.
+    open_at: list[list] = []
+    for token in _TOKEN.finditer(script):
+        char = token.group(0)[0]
+        if char in "[{":
+            open_at.append([token.start(), None])
+        elif char in "]}":
+            if open_at:
+                start, value = open_at.pop()
+                if value is not None and script[start] == "{":
+                    found.append((value, start, token.end()))
+        elif token.group(1) == "code" and open_at:
+            value = _TEXT_VALUE.match(script, token.end())
+            if value:
+                open_at[-1][1] = value.group(1)
+    return found
+
+
+def _without_others(script: str, code: str, start: int, end: int, posts: list) -> str:
+    """What's inside a post, less any post it quotes.
+
+    The parts of an album can have codes too, and stay.
+    """
+    albums = []
+    for match in _ALBUM.finditer(script, start, end):
+        close = _matching(script, match.end() - 1)
+        if close > 0:
+            albums.append((match.end() - 1, close))
+    out, at = [], start
+    for value, first, last in sorted(posts, key=lambda post: post[1]):
+        if value == code or first < at or first <= start or last >= end:
+            continue
+        if any(a >= at and a < first < b for a, b in albums):
+            continue
+        out += [script[at:first], "{}"]
+        at = last
+    return "".join(out) + script[at:end]
 
 
 def _collect_videos(text: str) -> list:

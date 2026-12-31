@@ -2,8 +2,10 @@ package com.anydown.downloader.domain
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class ThreadsParserTest {
 
@@ -159,6 +161,34 @@ class ThreadsParserTest {
         }
         val good = "https://instagram.fdel1-1.fna.fbcdn.net/v/a.mp4?x=1"
         assertEquals(good, ThreadsParser.parse("""<script>{"video_versions":[{"url":"$good"}]}</script>""")!!.media[0].url)
+    }
+
+    /** The same page the server's tests read. */
+    @Test
+    fun `takes only the linked post from a page with several`() {
+        val page = File("../../testdata/threads_several_posts.html").readText()
+        fun names(code: String?) = ThreadsParser.parse(page, code)?.media
+            ?.map { it.url.substringAfterLast('/').substringBefore('?') }
+        assertEquals(listOf("mine.mp4"), names("MINE_-1"))
+        assertEquals(listOf("quoted.mp4"), names("QUOTED1"))
+        assertEquals(listOf("part1.mp4", "part2.mp4"), names("ALBUM1"))
+        assertEquals(listOf("photo.jpg"), names("PHOTO1"))
+        assertThrows(ThreadsParser.PostNotFound::class.java) { names("TEXT1") }
+        assertThrows(ThreadsParser.PostNotFound::class.java) { names("ELSEWHERE") }
+        // The same data as text inside more JSON.
+        val nested = """<script>{"s":"{\"code\":\"A\",\"video_versions\":[{\"url\":\"https:\\/\\/a.fbcdn.net\\/a.mp4\"}]}",""" +
+            """"t":"{\"code\":\"B\",\"video_versions\":[{\"url\":\"https:\\/\\/a.fbcdn.net\\/b.mp4\"}]}"}</script>"""
+        assertEquals(listOf("https://a.fbcdn.net/b.mp4"), ThreadsParser.parse(nested, "B")!!.media.map { it.url })
+        // Nothing to tell posts apart by: as before.
+        val plain = page("""{"video_versions":[{"height":720,"url":"https://scontent.cdninstagram.com/v/a.mp4"}]}""")
+        assertEquals(1, ThreadsParser.parse(plain, "MINE_-1")!!.media.size)
+    }
+
+    @Test
+    fun `finds the post's code in its link`() {
+        assertEquals("C8x_-1a", ThreadsParser.postCode("https://www.threads.net/@some.one/post/C8x_-1a/?x=1"))
+        assertEquals("C8x", ThreadsParser.postCode("https://www.threads.com/t/C8x"))
+        assertNull(ThreadsParser.postCode("https://www.threads.com/share/abc/"))
     }
 
     @Test

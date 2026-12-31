@@ -3,6 +3,24 @@ package com.anydown.downloader.data
 import android.content.Context
 import com.anydown.downloader.domain.GoogleDrive
 
+/** Where a download's upload goes. Decided when it's asked for, so later changes to the settings don't move it. */
+data class DriveTarget(
+    val accountEmail: String?,
+    val folderName: String,
+    val deleteLocal: Boolean,
+)
+
+/** An unfinished upload. Drive takes the rest of the file at [address]. */
+data class DriveSession(
+    val address: String,
+    val bytes: Long,
+    val accountEmail: String?,
+    val folderName: String,
+) {
+    fun fits(bytes: Long, accountEmail: String?, folderName: String) =
+        bytes == this.bytes && accountEmail == this.accountEmail && folderName == this.folderName
+}
+
 /**
  * Persists Google Drive upload settings in the app's existing SharedPreferences.
  *
@@ -10,6 +28,11 @@ import com.anydown.downloader.domain.GoogleDrive
  * and issues short-lived access tokens on demand.
  */
 object DrivePrefs {
+
+    /** Where uploads go as things are set now. */
+    fun target(context: Context): DriveTarget = load(context).let {
+        DriveTarget(it.accountEmail, it.folderName, it.deleteLocalAfterUpload)
+    }
 
     private const val PREFS = "anydown"
     private const val KEY_CONNECTED = "drive_connected"
@@ -68,6 +91,9 @@ object DrivePrefs {
             .putBoolean(KEY_CONNECTED, false)
             .remove(KEY_ACCOUNT_EMAIL)
             .putBoolean(KEY_ENABLED, false)
+            // Connecting turns uploads on again. Losing the phone's copy has to be
+            // chosen again.
+            .putBoolean(KEY_DELETE_LOCAL, false)
             .remove(KEY_CACHED_FOLDER_ID)
             .remove(KEY_CACHED_FOLDER_NAME)
             .apply()

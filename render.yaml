@@ -23,9 +23,7 @@ services:
         sync: false
       - key: APP_RATE_LIMITS
         value: 10/minute,100/day
-      - key: APP_MAX_HEIGHT
-        value: "1080"
-      # Merged downloads estimated above this fall back to a single stream.
+      # Downloads that need ffmpeg and are bigger get the best quality that fits.
       - key: APP_MAX_MERGE_BYTES
         value: "209715200"
       - key: APP_MAX_CONCURRENT_DOWNLOADS

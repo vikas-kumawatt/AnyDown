@@ -1,4 +1,5 @@
 import java.net.URL
+import java.security.MessageDigest
 
 plugins {
     alias(libs.plugins.android.application)
@@ -20,13 +21,20 @@ plugins {
  */
 val fontFile = layout.projectDirectory.file("src/main/res/font/plus_jakarta_sans.ttf")
 
+// If upstream publishes a newer one, the build stops here instead of shipping a file
+// nobody looked at. Check it, then put its SHA-256 here.
+val fontSha256 = "89b3fb38aa0d275d7a731d0d817a4f1622b316b4d7fbdedcf02ee9099ff68bc8"
+
+fun sha256(file: File): String =
+    MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
+
 val downloadFonts by tasks.registering {
     description = "Downloads the Plus Jakarta Sans variable font into res/font."
     outputs.file(fontFile)
 
     doLast {
         val target = fontFile.asFile
-        if (target.exists() && target.length() > 50_000) return@doLast
+        if (target.exists() && sha256(target) == fontSha256) return@doLast
         target.parentFile.mkdirs()
 
         val sources = listOf(
@@ -40,11 +48,12 @@ val downloadFonts by tasks.registering {
                 URL(source).openStream().use { input ->
                     target.outputStream().use { output -> input.copyTo(output) }
                 }
-                if (target.length() > 50_000) {
+                val found = sha256(target)
+                if (found == fontSha256) {
                     logger.lifecycle("Fetched Plus Jakarta Sans (${target.length()} bytes)")
                     return@doLast
                 }
-                failures += "$source returned ${target.length()} bytes"
+                failures += "$source is a different file: ${target.length()} bytes, SHA-256 $found"
             } catch (e: Exception) {
                 failures += "$source: ${e.message}"
             }
@@ -75,8 +84,8 @@ android {
         // git tag minus its "v". versionCode must only ever increase — Android
         // refuses to install an APK whose versionCode is lower than the one
         // already on the device.
-        versionCode = 24
-        versionName = "1.14.3"
+        versionCode = 25
+        versionName = "1.14.4"
 
         // youtubedl-android ships a Python runtime and yt-dlp/ffmpeg binaries per
         // ABI. Every ABI you keep is roughly another 25-35 MB of APK. arm64-v8a

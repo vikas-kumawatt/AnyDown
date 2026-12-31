@@ -18,9 +18,9 @@ import com.anydown.downloader.domain.recreator.RecreatorModels.ShotPlan
 import com.anydown.downloader.domain.recreator.RecreatorModels.SourceMeta
 import com.anydown.downloader.service.RecreatorBus
 import com.anydown.downloader.service.RecreatorService
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -65,7 +65,18 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
     /** Earlier versions of the open plan, newest last. */
     private val undo = ArrayDeque<EditPlan>()
 
+    private val edits = EditSaver(SAVE_DELAY_MS, onResult = { failure ->
+        _state.update {
+            when {
+                failure != null -> it.copy(message = SAVE_FAILED)
+                it.message == SAVE_FAILED -> it.copy(message = null)
+                else -> it
+            }
+        }
+    }) { id, plan -> RecreatorProjects.save(getApplication(), id, plan) }
+
     init {
+        viewModelScope.launch { RecreatorService.dropLeftovers(getApplication()) }
         viewModelScope.launch {
             combine(RecreatorBus.state, RecreatorBus.batch) { job, batch ->
                 listOf(job.projectId, job.status) + batch.map { it.status }
@@ -74,17 +85,15 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             RecreatorBus.state.map { it.projectId }.distinctUntilChanged().collectLatest { clearUndo() }
         }
-        // Edits are saved as they're made. The pause lets a run of taps become
-        // one write; a newer edit replaces the one still waiting.
         viewModelScope.launch {
-            RecreatorBus.state.map { it.projectId to it.plan }.distinctUntilChanged().collectLatest { (id, plan) ->
-                if (id == null || plan == null) return@collectLatest
-                delay(SAVE_DELAY_MS)
-                withContext(NonCancellable + Dispatchers.IO) {
-                    runCatching { RecreatorProjects.save(getApplication(), id, plan) }
-                }
-            }
+            RecreatorBus.state.map { it.projectId to it.plan }.distinctUntilChanged()
+                .collectLatest { (id, plan) -> edits.changed(id, plan) }
         }
+    }
+
+    /** Closing the app ends [viewModelScope], and an edit may still be waiting. */
+    override fun onCleared() {
+        CoroutineScope(Dispatchers.IO).launch { edits.flush() }
     }
 
     // ------------------------------------------------------------------
@@ -197,10 +206,8 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
         val ids = RecreatorBus.batch.value.filter { it.canRender }.map { it.id }
         if (ids.isEmpty()) return
         viewModelScope.launch {
-            // Each is read back from disk, and the last edit may still be waiting to be saved.
-            if (job.projectId != null && job.plan != null) withContext(Dispatchers.IO) {
-                runCatching { RecreatorProjects.save(getApplication(), job.projectId, job.plan) }
-            }
+            // Each is read back from disk.
+            edits.flush()
             RecreatorService.startBatchRender(getApplication(), ids)
         }
     }
@@ -283,6 +290,7 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
     fun openProject(id: String) {
         viewModelScope.launch {
             val app = getApplication<Application>()
+            edits.flush()
             val project = withContext(Dispatchers.IO) { RecreatorProjects.load(app, id) }
             if (project == null) {
                 _state.update { it.copy(message = "That project couldn't be opened. Its files are missing or damaged.") }
@@ -299,7 +307,8 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
             )
             if (opened) {
                 showSettingsOf(project.plan.render)
-                _state.update { it.copy(message = null) }
+                // Unless the last project's edits are what couldn't be saved.
+                _state.update { if (it.message == SAVE_FAILED) it else it.copy(message = null) }
             }
         }
     }
@@ -317,5 +326,6 @@ class RecreatorViewModel(app: Application) : AndroidViewModel(app) {
         const val KEY_REVIEW = "recreate_review_first"
         const val SAVE_DELAY_MS = 300L
         const val MAX_UNDO = 50
+        const val SAVE_FAILED = "Your last edits couldn't be saved. Free up some space on this phone, then change anything to save again."
     }
 }

@@ -16,14 +16,12 @@ import com.google.android.gms.common.api.Scope
 import com.google.android.gms.tasks.Task
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
-import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -43,10 +41,9 @@ import kotlin.coroutines.resumeWithException
 object GoogleDriveClient {
 
     private const val TAG = "GoogleDriveClient"
-    private const val CONNECT_TIMEOUT_MS = 20_000
-    private const val READ_TIMEOUT_MS = 60_000
+    internal const val CONNECT_TIMEOUT_MS = 20_000
+    internal const val READ_TIMEOUT_MS = 60_000
     private const val MAX_ERROR_BODY_BYTES = 16 * 1024
-    private const val MAX_CHUNK_RETRIES = 3
 
     private val driveScopes = listOf(Scope(GoogleDrive.DRIVE_FILE_SCOPE))
     private val cancellations = ConcurrentHashMap<String, AtomicBoolean>()
@@ -199,8 +196,10 @@ object GoogleDriveClient {
     }
 
     /**
-     * Uploads [file] into the configured Google Drive folder using a chunked
-     * resumable upload session.
+     * Uploads [file] to [target] using a chunked resumable upload session.
+     *
+     * [session] is one an earlier attempt left behind, which is carried on with if
+     * it's for the same thing. [onSession] gets the one to keep for next time.
      *
      * Reports progress in `0f..100f` via [onProgress]. Throws [DriveException]
      * with [GoogleDrive.ErrorKind.CANCELLED] if [cancel] is called for [jobId].
@@ -209,7 +208,9 @@ object GoogleDriveClient {
         context: Context,
         jobId: String,
         file: File,
-        folderName: String,
+        target: DriveTarget,
+        session: DriveSession? = null,
+        onSession: (DriveSession) -> Unit = {},
         onProgress: (Float) -> Unit,
     ): UploadResult = withContext(Dispatchers.IO) {
         if (!file.isFile) {
@@ -235,51 +236,60 @@ object GoogleDriveClient {
         val cancelFlag = AtomicBoolean(false)
         cancellations[jobId] = cancelFlag
         try {
-            val settings = DrivePrefs.load(context)
-            val safeFolder = GoogleDrive.sanitizeFolderName(folderName)
-            var token = getSilentToken(context, settings.accountEmail)
-
-            val folderId = try {
-                ensureFolder(context, token, safeFolder)
-            } catch (e: DriveException) {
-                if (e.error.kind != GoogleDrive.ErrorKind.AUTH_REQUIRED) throw e
-                token = refreshSilentToken(context, token, settings.accountEmail)
-                ensureFolder(context, token, safeFolder)
-            }
-
-            checkCancelled(cancelFlag)
+            val isCancelled = cancelFlag::get
+            val safeFolder = GoogleDrive.sanitizeFolderName(target.folderName)
             val mimeType = GoogleDrive.mimeTypeFor(file.name)
-            val sessionUri = try {
-                startResumableSession(token, file.name, mimeType, totalBytes, folderId)
-            } catch (e: DriveException) {
-                // Cached folder may have been deleted in Drive UI; retry once after refreshing.
-                if (e.error.kind == GoogleDrive.ErrorKind.NOT_FOUND) {
-                    DrivePrefs.clearCachedFolderId(context)
-                    val freshFolderId = ensureFolder(context, token, safeFolder)
-                    startResumableSession(token, file.name, mimeType, totalBytes, freshFolderId)
-                } else if (e.error.kind == GoogleDrive.ErrorKind.AUTH_REQUIRED) {
-                    token = refreshSilentToken(context, token, settings.accountEmail)
-                    startResumableSession(token, file.name, mimeType, totalBytes, folderId)
-                } else {
-                    throw e
+            suspend fun send(to: DriveSession, isResuming: Boolean) =
+                ResumableUpload(file, mimeType, to.address, isCancelled, onProgress = onProgress).run(isResuming)
+
+            var token = ResumableUpload.patiently(isCancelled) { getSilentToken(context, target.accountEmail) }
+
+            /** With a new token if this one turns out to have expired. */
+            suspend fun <T> withToken(block: (String) -> T): T = ResumableUpload.patiently(isCancelled) {
+                try {
+                    block(token)
+                } catch (e: DriveException) {
+                    if (e.error.kind != GoogleDrive.ErrorKind.AUTH_REQUIRED) throw e
+                    token = refreshSilentToken(context, token, target.accountEmail)
+                    block(token)
                 }
             }
 
-            val fileId = streamChunks(
-                file = file,
-                totalBytes = totalBytes,
-                mimeType = mimeType,
-                sessionUri = sessionUri,
-                cancelFlag = cancelFlag,
-                onProgress = onProgress,
-            )
+            suspend fun newSession(): DriveSession {
+                fun start(t: String) =
+                    startResumableSession(t, file.name, mimeType, totalBytes, ensureFolder(context, t, target.accountEmail, safeFolder))
+                val address = withToken { t ->
+                    try {
+                        start(t)
+                    } catch (e: DriveException) {
+                        // The folder went in between the check and here.
+                        if (e.error.kind != GoogleDrive.ErrorKind.NOT_FOUND) throw e
+                        DrivePrefs.clearCachedFolderId(context)
+                        start(t)
+                    }
+                }
+                return DriveSession(address, totalBytes, target.accountEmail, safeFolder).also(onSession)
+            }
+
+            val fileId = try {
+                val earlier = session?.takeIf { it.fits(totalBytes, target.accountEmail, safeFolder) }
+                send(earlier ?: newSession(), isResuming = earlier != null)
+            } catch (_: ResumableUpload.AddressGone) {
+                try {
+                    send(newSession(), isResuming = false)
+                } catch (e: ResumableUpload.AddressGone) {
+                    throw DriveException(
+                        GoogleDrive.DriveError(GoogleDrive.ErrorKind.FAILED, "Google Drive ended the upload. Try again.", e.message), e,
+                    )
+                }
+            }
 
             UploadResult(
                 fileId = fileId,
                 folderName = safeFolder,
                 fileName = file.name,
                 bytesUploaded = totalBytes,
-                isSafelyStored = isSafelyStored(context, token, settings.accountEmail, fileId, totalBytes),
+                isSafelyStored = isSafelyStored(context, token, target.accountEmail, fileId, totalBytes),
             )
         } finally {
             cancellations.remove(jobId, cancelFlag)
@@ -326,8 +336,14 @@ object GoogleDriveClient {
         return getSilentToken(context, accountEmail)
     }
 
-    private fun ensureFolder(context: Context, accessToken: String, safeFolderName: String): String {
-        DrivePrefs.getCachedFolderId(context, safeFolderName)?.let { cached ->
+    private fun ensureFolder(
+        context: Context, accessToken: String, accountEmail: String?, safeFolderName: String,
+    ): String {
+        // The folder that's remembered is in the account that's connected now.
+        val isCurrent = DrivePrefs.load(context).accountEmail == accountEmail
+        fun remember(id: String) = id.also { if (isCurrent) DrivePrefs.setCachedFolderId(context, safeFolderName, it) }
+
+        DrivePrefs.getCachedFolderId(context, safeFolderName)?.takeIf { isCurrent }?.let { cached ->
             val state = request(GoogleDrive.fileStateUrl(cached), "GET", accessToken)
             if (GoogleDrive.isInPlace(state.code, state.body)) return cached
             if (state.code !in 200..299 && state.code != 404) {
@@ -346,8 +362,7 @@ object GoogleDriveClient {
             throw DriveException(GoogleDrive.classifyHttpError(searchResp.code, searchResp.body))
         }
         GoogleDrive.parseFolderId(searchResp.body)?.let { existingId ->
-            DrivePrefs.setCachedFolderId(context, safeFolderName, existingId)
-            return existingId
+            return remember(existingId)
         }
 
         val createResp = request(
@@ -367,8 +382,7 @@ object GoogleDriveClient {
                     createResp.body,
                 )
             )
-        DrivePrefs.setCachedFolderId(context, safeFolderName, createdId)
-        return createdId
+        return remember(createdId)
     }
 
     private fun startResumableSession(
@@ -423,231 +437,6 @@ object GoogleDriveClient {
         }
     }
 
-    private suspend fun streamChunks(
-        file: File,
-        totalBytes: Long,
-        mimeType: String,
-        sessionUri: String,
-        cancelFlag: AtomicBoolean,
-        onProgress: (Float) -> Unit,
-    ): String {
-        val buffer = ByteArray(GoogleDrive.CHUNK_SIZE_BYTES)
-        var offset = 0L
-        var consecutiveErrors = 0
-
-        RandomAccessFile(file, "r").use { raf ->
-            while (offset < totalBytes) {
-                checkCancelled(cancelFlag)
-                raf.seek(offset)
-                val chunkLength = readFullChunk(raf, buffer)
-                if (chunkLength <= 0) break
-
-                val contentRange = GoogleDrive.chunkContentRange(offset, chunkLength, totalBytes)
-                val chunkOutcome = try {
-                    putChunk(sessionUri, mimeType, contentRange, buffer, chunkLength)
-                } catch (e: IOException) {
-                    if (consecutiveErrors >= MAX_CHUNK_RETRIES) {
-                        throw DriveException(
-                            GoogleDrive.DriveError(
-                                GoogleDrive.ErrorKind.NETWORK,
-                                "Upload interrupted. Check your connection and retry.",
-                                e.message,
-                            ),
-                            e,
-                        )
-                    }
-                    consecutiveErrors++
-                    delay(1_000L * consecutiveErrors)
-                    when (val status = queryUploadStatus(sessionUri, totalBytes)) {
-                        is StatusOutcome.Complete -> {
-                            onProgress(100f)
-                            return status.fileId
-                        }
-                        is StatusOutcome.Incomplete -> {
-                            offset = status.nextOffset
-                            onProgress(GoogleDrive.uploadPercent(offset, totalBytes))
-                            continue
-                        }
-                    }
-                }
-
-                when (chunkOutcome) {
-                    is ChunkOutcome.Complete -> {
-                        onProgress(100f)
-                        return chunkOutcome.fileId
-                    }
-
-                    is ChunkOutcome.Incomplete -> {
-                        if (chunkOutcome.nextOffset <= offset) {
-                            throw DriveException(
-                                GoogleDrive.DriveError(
-                                    GoogleDrive.ErrorKind.FAILED,
-                                    "Google Drive didn't advance the upload. Try again.",
-                                )
-                            )
-                        }
-                        consecutiveErrors = 0
-                        offset = chunkOutcome.nextOffset
-                        onProgress(GoogleDrive.uploadPercent(offset, totalBytes))
-                    }
-
-                    is ChunkOutcome.RetryableError -> {
-                        if (consecutiveErrors >= MAX_CHUNK_RETRIES) {
-                            throw DriveException(chunkOutcome.error)
-                        }
-                        consecutiveErrors++
-                        delay(1_000L * consecutiveErrors)
-                        when (val status = queryUploadStatus(sessionUri, totalBytes)) {
-                            is StatusOutcome.Complete -> {
-                                onProgress(100f)
-                                return status.fileId
-                            }
-                            is StatusOutcome.Incomplete -> {
-                                offset = status.nextOffset
-                                onProgress(GoogleDrive.uploadPercent(offset, totalBytes))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // If the loop exited without seeing 200/201, ask Drive once whether it committed.
-        return when (val status = queryUploadStatus(sessionUri, totalBytes)) {
-            is StatusOutcome.Complete -> {
-                onProgress(100f)
-                status.fileId
-            }
-
-            is StatusOutcome.Incomplete -> throw DriveException(
-                GoogleDrive.DriveError(
-                    GoogleDrive.ErrorKind.FAILED,
-                    "Google Drive upload stopped early (${status.nextOffset}/$totalBytes bytes).",
-                )
-            )
-        }
-    }
-
-    private sealed interface ChunkOutcome {
-        data class Complete(val fileId: String) : ChunkOutcome
-        data class Incomplete(val nextOffset: Long) : ChunkOutcome
-        data class RetryableError(val error: GoogleDrive.DriveError) : ChunkOutcome
-    }
-
-    private sealed interface StatusOutcome {
-        data class Complete(val fileId: String) : StatusOutcome
-        data class Incomplete(val nextOffset: Long) : StatusOutcome
-    }
-
-    private fun putChunk(
-        sessionUri: String,
-        mimeType: String,
-        contentRange: String,
-        buffer: ByteArray,
-        chunkLength: Int,
-    ): ChunkOutcome {
-        val connection = (URL(sessionUri).openConnection() as HttpURLConnection).apply {
-            requestMethod = "PUT"
-            doOutput = true
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            setFixedLengthStreamingMode(chunkLength)
-            setRequestProperty("Content-Type", mimeType)
-            setRequestProperty("Content-Range", contentRange)
-        }
-        return try {
-            connection.outputStream.use { it.write(buffer, 0, chunkLength) }
-            val code = connection.responseCode
-            when {
-                code in 200..299 -> {
-                    val body = readBody(connection, error = false)
-                    val fileId = GoogleDrive.parseFileId(body)
-                        ?: throw DriveException(
-                            GoogleDrive.DriveError(
-                                GoogleDrive.ErrorKind.FAILED,
-                                "Upload finished, but Google Drive didn't confirm a file ID.",
-                                body,
-                            )
-                        )
-                    ChunkOutcome.Complete(fileId)
-                }
-
-                code == 308 -> {
-                    val nextOffset = GoogleDrive.parseUploadedBytes(
-                        connection.getHeaderField("Range")
-                    )
-                    ChunkOutcome.Incomplete(nextOffset)
-                }
-
-                code == 429 || code in 500..599 -> {
-                    ChunkOutcome.RetryableError(
-                        GoogleDrive.classifyHttpError(code, readBody(connection, error = true))
-                    )
-                }
-
-                else -> {
-                    throw DriveException(
-                        GoogleDrive.classifyHttpError(code, readBody(connection, error = true))
-                    )
-                }
-            }
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    private fun queryUploadStatus(sessionUri: String, totalBytes: Long): StatusOutcome {
-        val connection = (URL(sessionUri).openConnection() as HttpURLConnection).apply {
-            requestMethod = "PUT"
-            doOutput = true
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            setFixedLengthStreamingMode(0)
-            setRequestProperty("Content-Range", "bytes */$totalBytes")
-        }
-        return try {
-            connection.outputStream.use { /* empty body */ }
-            val code = connection.responseCode
-            when {
-                code in 200..299 -> {
-                    val body = readBody(connection, error = false)
-                    val fileId = GoogleDrive.parseFileId(body)
-                        ?: throw DriveException(
-                            GoogleDrive.DriveError(
-                                GoogleDrive.ErrorKind.FAILED,
-                                "Upload finished, but Google Drive didn't confirm a file ID.",
-                                body,
-                            )
-                        )
-                    StatusOutcome.Complete(fileId)
-                }
-
-                code == 308 -> {
-                    StatusOutcome.Incomplete(
-                        GoogleDrive.parseUploadedBytes(connection.getHeaderField("Range"))
-                    )
-                }
-
-                else -> throw DriveException(
-                    GoogleDrive.classifyHttpError(code, readBody(connection, error = true))
-                )
-            }
-        } catch (e: DriveException) {
-            throw e
-        } catch (e: IOException) {
-            throw DriveException(
-                GoogleDrive.DriveError(
-                    GoogleDrive.ErrorKind.NETWORK,
-                    "Lost connection to Google Drive while resuming upload.",
-                    e.message,
-                ),
-                e,
-            )
-        } finally {
-            connection.disconnect()
-        }
-    }
-
     private data class HttpResponse(val code: Int, val body: String)
 
     private fun request(
@@ -690,7 +479,7 @@ object GoogleDriveClient {
         }
     }
 
-    private fun readBody(connection: HttpURLConnection, error: Boolean): String {
+    internal fun readBody(connection: HttpURLConnection, error: Boolean): String {
         val stream = try {
             if (error) connection.errorStream else connection.inputStream
         } catch (_: Exception) {
@@ -711,25 +500,6 @@ object GoogleDriveClient {
             total += read
         }
         return out.toByteArray()
-    }
-
-    /** Fills [buffer] completely unless EOF is hit, keeping intermediate chunks 256 KiB-aligned. */
-    private fun readFullChunk(raf: RandomAccessFile, buffer: ByteArray): Int {
-        var filled = 0
-        while (filled < buffer.size) {
-            val read = raf.read(buffer, filled, buffer.size - filled)
-            if (read <= 0) break
-            filled += read
-        }
-        return filled
-    }
-
-    private fun checkCancelled(cancelFlag: AtomicBoolean) {
-        if (cancelFlag.get()) {
-            throw DriveException(
-                GoogleDrive.DriveError(GoogleDrive.ErrorKind.CANCELLED, "Cancelled")
-            )
-        }
     }
 
     /** Minimal Task -> suspend bridge so we don't need kotlinx-coroutines-play-services. */

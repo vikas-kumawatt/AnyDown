@@ -7,7 +7,9 @@ pydantic body model being silently misread as a query parameter.
 """
 
 import asyncio
+import html
 import logging
+import secrets
 import shutil
 import subprocess
 from collections.abc import AsyncIterator
@@ -18,7 +20,7 @@ import yt_dlp
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 
@@ -34,18 +36,21 @@ from .extractor import (
     resolve,
     warm_up,
 )
-from .platforms import MAX_URL_LENGTH, validate_source_url
+from .platforms import MAX_URL_LENGTH, host_of, is_private_host, validate_source_url
 from .url_normalizer import normalize
 from .schemas import (
     ErrorResponse,
     FormatOption,
     HealthResponse,
+    PrepareRequest,
+    PrepareResponse,
     ResolveRequest,
     ResolveResponse,
 )
 from .streaming import (
     DownloadSlot,
     build_filename,
+    check_sources,
     content_disposition,
     open_stream,
 )
@@ -101,11 +106,10 @@ limiter = Limiter(key_func=client_key, headers_enabled=False)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info(
-        "starting v%s yt-dlp=%s ffmpeg=%s max_height=%s",
+        "starting v%s yt-dlp=%s ffmpeg=%s",
         __version__,
         yt_dlp.version.__version__,
         ffmpeg_version() or "missing",
-        settings.max_height,
     )
     # In the background, so the health check answers while it runs.
     warming = asyncio.create_task(_warm_up())
@@ -137,18 +141,38 @@ app.state.limiter = limiter
 # --------------------------------------------------------------------------
 
 
-@app.middleware("http")
-async def shared_secret_guard(request: Request, call_next):
-    expected = settings.shared_secret
-    if expected and request.url.path.startswith("/api/"):
-        if request.url.path != "/api/health" and request.method != "OPTIONS":
-            provided = request.headers.get("x-app-key") or request.query_params.get("k")
-            if provided != expected:
-                return error_response(
-                    ErrorCode.UNAUTHORIZED, "Missing or invalid app key.", 401
-                )
-    return await call_next(request)
+class AppKeyGuard:
+    """Plain ASGI, not ``@app.middleware``: that one ends a download that broke off
+    as if it were complete. And the path comes from the request line, because
+    ``request.url`` is put together with the caller's Host header.
+    """
 
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "http" and self.refuses(scope):
+            response = error_response(
+                ErrorCode.UNAUTHORIZED, "Missing or invalid app key.", 401
+            )
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    def refuses(scope) -> bool:
+        expected = settings.shared_secret
+        path = scope["path"]
+        if not expected or not path.startswith("/api/"):
+            return False
+        if path == "/api/health" or scope["method"] == "OPTIONS":
+            return False
+        request = Request(scope)
+        provided = request.headers.get("x-app-key") or request.query_params.get("k") or ""
+        return not secrets.compare_digest(provided.encode(), expected.encode())
+
+
+app.add_middleware(AppKeyGuard)
 
 # Registered after the guard so it wraps it: the last middleware added runs
 # first. The other way round, the guard's 401 left without CORS headers, and
@@ -179,7 +203,19 @@ def error_response(
 
 
 @app.exception_handler(AppError)
-async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
+async def handle_app_error(request: Request, exc: AppError) -> Response:
+    # A download is opened by the browser, so a person is looking at the answer.
+    if request.scope["path"] == "/api/download" and "text/html" in request.headers.get(
+        "accept", ""
+    ):
+        return HTMLResponse(
+            '<!doctype html><meta name="viewport" content="width=device-width">'
+            "<title>AnyDown</title>"
+            '<body style="font:17px/1.5 system-ui;margin:3em auto;max-width:28em;padding:0 1em">'
+            f"<h1>The download didn't start</h1><p>{html.escape(exc.message)}</p>"
+            "<p>Go back to try again.</p>",
+            status_code=exc.status_code,
+        )
     return error_response(exc.code, exc.message, exc.status_code, exc.detail)
 
 
@@ -214,6 +250,36 @@ async def handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
 # --------------------------------------------------------------------------
 
 
+async def _assert_public_link(url: str) -> None:
+    """Say so plainly here, before gate.py would refuse it halfway through a read."""
+    if settings.proxy or not settings.block_private_media_hosts:
+        return  # the operator's proxy looks names up itself
+    if await anyio.to_thread.run_sync(is_private_host, host_of(url) or ""):
+        raise AppError(
+            ErrorCode.UNSUPPORTED_URL,
+            "That address isn't reachable from the public internet.",
+        )
+
+
+async def _plan_for(url: str, format_id: str) -> tuple[dict, DownloadPlan, bool]:
+    """What to send for this choice: ``(metadata, plan, whether it was lowered)``."""
+    info, plans = await _plans_for(url)
+    plan = plans.get(format_id)
+
+    if plan is None:
+        # The cached metadata may predate a platform-side format change.
+        info, plans = await _plans_for(url, use_cache=False)
+        plan = plans.get(format_id)
+
+    if plan is None:
+        raise AppError(
+            ErrorCode.INVALID_REQUEST,
+            "That format is no longer available. Fetch the link again.",
+            status_code=409,
+        )
+    return info, *_apply_size_guard(plan, plans)
+
+
 async def _plans_for(url: str, *, use_cache: bool = True):
     """Resolve a URL to plans, trying custom resolvers before yt-dlp.
 
@@ -222,6 +288,7 @@ async def _plans_for(url: str, *, use_cache: bool = True):
     through, so this can only ever help.
     """
     normalized = normalize(url.strip())
+    await _assert_public_link(normalized)
 
     if resolvers.handles(normalized):
         direct = await resolvers.resolve(normalized)
@@ -275,6 +342,20 @@ async def api_resolve(request: Request, payload: ResolveRequest) -> ResolveRespo
     )
 
 
+@app.post("/api/prepare", response_model=PrepareResponse)
+@limiter.limit(_RATE_LIMIT)
+async def api_prepare(request: Request, payload: PrepareRequest) -> PrepareResponse:
+    """Find out how a download would go, while the page can still show it.
+
+    The download itself is a plain navigation, so whatever goes wrong there is out
+    of the page's sight.
+    """
+    validate_source_url(payload.url)
+    _, plan, lowered = await _plan_for(payload.url.strip(), payload.formatId)
+    await check_sources(plan)
+    return PrepareResponse(formatId=plan.id, label=plan.label, ext=plan.ext, lowered=lowered)
+
+
 @app.get("/api/download")
 @limiter.limit(_RATE_LIMIT)
 async def api_download(
@@ -290,24 +371,7 @@ async def api_download(
     the PRD rules out in section 8.
     """
     validate_source_url(url)
-    clean_url = url.strip()
-
-    info, plans = await _plans_for(clean_url)
-    plan = plans.get(formatId)
-
-    if plan is None:
-        # The cached metadata may predate a platform-side format change.
-        info, plans = await _plans_for(clean_url, use_cache=False)
-        plan = plans.get(formatId)
-
-    if plan is None:
-        raise AppError(
-            ErrorCode.INVALID_REQUEST,
-            "That format is no longer available. Fetch the link again.",
-            status_code=409,
-        )
-
-    plan, fell_back = _apply_size_guard(plan, plans)
+    info, plan, fell_back = await _plan_for(url.strip(), formatId)
 
     slot = DownloadSlot()
     await slot.acquire()
@@ -354,7 +418,6 @@ async def api_health() -> HealthResponse:
         version=__version__,
         ytdlp_version=yt_dlp.version.__version__,
         ffmpeg=ffmpeg_version(),
-        max_height=settings.max_height,
     )
 
 
@@ -366,12 +429,12 @@ async def api_health() -> HealthResponse:
 def _apply_size_guard(
     plan: DownloadPlan, plans: dict[str, DownloadPlan]
 ) -> tuple[DownloadPlan, bool]:
-    """Swap an oversized merge for the best single-stream format.
+    """Swap an oversized download that needs ffmpeg for the best one that fits.
 
     Guards free-tier bandwidth and request-timeout limits, not memory: the
     pipeline is a true stream, so RAM use is bounded by the chunk size.
     """
-    if plan.kind != "merge" or not plan.filesize:
+    if not plan.needs_ffmpeg or not plan.filesize:
         return plan, False
     if plan.filesize <= settings.max_merge_bytes:
         return plan, False

@@ -1,0 +1,103 @@
+What's inside AnyDown
+
+The app is built on the work of others. These are the parts it ships, and the
+licence each project says it uses. The full texts of the main ones follow.
+
+
+THE DOWNLOAD ENGINE
+
+youtubedl-android (library, common and ffmpeg packages, 0.18.1)
+  GNU General Public License 3.0
+  https://github.com/yausername/youtubedl-android
+  https://github.com/JunkFood02/youtubedl-android
+
+yt-dlp
+  The Unlicense
+  https://github.com/yt-dlp/yt-dlp
+
+FFmpeg 7.1, a build that reports "GPL version 3 or later"
+  GNU General Public License 3.0 or later
+  https://ffmpeg.org
+
+Python 3.12
+  Python Software Foundation License
+  https://www.python.org
+
+QuickJS
+  MIT License
+  https://bellard.org/quickjs
+
+mutagen
+  GNU General Public License 2.0 or later
+  https://github.com/quodlibet/mutagen
+
+PyCryptodome
+  BSD 2-Clause License, parts in the public domain
+  https://www.pycryptodome.org
+
+FFmpeg, Python and the libraries below were built by the Termux project. Its
+recipes, with links to the source of each, are at
+https://github.com/termux/termux-packages
+
+
+LIBRARIES THAT COME WITH FFMPEG AND PYTHON
+
+GNU General Public License 2.0 or later
+  x264, x265, Xvid, vid.stab, Rubber Band, FFTW
+
+GNU General Public License 3.0 or later
+  GNU Readline, GDBM
+
+GNU Lesser General Public License (2.1, 3.0 or later versions)
+  GnuTLS, Nettle, GMP, Libidn2, Libunistring, Libiconv, GLib, FriBidi, LAME,
+  mpg123, libbluray, libudfread, libssh, libsoxr, Game Music Emu,
+  v4l-utils, Graphite 2
+
+Apache License 2.0
+  OpenSSL, OpenCORE AMR, VisualOn AMR-WB encoder, OpenCL ICD Loader,
+  LLVM libc++ (with the LLVM exception)
+
+Mozilla Public License 2.0
+  libsrt, ZeroMQ
+
+BSD licences
+  libvpx, libaom, dav1d, rav1e, SVT-AV1, VMAF, Opus, Ogg, Vorbis, Theora, WebP,
+  libopenmpt, libsamplerate, PCRE2, Termux's libandroid libraries
+
+MIT and similar licences
+  HarfBuzz, Fontconfig, Expat, libffi, libxml2, Little CMS, Brotli, ncurses,
+  libpng, zlib, bzip2
+
+Do What The Fuck You Want To Public License
+  zimg
+
+ISC License
+  libass, libsodium
+
+FreeType License
+  FreeType
+
+Public domain
+  SQLite, liblzma
+
+
+THE APP ITSELF
+
+Apache License 2.0
+  AndroidX and Jetpack Compose (androidx.*)
+  Kotlin and kotlinx.coroutines (org.jetbrains.*)
+  Coil (io.coil-kt)
+  OkHttp and Okio (com.squareup.*)
+  Accompanist (com.google.accompanist)
+  Guava ListenableFuture (com.google.guava)
+  Jackson (com.fasterxml.jackson.core)
+  Apache Commons IO and Commons Compress (commons-io, org.apache.commons)
+  JSpecify (org.jspecify)
+
+Android Software Development Kit License
+  Google Play services (com.google.android.gms), for signing in to Google Drive
+  https://developer.android.com/studio/terms.html
+
+SIL Open Font License 1.1
+  Plus Jakarta Sans, Copyright 2020 The Plus Jakarta Sans Project Authors
+  https://github.com/tokotype/PlusJakartaSans

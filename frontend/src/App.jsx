@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { checkHealth, downloadUrl, resolveMedia } from './api.js'
+import { checkHealth, downloadUrl, prepareDownload, resolveMedia } from './api.js'
 import { Acknowledgement, hasAcknowledged } from './components/Acknowledgement.jsx'
 import { MediaCard } from './components/MediaCard.jsx'
 import { Notice, StatusChip } from './components/Primitives.jsx'
@@ -17,6 +17,7 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [slow, setSlow] = useState(false)
   const [startedId, setStartedId] = useState(null)
+  const [lowered, setLowered] = useState(null)
   const [health, setHealth] = useState(null)
 
   const abortRef = useRef(null)
@@ -57,6 +58,7 @@ export default function App() {
     setError(null)
     setMedia(null)
     setStartedId(null)
+    setLowered(null)
 
     timersRef.current.push(setTimeout(() => setSlow(true), COLD_START_HINT_MS))
 
@@ -79,21 +81,39 @@ export default function App() {
   }, [url, clearTimers])
 
   const startDownload = useCallback(
-    (format) => {
+    async (format) => {
+      // Shares the fetch's controller: a new link, or another quality, ends this.
+      abortRef.current?.abort()
+      clearTimers()
+      const controller = new AbortController()
+      abortRef.current = controller
+
       setStartedId(format.id)
+      setError(null)
+      setLowered(null)
+      let ready
+      try {
+        ready = await prepareDownload(media.source, format.id, controller.signal)
+      } catch (err) {
+        if (err.name === 'AbortError') return
+        setError({ message: err.message, detail: err.detail })
+        setStartedId(null)
+        return
+      }
+      if (ready.lowered) setLowered(ready.label)
+
       // A real anchor click hands the response to the browser's own download
-      // manager, so the file never passes through JS memory.
+      // manager, so the file never passes through JS memory. In this tab, as a new
+      // one would be blocked this long after the tap; the page stays where it is.
       const anchor = document.createElement('a')
-      anchor.href = downloadUrl(media.source, format.id)
-      anchor.target = '_blank'
-      anchor.rel = 'noopener'
+      anchor.href = downloadUrl(media.source, ready.formatId)
       anchor.download = ''
       document.body.appendChild(anchor)
       anchor.click()
       anchor.remove()
       timersRef.current.push(setTimeout(() => setStartedId(null), 8000))
     },
-    [media],
+    [media, clearTimers],
   )
 
   if (!acknowledged) {
@@ -137,6 +157,13 @@ export default function App() {
         {error && (
           <Notice tone="error" detail={error.detail} onDismiss={() => setError(null)}>
             {error.message}
+          </Notice>
+        )}
+
+        {lowered && (
+          <Notice onDismiss={() => setLowered(null)}>
+            That quality is over the server&apos;s size limit, so you&apos;re getting{' '}
+            {lowered} instead.
           </Notice>
         )}
 

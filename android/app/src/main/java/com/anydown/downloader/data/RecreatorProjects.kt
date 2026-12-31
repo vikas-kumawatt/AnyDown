@@ -5,6 +5,7 @@ import com.anydown.downloader.domain.recreator.RecreatorFilterBuilder
 import com.anydown.downloader.domain.recreator.RecreatorModels.EditPlan
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 
 /**
  * Recreate projects on disk: the plan, the videos it needs, and rendered shots.
@@ -44,6 +45,8 @@ object RecreatorProjects {
         /** Originals that other projects use as well. */
         val sharedBytes: Long,
         val updatedAt: Long,
+        /** It can't be opened, only deleted: its file can't be read, or a video of its is gone. */
+        val isDamaged: Boolean = false,
     )
 
     private fun root(context: Context) = File(context.noBackupFilesDir, "recreator").apply { mkdirs() }
@@ -58,7 +61,7 @@ object RecreatorProjects {
     fun segments(context: Context, id: String) = File(dir(context, id), SEGMENTS).apply { mkdirs() }
     fun verifyGrid(context: Context, id: String) = File(dir(context, id), "verify_grid.png")
 
-    /** Leaves [name] or [outputPath] as they were when null. */
+    /** Leaves [name] or [outputPath] as they were when null. Throws if it can't be written. */
     @Synchronized
     fun save(context: Context, id: String, plan: EditPlan, name: String? = null, outputPath: String? = null) {
         // Not dir(): saving late must not bring a deleted project back.
@@ -76,8 +79,13 @@ object RecreatorProjects {
             .put("plan", planJson)
         // Written aside first, so being killed midway can't damage the good copy.
         val part = File(folder, "$FILE.part")
-        part.writeText(json.toString())
-        if (!part.renameTo(file)) part.delete()
+        try {
+            part.writeText(json.toString())
+            if (!part.renameTo(file)) throw IOException("Couldn't replace $file")
+        } catch (e: IOException) {
+            part.delete()
+            throw e
+        }
     }
 
     private fun digest(plan: JSONObject) = RecreatorFilterBuilder.fingerprint(listOf(listOf(plan.toString())))
@@ -98,17 +106,19 @@ object RecreatorProjects {
         )
     }.getOrNull()
 
-    /** How many projects use each folder of originals. */
-    private fun originalsInUse(context: Context): Map<File, Int> =
-        root(context).listFiles().orEmpty().flatMap { folder ->
-            runCatching {
-                EditPlan.fromJson(JSONObject(File(folder, FILE).readText()).getJSONObject("plan"))
-                    .sources.mapNotNull { File(it.path).parentFile }.distinct()
-            }.getOrDefault(emptyList())
-        }.groupingBy { it }.eachCount()
+    /** The folders of originals a project uses, or null if its file can't be read. */
+    private fun originalsOf(folder: File): List<File>? = runCatching {
+        EditPlan.fromJson(JSONObject(File(folder, FILE).readText()).getJSONObject("plan"))
+            .sources.mapNotNull { File(it.path).parentFile }.distinct()
+    }.getOrNull()
 
+    /**
+     * Leaves everything alone while any project can't be read: which originals that
+     * one needs isn't known. It's in the list, so it can be deleted.
+     */
     private fun dropUnusedOriginals(context: Context) {
-        val inUse = originalsInUse(context)
+        val projects = root(context).listFiles()?.filter { File(it, FILE).exists() } ?: return
+        val inUse = projects.flatMap { originalsOf(it) ?: return }.toSet()
         originalsRoot(context).listFiles().orEmpty().filter { it !in inUse }.forEach { it.deleteRecursively() }
     }
 
@@ -116,21 +126,24 @@ object RecreatorProjects {
 
     /** Newest first. */
     fun list(context: Context): List<Summary> {
-        val inUse = originalsInUse(context)
+        val folders = root(context).listFiles().orEmpty().filter { File(it, FILE).exists() }
+        val originals = folders.associateWith { originalsOf(it).orEmpty() }
+        val inUse = originals.values.flatten().groupingBy { it }.eachCount()
         val originalsRoot = originalsRoot(context)
-        return root(context).listFiles().orEmpty().mapNotNull { folder ->
+        return folders.map { folder ->
             val file = File(folder, FILE)
-            val project = load(context, folder.name) ?: return@mapNotNull null
-            val (shared, own) = project.plan.sources.mapNotNull { File(it.path).parentFile }.distinct()
+            val project = load(context, folder.name)
+            val (shared, own) = originals.getValue(folder)
                 .filter { it.parentFile == originalsRoot }
                 .partition { (inUse[it] ?: 0) > 1 }
             Summary(
-                id = project.id,
-                name = project.name,
-                shots = project.plan.shots.size,
+                id = folder.name,
+                name = project?.name ?: "Damaged project",
+                shots = project?.plan?.shots?.size ?: 0,
                 bytes = folder.totalBytes() + own.sumOf { it.totalBytes() },
                 sharedBytes = shared.sumOf { it.totalBytes() },
                 updatedAt = file.lastModified(),
+                isDamaged = project == null,
             )
         }.sortedByDescending { it.updatedAt }
     }
@@ -149,16 +162,24 @@ object RecreatorProjects {
     }
 
     /**
-     * Clears what nothing can use any more: rendered shots, runs that never got as
-     * far as a plan, originals no project uses, and the cache folder that versions
-     * before 1.12 left full copies of every video in. For before a run starts.
+     * Clears what a run that was stopped or failed left behind: references that
+     * never got as far as a plan, and originals no project uses. Not while a run
+     * is going, as its own look just like that.
+     */
+    @Synchronized
+    fun dropLeftovers(context: Context) {
+        root(context).listFiles().orEmpty().filterNot { File(it, FILE).exists() }.forEach { it.deleteRecursively() }
+        dropUnusedOriginals(context)
+    }
+
+    /**
+     * [dropLeftovers], rendered shots, and the cache folder that versions before
+     * 1.12 left full copies of every video in. For before a run starts.
      */
     @Synchronized
     fun cleanUp(context: Context) {
         File(context.cacheDir, "recreator").deleteRecursively()
-        root(context).listFiles().orEmpty().forEach { folder ->
-            if (File(folder, FILE).isFile) dropSegments(context, folder.name) else folder.deleteRecursively()
-        }
-        dropUnusedOriginals(context)
+        root(context).listFiles().orEmpty().forEach { dropSegments(context, it.name) }
+        dropLeftovers(context)
     }
 }

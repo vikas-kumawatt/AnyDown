@@ -87,15 +87,21 @@ object Http {
         headers: Map<String, String> = emptyMap(),
         cookies: String? = null,
         proxy: java.net.Proxy? = null,
+        method: String = "GET",
+        timeoutMs: Int = TIMEOUT_MS,
     ): String {
         var current = url
-        repeat(6) {
-            val connection = open(current, headers, cookies, proxy)
+        repeat(6) { hop ->
+            val connection = open(current, headers, cookies, proxy, method, timeoutMs)
             try {
                 val code = connection.responseCode
                 if (code !in 300..399) return current
                 val location = connection.getHeaderField("Location") ?: return current
                 current = URL(URL(current), location).toString()
+            } catch (e: IOException) {
+                // Blocked, or an address for an app. How far it got is still of use.
+                if (hop == 0) throw e
+                return current
             } finally {
                 connection.disconnect()
             }
@@ -103,45 +109,22 @@ object Http {
         return current
     }
 
-    /**
-     * The app's proxy setting as a [java.net.Proxy], or null for none or an
-     * unusable value. Shared by the custom resolvers and the proxy finder, so
-     * the same text means the same thing everywhere.
-     */
-    fun proxyOf(proxyUrl: String): java.net.Proxy? {
-        if (proxyUrl.isBlank()) return null
-        return try {
-            val withScheme =
-                if ("://" in proxyUrl) proxyUrl else "http://$proxyUrl"
-            val uri = java.net.URI(withScheme)
-            val host = uri.host ?: return null
-            val port = if (uri.port > 0) uri.port else 8080
-            val type = if (uri.scheme?.startsWith("socks", true) == true) {
-                java.net.Proxy.Type.SOCKS
-            } else {
-                java.net.Proxy.Type.HTTP
-            }
-            java.net.Proxy(type, java.net.InetSocketAddress(host, port))
-        } catch (e: Exception) {
-            Log.w(TAG, "unusable proxy: $proxyUrl", e)
-            null
-        }
-    }
-
     private fun open(
         url: String,
         headers: Map<String, String>,
         cookies: String?,
         proxy: java.net.Proxy?,
+        method: String = "GET",
+        timeoutMs: Int = TIMEOUT_MS,
     ): HttpURLConnection {
         val connection = (
             if (proxy != null) URL(url).openConnection(proxy) else URL(url).openConnection()
             ) as HttpURLConnection
-        connection.requestMethod = "GET"
+        connection.requestMethod = method
         // Redirects are followed by hand so cookies can be carried across them.
         connection.instanceFollowRedirects = false
-        connection.connectTimeout = TIMEOUT_MS
-        connection.readTimeout = TIMEOUT_MS
+        connection.connectTimeout = timeoutMs
+        connection.readTimeout = timeoutMs
         connection.setRequestProperty("User-Agent", BROWSER_UA)
         connection.setRequestProperty("Accept", "*/*")
         connection.setRequestProperty("Accept-Encoding", "gzip")
@@ -150,7 +133,7 @@ object Http {
         cookies?.takeIf { it.isNotBlank() }?.let {
             connection.setRequestProperty("Cookie", it)
         }
-        Log.d(TAG, "GET $url")
+        Log.d(TAG, "$method $url")
         return connection
     }
 

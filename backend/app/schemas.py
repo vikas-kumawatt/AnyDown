@@ -28,12 +28,26 @@ class ResolveResponse(BaseModel):
     formats: list[FormatOption]
 
 
+class PrepareRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=MAX_URL_LENGTH)
+    formatId: str = Field(min_length=1, max_length=128)  # noqa: N815 - public API
+
+
+class PrepareResponse(BaseModel):
+    """What /api/download will send, if it's asked for ``formatId`` now."""
+
+    formatId: str  # noqa: N815 - public API
+    label: str
+    ext: str
+    # True when what was asked for is over the size limit, and this is instead.
+    lowered: bool
+
+
 class HealthResponse(BaseModel):
     status: str
     version: str
     ytdlp_version: str
     ffmpeg: str | None
-    max_height: int
 
 
 class ErrorResponse(BaseModel):

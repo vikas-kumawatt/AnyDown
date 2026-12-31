@@ -10,11 +10,13 @@ import android.content.Intent
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.anydown.downloader.MainActivity
 import com.anydown.downloader.R
 import com.anydown.downloader.data.DrivePrefs
+import com.anydown.downloader.data.DriveTarget
 import com.anydown.downloader.data.GoogleDriveClient
 import com.anydown.downloader.data.YtDlpSource
 import com.anydown.downloader.domain.Errors
@@ -49,6 +51,9 @@ class DownloadService : Service() {
         private const val CHANNEL_ID = "downloads"
         private const val FOREGROUND_ID = 1
 
+        /** Per download. Android allows no more than this a day; only there in case one hangs. */
+        private const val MAX_AWAKE_MS = 6 * 60 * 60 * 1000L
+
         const val ACTION_ENQUEUE = "com.anydown.downloader.ENQUEUE"
         const val ACTION_UPLOAD_DRIVE = "com.anydown.downloader.UPLOAD_DRIVE"
         const val ACTION_CANCEL = "com.anydown.downloader.CANCEL"
@@ -60,6 +65,11 @@ class DownloadService : Service() {
 
         /** Queues [requests] in order. The service reads them back off the bus. */
         fun enqueue(context: Context, requests: List<DownloadBus.Request>) {
+            val drive = if (DrivePrefs.isEnabled(context)) DrivePrefs.target(context) else null
+            queue(context, requests.map { it.copy(drive = drive) })
+        }
+
+        private fun queue(context: Context, requests: List<DownloadBus.Request>) {
             if (requests.isEmpty()) return
             val ids = requests.map { request ->
                 val id = "job-${UUID.randomUUID()}"
@@ -90,7 +100,7 @@ class DownloadService : Service() {
             val job = DownloadBus.get(jobId)?.takeIf { it.canRetry } ?: return
             val request = job.request ?: return
             DownloadBus.remove(jobId)
-            enqueue(context, listOf(request.copy(refresh = true)))
+            queue(context, listOf(request.copy(refresh = true)))
         }
 
         /** Queues a manual or retry upload of an already-downloaded local file. */
@@ -151,6 +161,7 @@ class DownloadService : Service() {
             override val jobId: String,
             override val title: String,
             val filePath: String,
+            val target: DriveTarget,
         ) : Task
     }
 
@@ -165,6 +176,12 @@ class DownloadService : Service() {
      * requested in the meantime. A bare stopSelf() would drop that download.
      */
     private var lastStartId = 0
+
+    private val awake: PowerManager.WakeLock by lazy {
+        (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AnyDown:download")
+            .apply { setReferenceCounted(false) }
+    }
 
     private val notifications: NotificationManager
         get() = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -235,6 +252,7 @@ class DownloadService : Service() {
                             jobId = jobId,
                             title = title,
                             filePath = filePath,
+                            target = DrivePrefs.target(this),
                         )
                     )
                 }
@@ -296,12 +314,15 @@ class DownloadService : Service() {
 
     private suspend fun consume() {
         for (task in queue) {
-            when (task) {
-                is Task.Download -> runDownload(task)
-                is Task.UploadDrive -> {
-                    val file = File(task.filePath)
-                    runDriveUpload(task.jobId, task.title, file)
+            // Otherwise the phone dozes off partway once its screen is off.
+            awake.acquire(MAX_AWAKE_MS)
+            try {
+                when (task) {
+                    is Task.Download -> runDownload(task)
+                    is Task.UploadDrive -> runDriveUpload(task.jobId, task.title, File(task.filePath), task.target)
                 }
+            } finally {
+                if (awake.isHeld) awake.release()
             }
             withContext(Dispatchers.Main) {
                 pendingTasks--
@@ -388,8 +409,8 @@ class DownloadService : Service() {
         }
         if (!stillWanted) return
 
-        if (DrivePrefs.isEnabled(applicationContext)) {
-            runDriveUpload(task.jobId, title, file)
+        if (request.drive != null) {
+            runDriveUpload(task.jobId, title, file, request.drive)
         } else {
             DownloadBus.updateIfActive(task.jobId) {
                 it.copy(
@@ -439,16 +460,15 @@ class DownloadService : Service() {
         return option
     }
 
-    private suspend fun runDriveUpload(jobId: String, title: String, file: File) {
-        val settings = DrivePrefs.load(applicationContext)
+    private suspend fun runDriveUpload(jobId: String, title: String, file: File, target: DriveTarget) {
         val started = DownloadBus.updateIfActive(jobId) {
             it.copy(
                 status = DownloadBus.Status.RUNNING,
                 percent = 0f,
                 etaSeconds = -1,
-                message = "Uploading to Drive/${settings.folderName}…",
                 filePath = file.absolutePath,
                 driveState = DownloadBus.DriveState.UPLOADING,
+                message = "Uploading to Drive/${target.folderName}…",
             )
         }
         if (!started) return
@@ -464,16 +484,21 @@ class DownloadService : Service() {
         )
 
         try {
+            if (!DrivePrefs.isConnected(applicationContext)) throw GoogleDriveClient.DriveException(
+                GoogleDrive.DriveError(GoogleDrive.ErrorKind.AUTH_REQUIRED, "Google Drive was disconnected."),
+            )
             val result = GoogleDriveClient.uploadFile(
                 context = applicationContext,
                 jobId = jobId,
                 file = file,
-                folderName = settings.folderName,
+                target = target,
+                session = DownloadBus.get(jobId)?.driveSession,
+                onSession = { session -> DownloadBus.updateIfActive(jobId) { it.copy(driveSession = session) } },
             ) { percent ->
                 val wanted = DownloadBus.updateIfActive(jobId) {
                     it.copy(
                         percent = percent,
-                        message = "Uploading to Drive/${settings.folderName}…",
+                        message = "Uploading to Drive/${target.folderName}…",
                     )
                 }
                 // Stop can land before the upload has registered for cancelling.
@@ -494,8 +519,8 @@ class DownloadService : Service() {
             // it must not be deleted now.
             if (!DownloadBus.isActive(jobId)) return
 
-            // Re-read preferences in case the user toggled deletion mid-upload.
-            val deleteLocal = DrivePrefs.load(applicationContext).deleteLocalAfterUpload
+            // Switching it off counts right away. Switching it on is for the next ones.
+            val deleteLocal = target.deleteLocal && DrivePrefs.load(applicationContext).deleteLocalAfterUpload
             val deleted = deleteLocal && result.isSafelyStored && removeLocalFile(file)
             val message = if (deleted) {
                 "Uploaded to Drive/${result.folderName} (local copy removed)"
@@ -513,6 +538,7 @@ class DownloadService : Service() {
                     message = message,
                     filePath = if (deleted) null else file.absolutePath,
                     driveState = DownloadBus.DriveState.UPLOADED,
+                    driveSession = null,
                 )
             }
             notifyFinished(jobId, title, message)

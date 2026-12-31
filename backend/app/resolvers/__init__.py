@@ -15,11 +15,12 @@ import logging
 from dataclasses import dataclass, field
 from typing import Literal
 
-import anyio
 import httpx
 
 from ..cache import TTLCache
 from ..config import get_settings
+from ..errors import AppError
+from ..reads import read
 from . import terabox, threads
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,9 @@ async def resolve(url: str) -> DirectResult | None:
     if cached is not None:
         return cached
     try:
-        result = await anyio.to_thread.run_sync(_resolve_sync, url)
+        result = await read(_resolve_sync, url)
+    except AppError:
+        raise
     except Exception:  # noqa: BLE001 - never let a resolver break the request
         logger.warning("custom resolve failed for %s", url, exc_info=True)
         return None
@@ -92,7 +95,7 @@ def _resolve_sync(url: str) -> DirectResult | None:
         follow_redirects=True,
         timeout=httpx.Timeout(settings.upstream_timeout),
         headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"},
-        proxy=settings.proxy or None,
+        proxy=settings.read_proxy,
     ) as client:
         if threads.handles(url):
             return threads.resolve(client, url)
