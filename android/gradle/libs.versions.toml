@@ -1,7 +1,7 @@
 [versions]
 agp = "8.10.1"
-kotlin = "2.0.21"
-coreKtx = "1.16.0"
+kotlin = "2.5.0"
+coreKtx = "1.20.0"
 lifecycle = "2.9.4"
 activityCompose = "1.10.1"
 composeBom = "2025.06.01"
@@ -14,7 +14,7 @@ coil = "2.7.0"
 # Bundles a Python runtime and a lazy-extractor build of yt-dlp.
 youtubedl = "0.18.1"
 # Must match what youtubedl-android ships at runtime; see app/build.gradle.kts.
-jackson = "2.11.1"
+jackson = "2.23.1"
 # Google Identity AuthorizationClient for Drive API (drive.file scope).
 # Note: 22.0.0 removed legacy GoogleSignInClient while keeping AuthorizationClient.
 playServicesAuth = "22.0.0"
