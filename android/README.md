@@ -78,7 +78,7 @@ generate one, or:
 
 ```bash
 cd android
-gradle wrapper --gradle-version 8.14.3   # once
+gradle wrapper --gradle-version 9.9.4   # once
 ./gradlew :app:testDebugUnitTest
 ./gradlew :app:assembleDebug
 ```
