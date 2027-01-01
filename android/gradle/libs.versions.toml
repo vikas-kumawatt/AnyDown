@@ -1,10 +1,10 @@
 [versions]
-agp = "8.10.1"
-kotlin = "2.0.21"
-coreKtx = "1.16.0"
+agp = "9.5.3"
+kotlin = "2.5.0"
+coreKtx = "1.20.0"
 lifecycle = "2.9.4"
 activityCompose = "1.10.1"
-composeBom = "2025.06.01"
+composeBom = "2026.12.00"
 junit = "4.13.2"
 orgJson = "20261213"
 # Thumbnails. The design leans on a real 16:9 preview, and hand-rolling async
@@ -42,5 +42,5 @@ org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
-kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+# The Android plugin compiles Kotlin itself, with the version this one asks for.
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

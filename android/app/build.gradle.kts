@@ -1,9 +1,8 @@
-import java.net.URL
+import java.net.URI
 import java.security.MessageDigest
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
 
@@ -28,7 +27,7 @@ val fontSha256 = "89b3fb38aa0d275d7a731d0d817a4f1622b316b4d7fbdedcf02ee9099ff68b
 fun sha256(file: File): String =
     MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString("") { "%02x".format(it) }
 
-val downloadFonts by tasks.registering {
+val downloadFonts = tasks.register("downloadFonts") {
     description = "Downloads the Plus Jakarta Sans variable font into res/font."
     outputs.file(fontFile)
 
@@ -45,7 +44,7 @@ val downloadFonts by tasks.registering {
         val failures = mutableListOf<String>()
         for (source in sources) {
             try {
-                URL(source).openStream().use { input ->
+                URI(source).toURL().openStream().use { input ->
                     target.outputStream().use { output -> input.copyTo(output) }
                 }
                 val found = sha256(target)
@@ -74,7 +73,9 @@ tasks.named("preBuild") { dependsOn(downloadFonts) }
 
 android {
     namespace = "com.anydown.downloader"
-    compileSdk = 35
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         applicationId = "com.anydown.downloader"
@@ -84,8 +85,8 @@ android {
         // git tag minus its "v". versionCode must only ever increase — Android
         // refuses to install an APK whose versionCode is lower than the one
         // already on the device.
-        versionCode = 27
-        versionName = "1.14.6"
+        versionCode = 28
+        versionName = "1.14.7"
 
         // youtubedl-android ships a Python runtime and yt-dlp/ffmpeg binaries per
         // ABI. Every ABI you keep is roughly another 25-35 MB of APK. arm64-v8a
@@ -152,10 +153,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     buildFeatures {
