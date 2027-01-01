@@ -18,6 +18,13 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # These only install with each other's new version, so also for a major one.
+      react:
+        patterns: [react, react-dom]
+      vite:
+        patterns: [vite, '@vitejs/*']
+      tailwind:
+        patterns: [tailwindcss, '@tailwindcss/*']
       website:
         patterns: ['*']
         update-types: [minor, patch]
@@ -45,6 +52,10 @@ updates:
     schedule:
       interval: monthly
     groups:
+      # Everything at once, major ones too: Kotlin, Compose and the Android plugin
+      # need each other's versions.
       app:
         patterns: ['*']
-        update-types: [minor, patch]
+    ignore:
+      # Has to be the version youtubedl-android brings; see libs.versions.toml.
+      - dependency-name: com.fasterxml.jackson.core:jackson-databind

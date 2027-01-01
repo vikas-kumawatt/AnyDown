@@ -96,7 +96,7 @@ cp .env.example .env
 uvicorn app.main:app --reload --port 8000
 ```
 
-**Frontend** (Node 20+):
+**Frontend** (Node 20.19+):
 
 ```bash
 cd frontend
