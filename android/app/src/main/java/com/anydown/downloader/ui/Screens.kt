@@ -328,13 +328,19 @@ private fun TopBar(engineReady: Boolean, canMerge: Boolean, onUpdateEngine: () -
         // The artwork is already a rounded dark tile, so it needs no container.
         AnyDownLogo(Modifier.size(34.dp))
         Spacer(Modifier.width(11.dp))
-        Text("AnyDown", style = Type.title.copy(fontWeight = FontWeight.ExtraBold))
-
-        Spacer(Modifier.weight(1f))
+        // Takes what's left, so on a narrow screen it's the name that gives way, not the button.
+        Text(
+            "AnyDown",
+            modifier = Modifier.weight(1f),
+            style = Type.title.copy(fontWeight = FontWeight.ExtraBold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.width(8.dp))
 
         StatusChip(
             label = when {
-                !engineReady -> "Setting up"
+                !engineReady -> "Setup"
                 !canMerge -> "Limited"
                 else -> "Ready"
             },
