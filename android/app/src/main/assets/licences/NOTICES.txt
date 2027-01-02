@@ -1,5 +1,8 @@
 What's inside AnyDown
 
+AnyDown itself is under the GNU General Public License 3.0. Its code is at
+https://github.com/vikas-kumawatt/AnyDown
+
 The app is built on the work of others. These are the parts it ships, and the
 licence each project says it uses. The full texts of the main ones follow.
 

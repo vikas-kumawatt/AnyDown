@@ -288,6 +288,14 @@ designed boundary, not a failure.
 
 ---
 
+## Licence
+
+AnyDown's own code is under the [GNU General Public License 3.0](LICENSE). You
+can use, change and share it. If you share a version of it, share its code too,
+under the same licence. The section below is about what you download with it.
+
+---
+
 ## Legal
 
 Personal use only, on content you have the right to download. Most platforms'
